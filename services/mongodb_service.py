@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
@@ -443,6 +444,58 @@ class MongoDBService:
             doc.get("value", default)
             if doc
             else default
+        )
+
+    def acquire_execution_lock(
+        self,
+        key: str,
+        lease_seconds: int = 1200,
+    ) -> str | None:
+        if not key:
+            raise ValueError("Execution lock key is required")
+        if lease_seconds < 1:
+            raise ValueError("Execution lock lease must be positive")
+
+        now = utc_now()
+        token = uuid4().hex
+
+        try:
+            lock = self.bot_state.find_one_and_update(
+                {
+                    "_id": f"execution_lock:{key}",
+                    "$or": [
+                        {"lease_until": {"$lte": now}},
+                        {"lease_until": {"$exists": False}},
+                    ],
+                },
+                {
+                    "$set": {
+                        "lease_token": token,
+                        "lease_until": now + timedelta(seconds=lease_seconds),
+                        "updated_at": now,
+                    }
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            return None
+
+        return (
+            token
+            if lock and lock.get("lease_token") == token
+            else None
+        )
+
+    def release_execution_lock(self, key: str, token: str) -> None:
+        if not key or not token:
+            raise ValueError("Execution lock key and token are required")
+
+        self.bot_state.delete_one(
+            {
+                "_id": f"execution_lock:{key}",
+                "lease_token": token,
+            }
         )
 
     # --------------------------------------------------

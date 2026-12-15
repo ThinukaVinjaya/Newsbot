@@ -1,13 +1,13 @@
 # Personal AI News Assistant
 
-A serverless-style Python news monitor that runs on GitHub Actions, analyzes new stories with Gemini, and sends concise English/Sinhala updates to Telegram. MongoDB Atlas stores state between temporary runners.
+A serverless-style Python news monitor that runs through GitHub Actions or Vercel Functions, analyzes new stories with Gemini, and sends concise English/Sinhala updates to Telegram. MongoDB Atlas stores state between temporary runners.
 
 The collector covers a configurable set of verified publisher feeds, regional Google News RSS searches, arXiv, and selected GitHub releases. This is a broad, configurable selection—not a claim to monitor the entire internet. Article access and feed availability depend on each publisher.
 
 ## Architecture
 
 ```text
-GitHub Actions schedule/manual run
+GitHub Actions schedule/manual run or authenticated Vercel API request
   -> RSS/Atom + regional Google News + arXiv + GitHub releases
   -> URL/content/headline duplicate checks
   -> bounded, public-HTTP article extraction
@@ -16,7 +16,7 @@ GitHub Actions schedule/manual run
   -> MongoDB persistence + Telegram delivery
 ```
 
-GitHub Actions is the only scheduler. There is no web application, polling server, dashboard, or persistent host. Telegram commands are checked with `getUpdates` during scheduled monitor runs; commands are not instantaneous when the workflow is delayed.
+GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can schedule daily and weekly digests, while higher-frequency monitoring needs GitHub Actions or an external scheduler. There is no web application, dashboard, or persistent host. Telegram commands are checked with `getUpdates` during monitor runs; commands are not instantaneous when the workflow is delayed.
 
 ## What is included
 
@@ -29,7 +29,7 @@ GitHub Actions is the only scheduler. There is no web application, polling serve
 - Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
 - Gemini bilingual analysis with local JSON validation and explicit content/verification status.
 - Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
-- MongoDB indexes, notification reservations, Telegram update offsets, and TTL cleanup indexes.
+- MongoDB indexes, notification and monitor reservations, Telegram update offsets, and TTL cleanup indexes.
 - `/start`, `/help`, `/latest`, `/daily`, `/weekly`, and `/status` commands, restricted to the configured Telegram user ID.
 - Unit tests that mock external services; real API credentials are not required for tests.
 
@@ -145,6 +145,100 @@ Then open **Actions**, enable workflows if prompted, and manually run **News mon
 The monitor schedule is every 15 minutes. Daily digest is scheduled for 21:00 Asia/Colombo (15:30 UTC); weekly digest is Sunday 22:00 Asia/Colombo (16:30 UTC). The monitor, daily digest, and weekly digest use separate concurrency groups, so a pending monitor run cannot replace a scheduled digest. GitHub cron does not promise exact start times.
 
 Actions usage is subject to GitHub's current plan, repository visibility, runner, storage, and concurrency limits. A 15-minute schedule can mean up to 96 monitor starts per day before digest runs, and public/private repository billing rules differ. Check the current GitHub Actions billing documentation; free execution is not unlimited or guaranteed.
+
+## Vercel serverless API
+
+Vercel uses the file-based Python Functions in `api/`; the root `main.py` remains
+the existing command-line application. The endpoints reuse its monitor and
+digest functions rather than maintaining a second implementation. The handlers
+follow Vercel's [Python `/api` directory conventions](https://vercel.com/docs/functions/runtimes/python/api-directory);
+the function and cron settings use the documented
+[`vercel.json` schema](https://vercel.com/docs/project-configuration/vercel-json).
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api` | Public liveness response (`{"status":"ok","service":"newsbot"}`) |
+| `POST` | `/api/monitor` | Run existing monitor and Telegram command processing |
+| `POST` | `/api/daily` | Generate and send the daily digest |
+| `POST` | `/api/weekly` | Generate and send the weekly digest |
+
+Daily and weekly endpoints also accept authenticated `GET` requests for Vercel
+Cron Jobs, which invoke paths with `GET`. Monitor remains `POST`-only. Scheduled
+task endpoints require `Authorization: Bearer <NEWSBOT_CRON_SECRET>`; missing or
+incorrect credentials do not trigger work. A missing server-side secret returns
+`503`, invalid credentials return `401`, overlapping monitor execution returns
+`409`, and task failures return a generic `500` JSON response without exception
+details. The monitor lock and existing digest-period reservation prevent
+overlapping execution and duplicate digest delivery where practical.
+
+### Deploy to Vercel
+
+1. Import the GitHub repository into Vercel and set the project root to the
+   repository root. Leave the Python runtime detection enabled; dependencies
+   are installed from `requirements.txt`.
+2. Add the environment variables below in **Project Settings → Environment
+   Variables** for Production (and Preview if you will test there). Mark all
+   credentials as sensitive. Do not put secret values in source control.
+3. Deploy. Verify `GET https://<deployment>/api` returns the JSON liveness
+   response. Check that `POST /api/monitor` without authorization returns
+   `401`; do not test an authenticated request against production unless you
+   intend it to collect news and send Telegram messages.
+4. Confirm the Daily and Weekly Cron Jobs in Vercel's **Schedules → Cron Jobs**
+   dashboard after deploying to Production.
+
+Required settings for scheduled task endpoints:
+
+| Name | Use |
+|---|---|
+| `NEWSBOT_CRON_SECRET` | Bearer secret for all scheduled API calls; use a random value of at least 16 characters |
+| `MONGODB_URI` | MongoDB Atlas connection string |
+| `MONGODB_DATABASE` | Database name; defaults to `personal_ai_news` |
+| `TELEGRAM_BOT_TOKEN` | Telegram bot token |
+| `TELEGRAM_CHAT_ID` | Destination chat |
+| `TELEGRAM_ALLOWED_USER_ID` | Authorized Telegram command user ID |
+| `GEMINI_API_KEY` | Required by monitoring, not by digest generation |
+| `GEMINI_MODEL` | Required by monitoring, not by digest generation |
+
+The monitor also accepts `GEMINI_MAX_ATTEMPTS`,
+`GEMINI_RETRY_BASE_DELAY_SECONDS`, `GEMINI_RETRY_MAX_DELAY_SECONDS`, and
+`GITHUB_TOKEN`. The Gemini retry settings default to `3`, `1`, and `8`
+respectively; GitHub release collection works without a token at a lower API
+rate limit. `CRON_SECRET` is an optional alias recognized by the API. Vercel's
+native Cron feature automatically sends `CRON_SECRET` as a Bearer token, so set
+it to the same value as `NEWSBOT_CRON_SECRET` if using Vercel Cron.
+
+### Scheduling and execution limits
+
+`vercel.json` configures only the daily digest (`30 15 * * *`, 21:00 Sri Lanka
+time) and weekly digest (`30 16 * * 0`, Sunday 22:00 Sri Lanka time). Vercel Cron
+uses UTC. On the Hobby plan, each Cron job can run at most once per day and its
+invocation can be delayed by up to 59 minutes; a 15-minute monitor schedule is
+not supported and would fail deployment ([plan limits](https://vercel.com/docs/cron-jobs/usage-and-pricing)).
+The API functions are configured for the documented Hobby maximum duration of
+300 seconds ([function limits](https://vercel.com/docs/functions/limitations#max-duration)).
+A monitor run exceeding that duration can still time out; use the existing
+GitHub Actions workflow for longer runs.
+
+To keep 15-minute monitoring, use either the existing **News monitor** GitHub
+Actions workflow (recommended fallback, runs `python main.py monitor`) or an
+external scheduler such as cron-job.org. For an external scheduler, create a
+job every 15 minutes with:
+
+- Method: `POST`
+- URL: `https://<production-deployment>/api/monitor`
+- Header: `Authorization: Bearer <NEWSBOT_CRON_SECRET>`
+- Body: empty
+
+Store the secret in the scheduler's protected header/secret store, not in the
+URL. Confirm the scheduler follows HTTPS certificate validation and inspect
+its response status; `409` means another monitor run already holds the
+MongoDB-backed lock. Do not schedule both GitHub Actions and an external
+monitor unless duplicate invocation is intended.
+
+MongoDB's existing TTL indexes asynchronously expire article and notification
+records after 30 days, daily digests after 30 days, and weekly digests after 90
+days. This automatic cleanup does not require an additional monthly Vercel
+schedule.
 
 ## Source configuration and health
 

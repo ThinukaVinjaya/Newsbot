@@ -1049,7 +1049,7 @@ def deliver_pending_notifications(
 # MONITOR
 # --------------------------------------------------
 
-def run_monitor(settings: Settings) -> None:
+def run_monitor(settings: Settings) -> bool:
 
     run_started = time.perf_counter()
 
@@ -1059,10 +1059,17 @@ def run_monitor(settings: Settings) -> None:
         settings.mongodb_uri,
         settings.mongodb_database,
     )
+    lock_token = None
 
     try:
 
         db.initialize()
+
+        lock_token = db.acquire_execution_lock("monitor")
+
+        if lock_token is None:
+            LOG.info("Skipping monitor: another monitor run is active")
+            return False
 
         _record_health(
             db,
@@ -1278,9 +1285,15 @@ def run_monitor(settings: Settings) -> None:
             duration,
         )
 
+        return True
+
     finally:
 
-        db.close()
+        try:
+            if lock_token is not None:
+                db.release_execution_lock("monitor", lock_token)
+        finally:
+            db.close()
 
 
 # --------------------------------------------------

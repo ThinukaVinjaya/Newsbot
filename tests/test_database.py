@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
+from pymongo.errors import DuplicateKeyError
+
 from services.mongodb_service import MongoDBService
 
 
@@ -143,4 +145,56 @@ def test_notification_reservation_is_an_atomic_lease_claim():
     lease_until = service.notifications.claim_update["$set"]["lease_until"]
     assert filters[1]["delivery_status"] == "sending"
     assert filters[1]["lease_until"]["$lt"] + timedelta(minutes=10) == lease_until
+
+
+def test_execution_lock_is_atomic_and_released_only_by_its_owner():
+    class Locks:
+        query = None
+        update = None
+        deleted = None
+
+        def find_one_and_update(
+            self,
+            query,
+            update,
+            upsert,
+            return_document,
+        ):
+            self.query = query
+            self.update = update
+            assert upsert is True
+            return {"lease_token": update["$set"]["lease_token"]}
+
+        def delete_one(self, query):
+            self.deleted = query
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = Locks()
+
+    token = service.acquire_execution_lock("monitor")
+
+    assert token
+    assert service.bot_state.query["_id"] == "execution_lock:monitor"
+    assert service.bot_state.query["$or"] == [
+        {"lease_until": {"$lte": service.bot_state.update["$set"]["updated_at"]}},
+        {"lease_until": {"$exists": False}},
+    ]
+    assert service.bot_state.update["$set"]["lease_until"] > datetime.now(timezone.utc)
+
+    service.release_execution_lock("monitor", token)
+    assert service.bot_state.deleted == {
+        "_id": "execution_lock:monitor",
+        "lease_token": token,
+    }
+
+
+def test_execution_lock_reports_an_existing_active_lock():
+    class Locks:
+        def find_one_and_update(self, *args, **kwargs):
+            raise DuplicateKeyError("an unexpired lock already exists")
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = Locks()
+
+    assert service.acquire_execution_lock("monitor") is None
 
