@@ -1,4 +1,3 @@
-
 name: Newsbot Integration Tests
 
 on:
@@ -38,9 +37,10 @@ jobs:
 
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
-          GEMINI_MAX_ATTEMPTS: "3"
+          GEMINI_MAX_ATTEMPTS: "2"
           GEMINI_RETRY_BASE_DELAY_SECONDS: "1"
-          GEMINI_RETRY_MAX_DELAY_SECONDS: "8"
+          GEMINI_RETRY_MAX_DELAY_SECONDS: "3"
+          GEMINI_REQUEST_TIMEOUT_MS: "30000"
 
           MONGODB_TEST_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_TEST_DATABASE: newsbot_integration_tests

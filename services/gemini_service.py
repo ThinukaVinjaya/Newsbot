@@ -188,9 +188,6 @@ class GeminiService:
             api_key=api_key,
             http_options=types.HttpOptions(
                 timeout=request_timeout_ms,
-                retry_options=types.HttpRetryOptions(
-                    attempts=1,
-                ),
             ),
         )
 

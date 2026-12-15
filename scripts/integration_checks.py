@@ -152,17 +152,20 @@ def _gemini_service(environment: Mapping[str, str]) -> GeminiService:
 
     try:
         max_attempts = int(
-            environment.get("GEMINI_MAX_ATTEMPTS", "3")
+            environment.get("GEMINI_MAX_ATTEMPTS", "2")
         )
         base_delay = float(
             environment.get("GEMINI_RETRY_BASE_DELAY_SECONDS", "1")
         )
         max_delay = float(
-            environment.get("GEMINI_RETRY_MAX_DELAY_SECONDS", "8")
+            environment.get("GEMINI_RETRY_MAX_DELAY_SECONDS", "3")
+        )
+        request_timeout_ms = int(
+            environment.get("GEMINI_REQUEST_TIMEOUT_MS", "30000")
         )
     except ValueError:
         raise IntegrationCheckError(
-            "Gemini retry configuration must contain valid numbers"
+            "Gemini retry and timeout configuration must contain valid numbers"
         ) from None
 
     try:
@@ -172,6 +175,7 @@ def _gemini_service(environment: Mapping[str, str]) -> GeminiService:
             max_attempts,
             base_delay,
             max_delay,
+            request_timeout_ms=request_timeout_ms,
         )
     except ValueError as exc:
         raise IntegrationCheckError(str(exc)) from None
