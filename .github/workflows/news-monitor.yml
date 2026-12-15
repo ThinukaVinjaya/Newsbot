@@ -3,8 +3,8 @@ name: News monitor
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
-  workflow_dispatch:
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch
 
 permissions:
   contents: read
