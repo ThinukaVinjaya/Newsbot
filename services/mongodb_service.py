@@ -49,7 +49,6 @@ class MongoDBService:
             name="daily_digest_ttl",
         )
         self.sources.create_index([("source_id", ASCENDING)], unique=True)
-        self.bot_state.create_index([("_id", ASCENDING)], unique=True)
 
     def save_article(self, article: dict) -> tuple[dict, bool]:
         normalized = normalize_url(article["url"])
