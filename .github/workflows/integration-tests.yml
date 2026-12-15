@@ -1,0 +1,43 @@
+name: Newsbot Integration Tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-news-assistant-integration-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install application dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run independent integration checks
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GEMINI_MAX_ATTEMPTS: "3"
+          GEMINI_RETRY_BASE_DELAY_SECONDS: "1"
+          GEMINI_RETRY_MAX_DELAY_SECONDS: "8"
+          MONGODB_TEST_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_TEST_DATABASE: newsbot_integration_tests
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TEST_DELIVERY: send
+        run: python -m scripts.integration_checks

@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import yaml
+
+from bot.commands import TelegramCommands
+from collectors.arxiv_collector import collect_arxiv
+from collectors.article_extractor import extract_article
+from collectors.github_collector import collect_releases
+from collectors.google_news_collector import (
+    SEARCH_TERMS,
+    collect_google_news,
+    extract_embedded_publisher_url,
+    is_google_news_url,
+)
+from config.settings import Settings
+from reports.digests import build_digest, digest_period
+from services.deduplication_service import find_duplicate
+from services.gemini_service import GeminiService
+from services.importance_service import score_importance
+from services.mongodb_service import MongoDBService
+from services.source_health_service import collect_all
+from services.telegram_service import TelegramService
+from services.verification_service import verification_status
+from utils.date_utils import parse_date, utc_now
+from utils.logging_utils import configure_logging
+from utils.url_utils import is_usable_source_url, normalize_url
+
+LOG = logging.getLogger(__name__)
+SOURCE_CONFIG = Path(__file__).parent / "config" / "sources.yaml"
+
+
+def _record_health(
+    db: MongoDBService,
+    source_id: str,
+    source_name: str,
+    ok: bool,
+    count: int = 0,
+    error: str | None = None,
+    processed: bool = False,
+) -> None:
+    recorder = getattr(db, "record_source_health", None)
+    if not recorder:
+        return
+    recorder({
+        "source_id": source_id,
+        "source_name": source_name,
+        "ok": ok,
+        "count": count,
+        "error": error,
+        "source_type": source_id,
+        "processed": processed,
+    })
+
+
+def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
+    with path.open(encoding="utf-8") as file:
+        data = yaml.safe_load(file) or {}
+    if not isinstance(data.get("sources", []), list):
+        raise ValueError("config/sources.yaml must contain a sources list")
+    return data
+
+
+def _candidate_priority(article: dict) -> tuple:
+    published = article.get("published_at")
+    timestamp = published.timestamp() if isinstance(published, datetime) else 0
+    ranking = score_importance(article)
+    return (
+        int(article.get("source_tier", 4)),
+        -ranking["importance_score"],
+        -timestamp,
+    )
+
+
+def _select_diverse_candidates(articles: list[dict], limit: int) -> list[dict]:
+    categories: dict[str, dict[str, list[dict]]] = {}
+    for article in articles:
+        category = article.get("category", "Technology")
+        publisher = article.get("publisher") or article.get("source_type", "unknown")
+        categories.setdefault(category, {}).setdefault(publisher, []).append(article)
+    for publishers in categories.values():
+        for items in publishers.values():
+            items.sort(key=_candidate_priority)
+
+    selected = []
+    category_names = list(categories)
+    round_index = 0
+    while len(selected) < limit:
+        added = False
+        for category in category_names:
+            publishers = categories[category]
+            candidates = [
+                (items[0], publisher)
+                for publisher, items in publishers.items()
+                if items
+            ]
+            if not candidates:
+                continue
+            candidates.sort(key=lambda pair: _candidate_priority(pair[0]))
+            article, publisher = candidates[round_index % len(candidates)]
+            selected.append(publishers[publisher].pop(0))
+            added = True
+            if len(selected) >= limit:
+                break
+        if not added:
+            break
+        round_index += 1
+    return selected
+
+
+def _source_reference(article: dict) -> dict:
+    return {
+        "publisher": article.get("publisher", ""),
+        "url": article.get("url", ""),
+        "discovery_url": article.get("discovery_url", article.get("url", "")),
+        "source_type": article.get("source_type", ""),
+        "source_tier": article.get("source_tier", 4),
+    }
+
+
+def _merge_candidates(articles: list[dict]) -> list[dict]:
+    merged: dict[str, dict] = {}
+    for article in articles:
+        if not article.get("url"):
+            continue
+        article.setdefault("discovery_url", article["url"])
+        try:
+            key = normalize_url(article["url"])
+        except ValueError:
+            LOG.warning("Ignoring candidate with invalid URL for article %s", article.get("title", "untitled"))
+            continue
+        existing = merged.get(key)
+        if existing is None:
+            candidate = dict(article)
+            candidate["source_references"] = list(article.get("source_references", []))
+            candidate["source_references"].append(_source_reference(article))
+            merged[key] = candidate
+            continue
+
+        references = existing.get("source_references", []) + list(article.get("source_references", []))
+        references.append(_source_reference(article))
+        references = list({
+            (item.get("publisher"), item.get("url"), item.get("source_type")): item
+            for item in references
+        }.values())
+        if _candidate_priority(article) < _candidate_priority(existing):
+            candidate = dict(article)
+            candidate["source_references"] = references
+            merged[key] = candidate
+        else:
+            existing["source_references"] = references
+            if not existing.get("description") and article.get("description"):
+                existing["description"] = article["description"]
+            if not existing.get("content") and article.get("content"):
+                existing["content"] = article["content"]
+            if not existing.get("published_at") and article.get("published_at"):
+                existing["published_at"] = article["published_at"]
+    return list(merged.values())
+
+
+def freshness_status(article: dict, max_age_hours: int, now: datetime | None = None) -> str:
+    published = article.get("published_at")
+    if isinstance(published, str):
+        published = parse_date(published)
+    if not isinstance(published, datetime):
+        return "undated"
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    age = ((now or utc_now()) - published.astimezone(timezone.utc)).total_seconds()
+    if age < -6 * 3600:
+        return "future_dated"
+    return "fresh" if age <= max_age_hours * 3600 else "stale"
+
+
+def _extract_if_needed(article: dict) -> dict:
+    if article.get("_extraction_attempted"):
+        return article
+    article["_extraction_attempted"] = True
+    if article.get("source_type") == "arxiv":
+        return article
+    if article.get("source_type") == "google_news" and is_google_news_url(article["url"]):
+        article["source_link_note"] = "Google News discovery link; original publisher URL could not be resolved"
+    elif article.get("source_type") == "google_news":
+        article.pop("source_link_note", None)
+    content = article.get("content") or ""
+    description = article.get("description") or ""
+    if len(content) >= 1000 or len(description) >= 3000:
+        article["content"] = content or description
+        article["content_status"] = article.get("content_status", "partial")
+        return article
+    try:
+        if article.get("source_type") == "google_news":
+            publisher_url = extract_embedded_publisher_url(article["url"])
+            if publisher_url:
+                article.setdefault("discovery_url", article["url"])
+                article["url"] = publisher_url
+        extracted = extract_article(article["url"])
+        if (
+            article.get("source_type") == "google_news"
+            and is_google_news_url(extracted.get("final_url", article["url"]))
+            and extracted.get("canonical_url")
+            and not is_google_news_url(extracted["canonical_url"])
+        ):
+            article["url"] = extracted["canonical_url"]
+            extracted = extract_article(article["url"])
+        if extracted.get("content"):
+            article["content"] = extracted["content"]
+            article["content_status"] = extracted["status"]
+        elif description:
+            article["content"] = description
+            article["content_status"] = (
+                "metadata_only"
+                if article.get("source_type") in {"rss", "atom", "google_news"}
+                else "partial"
+            )
+        if extracted.get("author"):
+            article["author"] = extracted["author"]
+        if extracted.get("published_at") and not article.get("published_at"):
+            article["published_at"] = extracted["published_at"]
+        if extracted.get("final_url"):
+            article["url"] = extracted["final_url"]
+        if (
+            article.get("source_type") == "google_news"
+            and is_google_news_url(article["url"])
+        ):
+            article["source_link_note"] = "Google News discovery link; original publisher URL could not be resolved"
+        elif article.get("source_type") == "google_news":
+            article.pop("source_link_note", None)
+        article["etag"] = extracted.get("etag")
+        article["last_modified"] = extracted.get("last_modified")
+    except Exception as exc:
+        LOG.warning("Article extraction failed for %s (%s)", article.get("title", "untitled"), type(exc).__name__)
+        article["_extraction_error"] = type(exc).__name__
+        if article.get("source_type") == "google_news":
+            article["source_link_note"] = "Google News discovery link; original publisher URL could not be resolved"
+        if description:
+            article["content"] = description
+            article["content_status"] = (
+                "metadata_only"
+                if article.get("source_type") in {"rss", "atom", "google_news"}
+                else "partial"
+            )
+    return article
+
+
+def collect_news(config: dict, settings: Settings, db: MongoDBService) -> tuple[list[dict], list[dict]]:
+    configured_sources = config.get("sources", [])
+    for source in configured_sources:
+        source_id = source.get("source_id") or source.get("name", "unnamed source")
+        db.set_source_enabled(source_id, source.get("name", source_id), bool(source.get("enabled")))
+    sources = [source for source in configured_sources if source.get("enabled")]
+    for source in sources:
+        source_id = source.get("source_id") or source["name"]
+        source.update(db.get_source_cache(source_id))
+    articles, health = collect_all(sources)
+
+    google = config.get("google_news", {})
+    if google.get("enabled", True):
+        regions = google.get("languages") or [{"language": "en", "region": "US"}]
+        region_index = int(db.get_state("google_news_region_index", 0)) % len(regions)
+        locale = regions[region_index]
+        # Fetch independent category feeds concurrently so one slow category does not
+        # serialize all Google News collection. Each HTTP request has a bounded timeout.
+        with ThreadPoolExecutor(max_workers=min(4, len(SEARCH_TERMS))) as executor:
+            futures = {
+                executor.submit(
+                    collect_google_news,
+                    category,
+                    language=locale["language"],
+                    region=locale["region"],
+                ): category
+                for category in SEARCH_TERMS
+            }
+            for future in as_completed(futures):
+                category = futures[future]
+                source_id = f"google_news_{category.lower().replace(' ', '_')}"
+                try:
+                    found = future.result()
+                    articles.extend(found)
+                    _record_health(db, source_id, f"Google News: {category}", True, len(found))
+                except Exception as exc:
+                    _record_health(db, source_id, f"Google News: {category}", False, error=type(exc).__name__)
+                    LOG.warning(
+                        "Google News collection failed for %s/%s (%s)",
+                        category,
+                        locale.get("region", "?"),
+                        type(exc).__name__,
+                    )
+        db.set_state("google_news_region_index", (region_index + 1) % len(regions))
+
+    arxiv_config = config.get("arxiv", {})
+    if arxiv_config.get("enabled", True):
+        try:
+            found = collect_arxiv(tuple(arxiv_config.get("categories", ["cs.AI", "cs.LG", "cs.RO", "astro-ph"])))
+            articles.extend(found)
+            _record_health(db, "arxiv", "arXiv", True, len(found))
+        except Exception as exc:
+            _record_health(db, "arxiv", "arXiv", False, error=type(exc).__name__)
+            LOG.warning("arXiv collection failed: %s", exc)
+
+    last_github_fetch = db.get_state("last_github_fetch")
+    github_due = not last_github_fetch
+    if last_github_fetch:
+        try:
+            if last_github_fetch.tzinfo is None:
+                last_github_fetch = last_github_fetch.replace(tzinfo=timezone.utc)
+            github_due = datetime.now(timezone.utc) - last_github_fetch >= timedelta(hours=6)
+        except AttributeError:
+            github_due = True
+    if github_due:
+        try:
+            found = collect_releases(settings.github_token)
+            articles.extend(found)
+            _record_health(db, "github_releases", "GitHub Releases", True, len(found))
+            db.set_state("last_github_fetch", utc_now())
+        except Exception as exc:
+            _record_health(db, "github_releases", "GitHub Releases", False, error=type(exc).__name__)
+            LOG.warning("GitHub release collection failed: %s", exc)
+
+    unique = {
+        normalize_url(article["url"]): article
+        for article in _merge_candidates(articles)
+    }
+    for item in health:
+        db.record_source_health(item)
+    normalized_urls = list(unique)
+    known_urls = db.known_article_urls(normalized_urls)
+    unseen = [article for url, article in unique.items() if url not in known_urls]
+    return _select_diverse_candidates(unseen, settings.max_articles_per_run), health
+
+
+def process_article(
+    article: dict,
+    db: MongoDBService,
+    gemini: GeminiService,
+    max_age_hours: int = 48,
+) -> bool:
+    article = _extract_if_needed(article)
+    source_text = article.get("content") or article.get("description") or ""
+    if len(source_text.strip()) < 50:
+        article["content_status"] = "insufficient_content"
+        article["verification_status"] = "INSUFFICIENT_CONTENT"
+        article["importance"] = score_importance(article)["importance"]
+        article["english_summary"] = "Insufficient source material is available to summarize this item reliably."
+        article["sinhala_summary"] = "මෙම පුවත විශ්වාසදායකව සාරාංශ කිරීමට ප්‍රමාණවත් මුල් තොරතුරු නොමැත."
+        article["why_it_matters_en"] = "More source material is needed before assessing its significance."
+        article["why_it_matters_si"] = "වැදගත්කම තක්සේරු කිරීමට තවත් මුල් තොරතුරු අවශ්‍යය."
+        article["key_details"] = []
+        article["limitations_en"] = "Only limited metadata was available."
+        article["limitations_si"] = "ලබාගත හැකි වූයේ සීමිත පාර-දත්ත පමණි."
+        article["notification_status"] = "insufficient_content"
+        article.pop("_extraction_attempted", None)
+        db.save_article(article)
+        return False
+
+    similar = db.find_similar_articles(article)
+    duplicate = find_duplicate(article, similar)
+    if duplicate:
+        LOG.info("Skipping duplicate story: %s", article.get("title", ""))
+        return False
+
+    article["freshness_status"] = freshness_status(article, max_age_hours)
+    if article["freshness_status"] != "fresh":
+        article.update(score_importance(article))
+        article["notification_status"] = article["freshness_status"]
+        article.pop("_extraction_attempted", None)
+        db.save_article(article)
+        LOG.info(
+            "Skipping Gemini and immediate delivery for %s article (%s): %s",
+            article["freshness_status"],
+            article.get("title", "untitled"),
+            article.get("publisher", "unknown publisher"),
+        )
+        return False
+
+    ranking = score_importance(article)
+    status = verification_status(article)
+    original_title = article.get("title", "")
+    original_category = article.get("category", "")
+    try:
+        analysis_started = time.perf_counter()
+        analysis = gemini.analyze(article, status, ranking["importance"])
+        LOG.info(
+            "[TIMING] Gemini summarized '%s' in %.2fs",
+            article.get("title", "untitled")[:100],
+            time.perf_counter() - analysis_started,
+        )
+        _record_health(db, "gemini", "Gemini", True, 1, processed=True)
+    except Exception as exc:
+        _record_health(db, "gemini", "Gemini", False, error=type(exc).__name__)
+        raise
+    article.update(analysis)
+    article.update(ranking)
+    article["title"] = original_title
+    article["category"] = original_category
+    article["verification_status"] = status
+    article["importance"] = ranking["importance"]
+    article["content_status"] = article.get("content_status", "metadata_only")
+    article["source_url"] = article.get("url")
+    article["notification_status"] = (
+        "pending" if article["importance"] in {"CRITICAL", "HIGH"} else "digest_eligible"
+    )
+    article.pop("_extraction_attempted", None)
+    _, inserted = db.save_article(article)
+    if not inserted:
+        return False
+    db.set_state("last_gemini_success", utc_now())
+
+    return True
+
+
+def deliver_pending_notifications(db: MongoDBService, telegram: TelegramService, limit: int = 40) -> int:
+    delivered = 0
+    for article in db.get_pending_notifications(limit):
+        article_id_value = article["article_id"]
+        if not db.reserve_notification(article_id_value, "immediate"):
+            continue
+        try:
+            message_ids = telegram.send_article(article)
+            db.update_notification(article_id_value, "immediate", "sent", message_ids)
+            _record_health(db, "telegram", "Telegram", True, 1, processed=True)
+            db.set_state("last_telegram_success", utc_now())
+            delivered += 1
+        except Exception as exc:
+            db.update_notification(article_id_value, "immediate", "failed")
+            _record_health(db, "telegram", "Telegram", False, error=type(exc).__name__)
+            LOG.error(
+                "Telegram delivery failed for article %s (%s)",
+                article.get("title", "untitled"),
+                type(exc).__name__,
+            )
+    return delivered
+
+
+def run_monitor(settings: Settings) -> None:
+    run_started = time.perf_counter()
+    config = load_source_config()
+    db = MongoDBService(settings.mongodb_uri, settings.mongodb_database)
+    try:
+        db.initialize()
+        _record_health(db, "mongodb", "MongoDB", True, processed=True)
+        gemini = GeminiService(
+            settings.gemini_api_key,
+            settings.gemini_model,
+            settings.gemini_max_attempts,
+            settings.gemini_retry_base_delay_seconds,
+            settings.gemini_retry_max_delay_seconds,
+        )
+        # Model validation is performed by the dedicated integration workflow.
+        # Repeating the metadata API call every 15 minutes adds latency and can
+        # prevent valid generation requests during transient Gemini outages.
+        db.set_state("last_execution_started", utc_now())
+        telegram = TelegramService(settings.telegram_bot_token, settings.telegram_chat_id)
+        stage_started = time.perf_counter()
+        try:
+            TelegramCommands(db, telegram, settings.telegram_allowed_user_id).process_pending()
+        except Exception as exc:
+            _record_health(db, "telegram", "Telegram", False, error=type(exc).__name__)
+            LOG.warning("Telegram command processing failed (%s)", type(exc).__name__)
+        LOG.info("[TIMING] Telegram command processing: %.2fs", time.perf_counter() - stage_started)
+        stage_started = time.perf_counter()
+        collected, health = collect_news(config, settings, db)
+        LOG.info("[TIMING] Source collection and candidate selection: %.2fs", time.perf_counter() - stage_started)
+        LOG.info("Collected %d candidate articles (per-run limit: %d)", len(collected), settings.max_articles_per_run)
+        LOG.info(
+            "Source health: %d healthy, %d failed",
+            sum(1 for item in health if item["ok"]),
+            sum(1 for item in health if not item["ok"]),
+        )
+        stage_started = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(collected)))) as executor:
+            futures = [executor.submit(_extract_if_needed, article) for article in collected]
+            collected = _merge_candidates([future.result() for future in as_completed(futures)])
+        LOG.info("[TIMING] Article extraction: %.2fs", time.perf_counter() - stage_started)
+        extraction_failures = sum(bool(article.get("_extraction_error")) for article in collected)
+        _record_health(
+            db,
+            "article_extraction",
+            "Article extraction",
+            extraction_failures == 0,
+            len(collected) - extraction_failures,
+            error="one or more extraction requests failed" if extraction_failures else None,
+            processed=True,
+        )
+        for article in collected:
+            article.pop("_extraction_error", None)
+        successful = 0
+        stage_started = time.perf_counter()
+        for article in collected:
+            try:
+                successful += int(
+                    process_article(
+                        article,
+                        db,
+                        gemini,
+                        settings.max_article_age_hours,
+                    )
+                )
+            except Exception as exc:
+                LOG.error(
+                    "Failed to process article %s (%s)",
+                    article.get("title", "untitled"),
+                    type(exc).__name__,
+                )
+        LOG.info("[TIMING] Gemini analysis and database saves: %.2fs", time.perf_counter() - stage_started)
+        stage_started = time.perf_counter()
+        delivered = deliver_pending_notifications(db, telegram, settings.max_articles_per_run)
+        LOG.info("[TIMING] Telegram notification delivery: %.2fs", time.perf_counter() - stage_started)
+        db.set_state("last_successful_news_check", utc_now())
+        db.set_state("last_execution_completed", utc_now())
+        duration = round(time.perf_counter() - run_started, 2)
+        db.set_state("last_execution_duration_seconds", duration)
+        db.set_state("last_execution_candidate_count", len(collected))
+        db.set_state("last_execution_processed_count", successful)
+        db.set_state("last_execution_alert_count", delivered)
+        LOG.info(
+            "Processed %d of %d candidate articles and delivered %d immediate alerts in %.2fs",
+            successful,
+            len(collected),
+            delivered,
+            duration,
+        )
+    finally:
+        db.close()
+
+
+def run_digest(settings: Settings, digest_type: str) -> None:
+    db = MongoDBService(settings.mongodb_uri, settings.mongodb_database)
+    try:
+        db.initialize()
+        _record_health(db, "mongodb", "MongoDB", True, processed=True)
+        telegram = TelegramService(settings.telegram_bot_token, settings.telegram_chat_id)
+        now = utc_now()
+        window_start, window_end = digest_period(digest_type, now)
+        period_key = window_end
+        if not db.reserve_digest(digest_type, period_key):
+            LOG.info("Skipping %s digest: this period is already being delivered or was sent", digest_type)
+            return
+        articles = db.get_articles_for_period(window_start, window_end, limit=100)
+        eligible = [
+            item for item in articles
+            if item.get("english_summary")
+            and item.get("sinhala_summary")
+            and item.get("content_status") != "insufficient_content"
+            and item.get("importance") in {"MEDIUM", "LOW"}
+            and is_usable_source_url(item.get("original_url") or item.get("url"))
+        ]
+        text, _, end = build_digest(
+            eligible,
+            digest_type,
+            now,
+            period_start=window_start,
+            period_end=window_end,
+        )
+        try:
+            telegram.send_text(text)
+            _record_health(db, "telegram", "Telegram", True, 1, processed=True)
+            db.set_state("last_telegram_success", utc_now())
+            db.update_digest(
+                digest_type,
+                period_key,
+                window_start,
+                end,
+                [item["article_id"] for item in eligible[:20]],
+                "sent",
+                text=text,
+            )
+            db.mark_digest_articles([item["article_id"] for item in eligible[:20]])
+        except Exception:
+            _record_health(db, "telegram", "Telegram", False, error="delivery failed")
+            db.update_digest(digest_type, period_key, window_start, now, [], "failed")
+            raise
+        LOG.info("Sent %s digest with %d articles", digest_type, len(eligible))
+    finally:
+        db.close()
+
+
+def main() -> None:
+    configure_logging()
+    parser = argparse.ArgumentParser(description="Personal bilingual AI news assistant")
+    parser.add_argument("task", choices=("monitor", "daily", "weekly", "commands"), nargs="?", default="monitor")
+    args = parser.parse_args()
+    settings = Settings.from_env(require_gemini=args.task == "monitor")
+    if args.task == "monitor":
+        run_monitor(settings)
+    elif args.task == "commands":
+        db = MongoDBService(settings.mongodb_uri, settings.mongodb_database)
+        try:
+            db.initialize()
+            TelegramCommands(
+                db,
+                TelegramService(settings.telegram_bot_token, settings.telegram_chat_id),
+                settings.telegram_allowed_user_id,
+            ).process_pending()
+        finally:
+            db.close()
+    else:
+        run_digest(settings, args.task)
+
+
+if __name__ == "__main__":
+    main()
+

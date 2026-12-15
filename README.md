@@ -1,0 +1,193 @@
+# Personal AI News Assistant
+
+A serverless-style Python news monitor that runs on GitHub Actions, analyzes new stories with Gemini, and sends concise English/Sinhala updates to Telegram. MongoDB Atlas stores state between temporary runners.
+
+The collector covers a configurable set of verified publisher feeds, regional Google News RSS searches, arXiv, and selected GitHub releases. This is a broad, configurable selection—not a claim to monitor the entire internet. Article access and feed availability depend on each publisher.
+
+## Architecture
+
+```text
+GitHub Actions schedule/manual run
+  -> RSS/Atom + regional Google News + arXiv + GitHub releases
+  -> URL/content/headline duplicate checks
+  -> bounded, public-HTTP article extraction
+  -> deterministic importance and source verification
+  -> Gemini structured English/Sinhala analysis
+  -> MongoDB persistence + Telegram delivery
+```
+
+GitHub Actions is the only scheduler. There is no web application, polling server, dashboard, or persistent host. Telegram commands are checked with `getUpdates` during scheduled monitor runs; commands are not instantaneous when the workflow is delayed.
+
+## What is included
+
+- Configurable RSS/Atom source registry in `config/sources.yaml`; new publisher feeds were checked for valid responses on 2026-12-10. The ESA feed that returned 404 is disabled, and The Verge feed timed out during validation, so feed availability is not guaranteed.
+- Regional Google News searches (one region per run, rotated over time), arXiv categories `cs.AI`, `cs.LG`, `cs.RO`, and `astro-ph`, and periodically checked GitHub releases.
+- Google News publisher destinations are extracted from supported wrapper URLs or resolved through redirects/canonical links. Telegram labels unresolved Google News links as discovery links rather than publisher articles.
+- Bounded HTTP article extraction, timeouts, redirect validation, and source health records. Each destination is resolved and checked before connecting directly to a public IP; redirects are checked and pinned separately, with the original host retained for HTTP/TLS validation.
+- Automation coverage includes Open Robotics Discourse and its robotics/ROS 2 topic feeds, The Robot Report, and Robohub. These configured feed endpoints were checked for valid feed responses; availability can change.
+- Duplicate checks by normalized URL, content hash, and conservative title similarity.
+- Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
+- Gemini bilingual analysis with local JSON validation and explicit content/verification status.
+- Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
+- MongoDB indexes, notification reservations, Telegram update offsets, and TTL cleanup indexes.
+- `/start`, `/help`, `/latest`, `/daily`, `/weekly`, and `/status` commands, restricted to the configured Telegram user ID.
+- Unit tests that mock external services; real API credentials are not required for tests.
+
+Gemini output is model-generated and can still be wrong. The bot preserves source links, labels primary/preliminary/single-source items, avoids claiming corroboration it did not perform, and does not send articles with no usable source URL. A source's tier is a routing hint, not a guarantee of accuracy.
+
+## Requirements
+
+- Python 3.12
+- A GitHub repository with Actions enabled
+- Gemini API access and a Gemini API key
+- Telegram bot token, destination chat ID, and your numeric Telegram user ID
+- MongoDB Atlas database and a MongoDB database user
+
+Do not paste tokens, passwords, connection strings, or API keys into source files, commits, issues, or chat. Any credentials previously shared in chat should be revoked/rotated before deployment.
+
+## Local setup
+
+1. Install Python 3.12.
+2. In the project folder, create and activate a virtual environment:
+
+   ```powershell
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   ```
+
+3. Install application and test dependencies:
+
+   ```powershell
+   python -m pip install -r requirements-dev.txt
+   ```
+
+4. Copy `.env.example` to `.env` and fill it locally. Keep `.env` untracked.
+5. Run a one-time monitor or digest:
+
+   ```powershell
+   python main.py monitor
+   python main.py daily
+   ```
+
+The first monitor run creates MongoDB indexes and may process multiple unseen articles. Use a test Telegram bot and test database first if you want to inspect behavior without sending messages to your main chat.
+
+## Create/configure the services
+
+### Gemini
+
+Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMINI_MODEL` explicitly in GitHub Repository Variables (or `.env` locally); the application does not silently select a model. As checked against Google's model documentation on 2026-12-10, `gemini-4-hydrogen` is a stable text-generation model with structured-output support, but capacity can still cause temporary 503 responses. The monitor validates that the configured model supports `generateContent` before collecting news and retries temporary network, rate-limit, and server errors with a capped exponential delay. An unavailable or unsupported model and invalid credentials fail without retrying indefinitely.
+
+### Telegram
+
+1. Create a bot with Telegram's official `@BotFather` and keep its token private.
+2. Add the bot to your own private chat and send `/start`.
+3. Set `TELEGRAM_CHAT_ID` to the destination chat and `TELEGRAM_ALLOWED_USER_ID` to your numeric Telegram account ID. The chat ID and user ID are identifiers; the bot token is a credential.
+4. The bot uses `getUpdates`, not a webhook or long-polling server. Its scheduled command check is limited by GitHub Actions timing.
+
+### MongoDB Atlas
+
+1. Create a MongoDB Atlas 7.0+ cluster and a dedicated database user with only the permissions needed for this database. MongoDB 7.0+ is needed for the partial TTL indexes that apply different retention periods to daily and weekly digests.
+2. Copy the `mongodb+srv://...` connection string into `MONGODB_URI`; select a database using `MONGODB_DATABASE` or leave the default.
+3. Keep TLS enabled (the SRV URI does this by default), use a strong unique database password, and restrict network access where feasible.
+4. GitHub-hosted runner egress IPs can change and may require a maintained allowlist. If you choose Atlas's broad `0.0.0.0/0` network rule to make hosted runners connect, understand that it exposes the database endpoint to the internet; compensate with a dedicated least-privilege user, strong rotated credentials, and no public database permissions. Never commit the URI.
+
+MongoDB TTL deletion is asynchronous: expired records may remain briefly after their expiry time. Articles and notification records expire after 30 days; daily digest records after 30 days; weekly digest records after 90 days. Source configuration and bot state do not expire. Index initialization is idempotent.
+
+Daily digests select articles published in the completed 24-hour window ending at 21:00 Asia/Colombo. Weekly digests select the completed seven-day window ending Sunday at 22:00 Asia/Colombo. The start is included and the end is excluded; selection uses `published_at`, not when an article happened to be collected. A manual run before its scheduled boundary sends the most recently completed window.
+
+## GitHub deployment
+
+Push this project to a GitHub repository. Under **Settings → Secrets and variables → Actions**, add these repository secrets:
+
+| Secret | Value |
+|---|---|
+| `GEMINI_API_KEY` | Gemini API key |
+| `MONGODB_URI` | Atlas connection string |
+| `TELEGRAM_BOT_TOKEN` | Telegram bot token |
+| `TELEGRAM_CHAT_ID` | Destination chat ID |
+| `TELEGRAM_ALLOWED_USER_ID` | Authorized numeric Telegram user ID |
+
+Set these GitHub Repository Variables:
+
+| Variable | Default |
+|---|---|
+| `GEMINI_MODEL` | Required; `gemini-4-hydrogen` is currently documented as stable and supports structured output |
+| `MONGODB_DATABASE` | `personal_ai_news` |
+| `MAX_ARTICLE_AGE_HOURS` | `48` (maximum publication age for immediate alerts) |
+| `TELEGRAM_CHAT_ID` | Destination chat identifier |
+| `TELEGRAM_ALLOWED_USER_ID` | Authorized numeric Telegram user ID |
+| `GEMINI_MAX_ATTEMPTS` | `3` total attempts, including the first request (maximum `10`) |
+| `GEMINI_RETRY_BASE_DELAY_SECONDS` | `1` |
+| `GEMINI_RETRY_MAX_DELAY_SECONDS` | `8` |
+
+The monitor, daily-digest, and weekly-digest workflows prefer Telegram identifiers from Repository Variables and accept the existing `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_ID` secrets as a migration fallback.
+
+### Integration checks
+
+The **Newsbot Integration Tests** workflow is manually triggered from **Actions → Newsbot Integration Tests → Run workflow**. It independently checks MongoDB, Gemini model validation, English generation, Sinhala generation, Telegram bot authentication, and Telegram delivery, then prints a summary even if one check fails. It reuses `MONGODB_URI` but directs all test data operations to the separate `newsbot_integration_tests` database, not the production database. The MongoDB user must have permission to write to that test database. Each temporary record is deleted in a `finally` cleanup path.
+
+The workflow maps the existing `TELEGRAM_CHAT_ID` secret to the integration test chat setting and makes one non-retried `sendMessage` request per workflow execution to avoid duplicate deliveries after an ambiguous network error. Run it only when a message in that configured chat is acceptable. Live integration checks use real external services and may consume Gemini quota; the unit suite does not require credentials.
+
+With all checks configured and delivery enabled, the final step summary is:
+
+```text
+MongoDB: PASS
+Gemini Model Validation: PASS
+Gemini English: PASS
+Gemini Sinhala: PASS
+Telegram Authentication: PASS
+Telegram Delivery: PASS
+FINAL RESULT: ALL INTEGRATION TESTS PASSED
+```
+
+Then open **Actions**, enable workflows if prompted, and manually run **News monitor**. Inspect the log for source health and API failures. Manually run **Daily digest** or **Weekly digest** to test those paths. GitHub scheduled workflows are defined in UTC; they can be delayed during high load and are not an exact-time or uptime guarantee. In a fork, scheduled workflows may be disabled until enabled by a maintainer.
+
+The monitor schedule is every 15 minutes. Daily digest is scheduled for 21:00 Asia/Colombo (15:30 UTC); weekly digest is Sunday 22:00 Asia/Colombo (16:30 UTC). The monitor, daily digest, and weekly digest use separate concurrency groups, so a pending monitor run cannot replace a scheduled digest. GitHub cron does not promise exact start times.
+
+Actions usage is subject to GitHub's current plan, repository visibility, runner, storage, and concurrency limits. A 15-minute schedule can mean up to 96 monitor starts per day before digest runs, and public/private repository billing rules differ. Check the current GitHub Actions billing documentation; free execution is not unlimited or guaranteed.
+
+## Source configuration and health
+
+Edit `config/sources.yaml` to add or disable feed sources. Each enabled source needs a real feed URL, category, source type, tier, language, and description. Test new endpoints before enabling them. The European Space Agency feed is currently disabled because its configured URL returned HTTP 404; re-enable only after validating a replacement. Google News RSS is intended for personal, non-commercial feed-reader use under Google's feed terms; query categories/terms are in `collectors/google_news_collector.py`. arXiv categories are in the YAML configuration.
+
+Failed feeds are logged individually and do not prevent other sources from running. Source status, last success, last error, consecutive failures, and article counts are recorded in MongoDB for RSS/Atom, Google News categories, arXiv, GitHub releases, article extraction, Gemini, Telegram, and MongoDB processing checks. Google News/arXiv availability and publisher access policies may change.
+
+## Telegram and notification behavior
+
+- New HIGH and CRITICAL stories are sent immediately after successful processing.
+- MEDIUM and LOW stories are included in daily and weekly digests; HIGH and CRITICAL immediate alerts are not repeated in digests.
+- A scheduled monitor run does not send a message if no new qualifying story is found.
+- Duplicate detection uses URL/content/headline similarity. It can miss paraphrased event duplicates or occasionally group very similar headlines; it is deliberately conservative.
+- Telegram calls are retried on failures and pending/failed HIGH or CRITICAL alerts are retried on later monitor runs. Delivery status is only set to `sent` after API confirmation. A crash after Telegram accepts a message but before MongoDB records success cannot be made exactly-once by Telegram's API; notification reservations reduce concurrent duplicates but cannot eliminate that distributed-systems edge case.
+- `/latest`, `/daily`, `/weekly`, `/status`, `/start`, and `/help` are authorized using `TELEGRAM_ALLOWED_USER_ID`. Unauthorized updates are ignored.
+- The bot sends no web interface and will not reply until the next successful monitor workflow checks updates.
+
+## Testing
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+python -m compileall -q .
+python -m pytest -q
+```
+
+Tests mock Gemini, Telegram, feeds, and MongoDB. No live credentials are needed. Run these commands from the project root using Python 3.12. Do not run deployment workflows against production credentials until local tests pass.
+
+The `Python tests` GitHub Actions workflow runs the test suite on pushes and pull requests using Python 3.12.
+
+To run live integration checks locally, configure the GitHub workflow's environment values without putting credentials in source control, then run `python -m scripts.integration_checks`. Use the separate test database and leave `TELEGRAM_TEST_DELIVERY=skip` unless you explicitly want one message sent to the test chat.
+
+## Troubleshooting
+
+- **Missing environment variables:** Check spelling in `.env` or Actions secrets. Secrets are not available to workflows from some fork contexts.
+- **MongoDB timeout:** Check URI encoding, Atlas database user, TLS, IP access list, and runner egress policy.
+- **Telegram `getUpdates` conflict:** Ensure no other long-running client is polling this bot. This project does not use a webhook.
+- **Telegram unauthorized:** Verify both the destination chat ID and numeric allowed user ID.
+- **Gemini quota/model error:** Check account quota and current model names; set `GEMINI_MODEL` to an available model.
+- **No messages:** A source may have no new articles; an item must have content to summarize, a valid original URL, and HIGH/CRITICAL importance for an immediate alert.
+- **Scheduled workflow missing:** Confirm Actions are enabled and inspect repository schedule restrictions and workflow file placement on the default branch.
+
+## Limitations
+
+This is a best-effort personal news collector, not a fact-checking newsroom or a full-text archive. Websites can block extraction, content may be partial, sources can change feed URLs, free quotas may change, and GitHub scheduled runs may be delayed or skipped. The implementation uses source tiers and available corroboration but currently does not perform cross-publisher claim-level corroboration automatically.

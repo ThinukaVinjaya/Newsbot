@@ -1,0 +1,75 @@
+import pytest
+
+from config.settings import Settings
+
+
+def set_required_environment(monkeypatch):
+    values = {
+        "MONGODB_URI": "mongodb://example.invalid",
+        "TELEGRAM_BOT_TOKEN": "test-token",
+        "TELEGRAM_CHAT_ID": "123",
+        "TELEGRAM_ALLOWED_USER_ID": "456",
+        "GEMINI_API_KEY": "test-key",
+        "GEMINI_MODEL": "test-model",
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+
+
+def test_settings_load_maximum_article_age_and_reject_non_positive_value(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.setenv("MAX_ARTICLE_AGE_HOURS", "36")
+    assert Settings.from_env().max_article_age_hours == 36
+
+    monkeypatch.setenv("MAX_ARTICLE_AGE_HOURS", "0")
+    with pytest.raises(RuntimeError, match="MAX_ARTICLE_AGE_HOURS"):
+        Settings.from_env()
+
+
+def test_settings_validate_gemini_model_and_retry_configuration(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "4")
+    monkeypatch.setenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "2")
+    monkeypatch.setenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "6")
+    settings = Settings.from_env()
+    assert settings.gemini_model == "test-model"
+    assert settings.gemini_max_attempts == 4
+    assert settings.gemini_retry_max_delay_seconds == 6
+
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "0")
+    with pytest.raises(RuntimeError, match="GEMINI_MAX_ATTEMPTS"):
+        Settings.from_env()
+
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "1")
+    with pytest.raises(RuntimeError, match="retry delays"):
+        Settings.from_env()
+
+
+def test_settings_reject_missing_credentials_and_invalid_user_id(monkeypatch):
+    for key in (
+        "MONGODB_URI",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TELEGRAM_ALLOWED_USER_ID",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(RuntimeError, match="Missing required environment variables"):
+        Settings.from_env()
+
+    set_required_environment(monkeypatch)
+    monkeypatch.delenv("GEMINI_MODEL")
+    with pytest.raises(RuntimeError, match="GEMINI_MODEL"):
+        Settings.from_env()
+    set_required_environment(monkeypatch)
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_ID", "not-a-number")
+    with pytest.raises(RuntimeError, match="must be valid numbers"):
+        Settings.from_env()
+
+
+def test_settings_default_monitoring_batch_is_bounded(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.delenv("MAX_ARTICLES_PER_RUN", raising=False)
+    assert Settings.from_env().max_articles_per_run == 8

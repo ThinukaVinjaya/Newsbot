@@ -1,0 +1,104 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from reports.digests import build_digest, digest_period
+
+
+def test_daily_digest_includes_lower_importance_and_bilingual_text():
+    text, start, end = build_digest(
+        [
+            {"importance": "LOW", "title": "Story", "english_summary": "English", "sinhala_summary": "සිංහල", "url": "https://example.com"},
+            {"importance": "HIGH", "title": "Immediate alert"},
+        ],
+        "daily",
+        datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    assert "Story" in text
+    assert "සිංහල" in text
+    assert "Immediate alert" not in text
+    assert (end - start).days == 1
+
+
+def test_weekly_digest_does_not_repeat_immediate_alerts():
+    text, _, _ = build_digest(
+        [
+            {"importance": "CRITICAL", "title": "Already alerted"},
+            {"importance": "HIGH", "title": "Already sent"},
+            {"importance": "MEDIUM", "title": "Digest story", "english_summary": "English", "sinhala_summary": "සිංහල", "url": "https://example.com"},
+        ],
+        "weekly",
+        datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    assert "Digest story" in text
+    assert "Already alerted" not in text
+    assert "Already sent" not in text
+
+
+def test_digest_rejects_unknown_period():
+    with pytest.raises(ValueError):
+        build_digest([], "monthly")
+
+
+def test_digest_omits_articles_without_valid_source_links():
+    text, _, _ = build_digest(
+        [
+            {"importance": "MEDIUM", "title": "No link", "url": "javascript:alert(1)"},
+            {"importance": "LOW", "title": "Has link", "url": "https://example.com/story"},
+        ],
+        "daily",
+        datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+    assert "No link" not in text
+    assert "Has link" in text
+
+
+def test_digest_period_filter_includes_start_and_excludes_end():
+    start = datetime(2026, 12, 9, 15, 30, tzinfo=timezone.utc)
+    end = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+    text, actual_start, actual_end = build_digest(
+        [
+            {"importance": "LOW", "title": "Before", "url": "https://example.com/before",
+             "published_at": start - timedelta(seconds=1)},
+            {"importance": "LOW", "title": "At start", "url": "https://example.com/start",
+             "published_at": start},
+            {"importance": "MEDIUM", "title": "At end", "url": "https://example.com/end",
+             "published_at": end},
+        ],
+        "daily",
+        period_start=start,
+        period_end=end,
+    )
+    assert actual_start == start
+    assert actual_end == end
+    assert "At start" in text
+    assert "Before" not in text
+    assert "At end" not in text
+
+
+def test_daily_period_uses_previous_completed_colombo_21_hour_boundary():
+    start, end = digest_period(
+        "daily",
+        datetime(2026, 12, 10, 15, 31, tzinfo=timezone.utc),
+    )
+    assert start == datetime(2026, 12, 9, 15, 30, tzinfo=timezone.utc)
+    assert end == datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
+
+
+def test_weekly_period_uses_previous_sunday_22_hour_boundary():
+    start, end = digest_period(
+        "weekly",
+        datetime(2026, 12, 13, 16, 31, tzinfo=timezone.utc),
+    )
+    assert start == datetime(2026, 12, 6, 16, 30, tzinfo=timezone.utc)
+    assert end == datetime(2026, 12, 13, 16, 30, tzinfo=timezone.utc)
+
+
+def test_pre_schedule_run_uses_the_most_recent_completed_period():
+    start, end = digest_period(
+        "daily",
+        datetime(2026, 12, 10, 15, 29, tzinfo=timezone.utc),
+    )
+    assert start == datetime(2026, 12, 8, 15, 30, tzinfo=timezone.utc)
+    assert end == datetime(2026, 12, 9, 15, 30, tzinfo=timezone.utc)
+

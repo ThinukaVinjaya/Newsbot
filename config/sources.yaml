@@ -1,0 +1,172 @@
+sources:
+  - name: NASA News Releases
+    category: Astronomy and Space
+    source_url: https://www.nasa.gov/news-release/feed/
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    language: en
+    description: Official NASA news releases. Endpoint verified 2026-12-10.
+  - name: European Space Agency
+    category: Astronomy and Space
+    source_url: https://www.esa.int/rss/latest-news-homepage.en.rss
+    source_type: rss
+    source_tier: 1
+    enabled: false
+    language: en
+    description: Official ESA news; the configured RSS endpoint returned HTTP 404 during validation. Re-enable only after confirming a replacement feed.
+  - name: Google DeepMind
+    category: Artificial Intelligence
+    source_url: https://deepmind.google/blog/rss.xml
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    language: en
+    description: Official Google DeepMind blog. Endpoint verified 2026-12-10.
+  - name: OpenAI News
+    category: Artificial Intelligence
+    source_url: https://openai.com/news/rss.xml
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    language: en
+    description: Official OpenAI product, research, and company news. Endpoint verified 2026-12-10.
+  - name: Hugging Face Blog
+    category: Artificial Intelligence
+    source_url: https://huggingface.co/blog/feed.xml
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    language: en
+    description: Official Hugging Face engineering and research blog. Endpoint verified 2026-12-10.
+  - name: NVIDIA Blog
+    category: Artificial Intelligence
+    source_url: https://blogs.nvidia.com/feed/
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    language: en
+    description: Official NVIDIA announcements and engineering news. Endpoint verified 2026-12-10.
+  - name: Ars Technica
+    category: Technology
+    source_url: https://feeds.arstechnica.com/arstechnica/index
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Established technology publication. Endpoint verified 2026-12-10.
+  - name: The Verge
+    category: Technology
+    source_url: https://www.theverge.com/rss/index.xml
+    source_type: atom
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Technology news and analysis. Endpoint verified 2026-12-10.
+  - name: MIT Technology Review
+    category: Technology
+    source_url: https://www.technologyreview.com/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Technology reporting and analysis. Endpoint verified 2026-12-10.
+  - name: The Register
+    category: Technology
+    source_url: https://www.theregister.com/headlines.atom
+    source_type: atom
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Independent enterprise technology reporting. Endpoint verified 2026-12-10.
+  - name: TechCrunch
+    category: Technology
+    source_url: https://techcrunch.com/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Technology industry and product reporting. Endpoint verified 2026-12-10.
+  - name: Space.com
+    category: Astronomy and Space
+    source_url: https://www.space.com/feeds.xml
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Space and astronomy reporting. Endpoint verified 2026-12-10.
+  - name: SpaceNews
+    category: Astronomy and Space
+    source_url: https://spacenews.com/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Specialist space industry reporting. Endpoint verified 2026-12-10.
+  - name: Universe Today
+    category: Astronomy and Space
+    source_url: https://www.universetoday.com/rss.xml
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Astronomy and space news coverage. Endpoint verified 2026-12-10.
+  - name: Open Robotics Discourse
+    category: Automation
+    source_url: https://discourse.openrobotics.org/latest.rss
+    source_type: rss
+    source_tier: 3
+    enabled: true
+    language: en
+    description: Community and project updates from the ROS ecosystem. Endpoint verified 2026-12-10.
+  - name: Open Robotics Robotics Tag
+    category: Automation
+    source_url: https://discourse.openrobotics.org/tag/robotics.rss
+    source_type: rss
+    source_tier: 3
+    enabled: true
+    language: en
+    description: Robotics-tagged discussions from the ROS community. Endpoint verified 2026-12-10.
+  - name: Open Robotics ROS 2 Tag
+    category: Automation
+    source_url: https://discourse.openrobotics.org/tag/ros2.rss
+    source_type: rss
+    source_tier: 3
+    enabled: true
+    language: en
+    description: ROS 2 ecosystem discussions from the Open Robotics community. Endpoint verified 2026-12-10.
+  - name: The Robot Report
+    category: Automation
+    source_url: https://www.therobotreport.com/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Independent robotics and automation industry reporting. Endpoint verified 2026-12-10.
+  - name: Robohub
+    category: Automation
+    source_url: https://robohub.org/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    language: en
+    description: Robotics research and industry publication. Endpoint verified 2026-12-10.
+google_news:
+  enabled: true
+  personal_use_only: true
+  languages:
+    - language: en
+      region: US
+    - language: en
+      region: GB
+    - language: en
+      region: IN
+    - language: en
+      region: SG
+arxiv:
+  enabled: true
+  categories:
+    - cs.AI
+    - cs.LG
+    - cs.RO
+    - astro-ph

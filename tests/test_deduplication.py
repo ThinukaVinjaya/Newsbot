@@ -1,0 +1,48 @@
+import pytest
+
+from services.deduplication_service import content_hash, find_duplicate, title_similarity
+from utils.url_utils import normalize_url
+
+
+def test_normalize_url_drops_tracking_and_fragment():
+    assert normalize_url("HTTPS://Example.com/a/?utm_source=x#part") == "https://example.com/a"
+
+
+def test_invalid_or_non_http_url_is_rejected():
+    with pytest.raises(ValueError):
+        normalize_url("file:///etc/passwd")
+
+
+def test_duplicate_uses_normalized_url_and_similar_titles():
+    existing = [{"normalized_url": "https://example.com/story", "title": "New AI model announced", "category": "AI"}]
+    by_url = find_duplicate({"url": "https://example.com/story?utm_medium=rss"}, existing)
+    by_title = find_duplicate(
+        {"url": "https://other.example/story", "title": "New AI model announced", "category": "AI"},
+        existing,
+    )
+    assert by_url is existing[0]
+    assert by_title is existing[0]
+    assert title_similarity("New AI model announced", "New AI model announced") == 1
+
+
+def test_empty_or_short_content_does_not_produce_a_shared_duplicate_hash():
+    assert content_hash({"title": "Different story", "content": ""}) is None
+    assert content_hash({"content": "short"}) is None
+
+
+def test_identical_extracted_text_does_not_merge_unrelated_headlines():
+    shared = "A standard publisher footer and generic article text. " * 8
+    article = {
+        "url": "https://one.example/story",
+        "title": "New telescope finds distant exoplanet",
+        "category": "Astronomy and Space",
+        "content": shared,
+    }
+    existing = [{
+        "normalized_url": "https://two.example/story",
+        "title": "Robotics firm opens regional research center",
+        "category": "Astronomy and Space",
+        "content_hash": content_hash({"content": shared}),
+    }]
+    assert find_duplicate(article, existing) is None
+

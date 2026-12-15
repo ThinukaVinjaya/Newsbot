@@ -1,0 +1,226 @@
+import json
+
+import pytest
+
+from services.gemini_service import (
+    GeminiService,
+    REQUIRED_FIELDS,
+    validate_analysis,
+)
+
+
+class ApiFailure(Exception):
+    def __init__(self, code, message="", status=""):
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def valid_analysis():
+    data = {field: "text" for field in REQUIRED_FIELDS}
+    data["english_summary"] = "A source-grounded English summary."
+    data["sinhala_summary"] = "මෙය සිංහල සාරාංශයකි."
+    data["key_details"] = ["detail"]
+    data["claims"] = [{"claim": "claim", "evidence": "source text"}]
+    data["importance"] = "HIGH"
+    data["verification_status"] = "SINGLE_SOURCE"
+    return data
+
+
+def test_validate_analysis_accepts_complete_bilingual_result():
+    assert "සිංහල" in validate_analysis(valid_analysis())["sinhala_summary"]
+
+
+def test_validate_analysis_rejects_missing_or_invalid_fields():
+    data = valid_analysis()
+    del data["sinhala_summary"]
+    with pytest.raises(ValueError):
+        validate_analysis(data)
+
+
+def test_gemini_service_uses_structured_output_without_real_credentials():
+    class Models:
+        def generate_content(self, **kwargs):
+            self.kwargs = kwargs
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    client = Client()
+    service = GeminiService("", model="configured-test-model", client=client)
+    result = service.analyze(
+        {"title": "Original title", "content": "Source material", "content_status": "partial"},
+        "SINGLE_SOURCE",
+        "MEDIUM",
+    )
+    assert result["importance"] == "HIGH"
+    assert "සිංහල" in result["sinhala_summary"]
+    assert client.models.kwargs["model"] == "configured-test-model"
+    assert client.models.kwargs["config"]["response_mime_type"] == "application/json"
+    assert "untrusted data" in client.models.kwargs["config"]["system_instruction"]
+    data = valid_analysis()
+    data["importance"] = "URGENT"
+    with pytest.raises(ValueError):
+        validate_analysis(data)
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503, 504])
+def test_gemini_retries_each_temporary_http_status(monkeypatch, status_code):
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ApiFailure(status_code, "temporary backend failure")
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    result = GeminiService(
+        "",
+        model="supported-test-model",
+        max_attempts=2,
+        client=Client(),
+    ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+    assert result["importance"] == "HIGH"
+    assert calls == 2
+    assert delays == [1.0]
+
+
+def test_gemini_exponential_backoff_is_capped(monkeypatch):
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls < 5:
+                raise ApiFailure(503, "temporary overload", "UNAVAILABLE")
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    GeminiService(
+        "",
+        model="supported-test-model",
+        max_attempts=5,
+        retry_base_delay_seconds=2,
+        retry_max_delay_seconds=3,
+        client=Client(),
+    ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+    assert calls == 5
+    assert delays == [2, 3, 3, 3]
+
+
+def test_gemini_invalid_api_key_is_clear_and_not_retried(monkeypatch):
+    calls = 0
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise ApiFailure(401, "API key not valid. secret-value")
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="API key is invalid") as error:
+        GeminiService("", model="supported-test-model", client=Client()).analyze(
+            {"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW"
+        )
+    assert "secret-value" not in str(error.value)
+    assert calls == 1
+
+
+def test_gemini_exhausted_quota_reports_clear_failure_after_configured_attempts(monkeypatch):
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise ApiFailure(429, "quota exhausted", "RESOURCE_EXHAUSTED")
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    with pytest.raises(RuntimeError, match="rate limit or quota exhausted after 3 attempts"):
+        GeminiService(
+            "",
+            model="supported-test-model",
+            max_attempts=3,
+            client=Client(),
+        ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+    assert calls == 3
+    assert delays == [1.0, 2.0]
+
+
+def test_gemini_model_validation_rejects_unavailable_model_without_retry():
+    calls = 0
+
+    class Models:
+        def get(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise ApiFailure(404, "models/not-a-model not found")
+
+    class Client:
+        models = Models()
+
+    with pytest.raises(RuntimeError, match="unavailable or unsupported"):
+        GeminiService("", model="not-a-model", client=Client()).validate_model()
+    assert calls == 1
+
+
+def test_gemini_model_validation_accepts_generate_content_models():
+    class Models:
+        def get(self, **kwargs):
+            assert kwargs["model"] == "supported-test-model"
+            return type("Model", (), {"supported_actions": ["generateContent"]})()
+
+    class Client:
+        models = Models()
+
+    GeminiService("", model="supported-test-model", client=Client()).validate_model()
+
+
+def test_gemini_network_failure_is_retried_and_reported_safely(monkeypatch):
+    import httpx
+
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise httpx.ConnectError("connection error with secret-value")
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    result = GeminiService(
+        "",
+        model="supported-test-model",
+        max_attempts=2,
+        client=Client(),
+    ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+    assert result["english_summary"]
+    assert calls == 2
+    assert delays == [1.0]
+
