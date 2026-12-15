@@ -4,7 +4,7 @@ name: News monitor
 on:
   schedule:
     - cron: "3,18,33,48 * * * *"
-  workflow_dispatch
+  workflow_dispatch:
 
 permissions:
   contents: read
