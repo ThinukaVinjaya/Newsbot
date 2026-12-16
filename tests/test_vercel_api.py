@@ -1,5 +1,84 @@
+import json
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 import api_runtime
+import main
 import pytest
+from api import daily, index, monitor, weekly
+from config.settings import Settings
+
+
+class FakeDatabase:
+    def __init__(self):
+        self.state = {}
+        self.digest_updates = []
+        self.articles = []
+
+    def initialize(self):
+        pass
+
+    def close(self):
+        pass
+
+    def record_source_health(self, record):
+        pass
+
+    def set_state(self, key, value):
+        self.state[key] = value
+
+    def acquire_execution_lock(self, _key):
+        return "test-lock"
+
+    def release_execution_lock(self, _key, _token):
+        pass
+
+    def reserve_digest(self, _digest_type, _period_key):
+        return True
+
+    def get_articles_for_period(self, _start, _end, limit):
+        assert limit == 100
+        return self.articles
+
+    def update_digest(self, *args, **kwargs):
+        self.digest_updates.append((args, kwargs))
+
+    def mark_digest_articles(self, _article_ids):
+        pass
+
+
+class FakeTelegram:
+    def __init__(self, *_args):
+        self.messages = []
+
+    def send_text(self, text):
+        self.messages.append(text)
+
+
+def configure_task_fakes(monkeypatch):
+    database = FakeDatabase()
+    telegram = FakeTelegram()
+    settings = SimpleNamespace(
+        mongodb_uri="mongodb://unused",
+        mongodb_database="test",
+        gemini_api_key="unused",
+        gemini_model="test-model",
+        gemini_max_attempts=3,
+        gemini_retry_base_delay_seconds=1,
+        gemini_retry_max_delay_seconds=8,
+        telegram_bot_token="unused",
+        telegram_chat_id="test-chat",
+        telegram_allowed_user_id=1,
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        github_token="",
+    )
+    monkeypatch.setattr(Settings, "from_env", lambda **_kwargs: settings)
+    monkeypatch.setattr(main, "MongoDBService", lambda *_args: database)
+    monkeypatch.setattr(main, "TelegramService", lambda *_args: telegram)
+    monkeypatch.setattr(main, "GeminiService", lambda *_args: object())
+    return database, telegram
 
 
 def test_health_check_is_public_and_does_not_run_a_task(monkeypatch):
@@ -16,6 +95,33 @@ def test_health_check_is_public_and_does_not_run_a_task(monkeypatch):
     assert status == 200
     assert body == {"status": "ok", "service": "newsbot"}
     assert allow == "GET"
+
+
+@pytest.mark.parametrize(
+    ("route", "task", "allow_cron_get"),
+    [
+        (index.handler, "health", False),
+        (monitor.handler, "monitor", False),
+        (daily.handler, "daily", True),
+        (weekly.handler, "weekly", True),
+    ],
+)
+def test_each_vercel_file_selects_its_own_task(route, task, allow_cron_get):
+    assert route.task == task
+    assert route.allow_cron_get is allow_cron_get
+
+
+def test_vercel_config_uses_file_routes_and_only_daily_weekly_crons():
+    config_path = Path(__file__).parents[1] / "vercel.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert config["framework"] is None
+    assert "api/**/*.py" in config["functions"]
+    assert config["functions"]["api/telegram/webhook.py"]["maxDuration"] == 60
+    assert {job["path"] for job in config["crons"]} == {
+        "/api/daily",
+        "/api/weekly",
+    }
 
 
 def test_scheduled_tasks_require_a_bearer_secret(monkeypatch):
@@ -46,14 +152,23 @@ def test_scheduled_tasks_fail_closed_without_configured_secret(monkeypatch):
     )
 
     assert status == 503
-    assert body == {"error": "service_unavailable"}
+    assert body == {
+        "ok": False,
+        "status": "failed",
+        "error": "service_unavailable",
+    }
 
 
 @pytest.mark.parametrize("task", ["monitor", "daily", "weekly"])
 def test_authenticated_api_routes_call_existing_task_logic(monkeypatch, task):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     task_calls = []
-    monkeypatch.setattr(api_runtime, "execute_task", task_calls.append)
+
+    def execute(task_name):
+        task_calls.append(task_name)
+        return {"status": "succeeded", "article_count": 2}
+
+    monkeypatch.setattr(api_runtime, "execute_task", execute)
 
     status, body, _ = api_runtime.dispatch_request(
         task,
@@ -62,13 +177,75 @@ def test_authenticated_api_routes_call_existing_task_logic(monkeypatch, task):
     )
 
     assert status == 200
-    assert body == {"ok": True, "task": task}
+    assert body == {
+        "status": "succeeded",
+        "article_count": 2,
+        "ok": True,
+        "task": task,
+    }
     assert task_calls == [task]
 
 
-def test_locked_monitor_returns_conflict(monkeypatch):
+def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
+    monkeypatch,
+):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
-    monkeypatch.setattr(api_runtime, "execute_task", lambda _task: False)
+    database, _telegram = configure_task_fakes(monkeypatch)
+    monkeypatch.setattr(main, "collect_news", lambda *_args: ([], []))
+    monkeypatch.setattr(main, "deliver_pending_notifications", lambda *_args: 0)
+
+    status, body, _ = api_runtime.dispatch_request(
+        "monitor",
+        "POST",
+        "Bearer test-secret",
+    )
+
+    assert status == 200
+    assert body == {
+        "status": "no_new_articles",
+        "candidate_count": 0,
+        "processed_count": 0,
+        "alert_count": 0,
+        "ok": True,
+        "task": "monitor",
+    }
+    assert database.state["last_execution_completed"]
+
+
+def test_monitor_route_reports_candidates_processed_by_existing_monitor(
+    monkeypatch,
+):
+    monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
+    configure_task_fakes(monkeypatch)
+    article = {
+        "title": "Test news article",
+        "url": "https://example.com/story",
+        "category": "Technology",
+        "publisher": "Example",
+        "source_type": "rss",
+    }
+    monkeypatch.setattr(main, "collect_news", lambda *_args: ([article], []))
+    monkeypatch.setattr(main, "_extract_if_needed", lambda item: item)
+    monkeypatch.setattr(main, "process_article", lambda *_args: True)
+    monkeypatch.setattr(main, "deliver_pending_notifications", lambda *_args: 0)
+
+    status, body, _ = api_runtime.dispatch_request(
+        "monitor",
+        "POST",
+        "Bearer test-secret",
+    )
+
+    assert status == 200
+    assert body["status"] == "succeeded"
+    assert body["candidate_count"] == 1
+    assert body["processed_count"] == 1
+    assert body["alert_count"] == 0
+
+
+def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
+    monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
+    database, _telegram = configure_task_fakes(monkeypatch)
+    database.acquire_execution_lock = lambda _key: None
 
     status, body, _ = api_runtime.dispatch_request(
         "monitor",
@@ -77,14 +254,98 @@ def test_locked_monitor_returns_conflict(monkeypatch):
     )
 
     assert status == 409
-    assert body == {"error": "task_already_running"}
+    assert body["status"] == "skipped"
+    assert body["error"] == "task_already_running"
+
+
+@pytest.mark.parametrize("task", ["daily", "weekly"])
+def test_digest_routes_run_existing_digest_and_report_empty_period(
+    monkeypatch,
+    task,
+):
+    monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
+    database, telegram = configure_task_fakes(monkeypatch)
+
+    status, body, _ = api_runtime.dispatch_request(
+        task,
+        "POST",
+        "Bearer test-secret",
+    )
+
+    assert status == 200
+    assert body["status"] == "no_new_articles"
+    assert body["article_count"] == 0
+    assert body["task"] == task
+    assert database.digest_updates[0][0][0] == task
+    assert "No qualifying new stories" in telegram.messages[0]
+
+
+def test_digest_routes_return_article_count_after_existing_digest_logic(
+    monkeypatch,
+):
+    monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
+    database, telegram = configure_task_fakes(monkeypatch)
+    now = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(main, "utc_now", lambda: now)
+    monkeypatch.setattr(
+        main,
+        "digest_period",
+        lambda _task, current: (current - timedelta(days=1), current),
+    )
+    database.articles = [
+        {
+            "article_id": "story-1",
+            "importance": "LOW",
+            "title": "Test digest story",
+            "english_summary": "English summary",
+            "sinhala_summary": "සිංහල සාරාංශය",
+            "content_status": "full",
+            "notification_status": "digest_eligible",
+            "url": "https://example.com/story",
+            "published_at": now - timedelta(hours=1),
+        }
+    ]
+
+    status, body, _ = api_runtime.dispatch_request(
+        "daily",
+        "POST",
+        "Bearer test-secret",
+    )
+
+    assert status == 200
+    assert body["status"] == "succeeded"
+    assert body["article_count"] == 1
+    assert "Test digest story" in telegram.messages[0]
+
+
+def test_locked_monitor_returns_conflict(monkeypatch):
+    monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
+    monkeypatch.setattr(api_runtime, "execute_task", lambda _task: None)
+
+    status, body, _ = api_runtime.dispatch_request(
+        "monitor",
+        "POST",
+        "Bearer test-secret",
+    )
+
+    assert status == 409
+    assert body == {
+        "ok": False,
+        "status": "skipped",
+        "error": "task_already_running",
+    }
 
 
 @pytest.mark.parametrize("task", ["daily", "weekly"])
 def test_cron_get_is_enabled_for_digest_routes(monkeypatch, task):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     task_calls = []
-    monkeypatch.setattr(api_runtime, "execute_task", task_calls.append)
+
+    def execute(task_name):
+        task_calls.append(task_name)
+        return {"status": "no_new_articles", "article_count": 0}
+
+    monkeypatch.setattr(api_runtime, "execute_task", execute)
 
     result = api_runtime.dispatch_request(
         task,
@@ -117,5 +378,9 @@ def test_task_errors_return_a_sanitized_json_response(monkeypatch):
     )
 
     assert status == 500
-    assert body == {"error": "task_failed"}
+    assert body == {
+        "ok": False,
+        "status": "failed",
+        "error": "task_failed",
+    }
     assert "sensitive connection detail" not in str(body)

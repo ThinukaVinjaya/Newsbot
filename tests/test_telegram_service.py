@@ -90,7 +90,7 @@ def test_telegram_does_not_retry_permanent_api_errors(monkeypatch):
     session = Session()
     service = TelegramService("token", "chat", session=session)
     try:
-        service.get_updates()
+        service.get_me()
     except RuntimeError as error:
         assert "401" in str(error)
     else:
@@ -118,6 +118,11 @@ def test_get_me_authenticates_the_configured_bot_without_logging_its_token():
     assert bot == {"id": 123, "is_bot": True}
     assert session.url.endswith("/getMe")
     assert token in session.url
+
+
+def test_telegram_service_does_not_poll_updates_when_webhook_is_used():
+    assert not hasattr(TelegramService, "get_updates")
+    assert not hasattr(TelegramService, "delete_webhook")
 
 
 def test_send_article_rejects_malformed_or_linkless_sources():

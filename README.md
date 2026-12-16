@@ -7,7 +7,8 @@ The collector covers a configurable set of verified publisher feeds, regional Go
 ## Architecture
 
 ```text
-GitHub Actions schedule/manual run or authenticated Vercel API request
+GitHub Actions schedule/manual run, Telegram `/latest` webhook, or authenticated
+Vercel API request
   -> RSS/Atom + regional Google News + arXiv + GitHub releases
   -> URL/content/headline duplicate checks
   -> bounded, public-HTTP article extraction
@@ -16,7 +17,7 @@ GitHub Actions schedule/manual run or authenticated Vercel API request
   -> MongoDB persistence + Telegram delivery
 ```
 
-GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can schedule daily and weekly digests, while higher-frequency monitoring needs GitHub Actions or an external scheduler. There is no web application, dashboard, or persistent host. Telegram commands are checked with `getUpdates` during monitor runs; commands are not instantaneous when the workflow is delayed.
+GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can schedule daily and weekly digests, while higher-frequency monitoring needs GitHub Actions or an external scheduler. There is no web application, dashboard, or persistent host. Telegram commands arrive at the Vercel webhook; `/latest` dispatches the existing GitHub Actions monitor and receives a completion message.
 
 ## What is included
 
@@ -29,7 +30,7 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
 - Gemini bilingual analysis with local JSON validation and explicit content/verification status.
 - Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
-- MongoDB indexes, notification and monitor reservations, Telegram update offsets, and TTL cleanup indexes.
+- MongoDB indexes, notification and monitor reservations, duplicate Telegram webhook update protection, and TTL cleanup indexes.
 - `/start`, `/help`, `/latest`, `/daily`, `/weekly`, and `/status` commands, restricted to the configured Telegram user ID.
 - Unit tests that mock external services; real API credentials are not required for tests.
 
@@ -82,7 +83,7 @@ Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMIN
 1. Create a bot with Telegram's official `@BotFather` and keep its token private.
 2. Add the bot to your own private chat and send `/start`.
 3. Set `TELEGRAM_CHAT_ID` to the destination chat and `TELEGRAM_ALLOWED_USER_ID` to your numeric Telegram account ID. The chat ID and user ID are identifiers; the bot token is a credential.
-4. The bot uses `getUpdates`, not a webhook or long-polling server. Its scheduled command check is limited by GitHub Actions timing.
+4. After deploying the Vercel webhook and configuring `TELEGRAM_WEBHOOK_SECRET` as described below, register `https://<deployment>/api/telegram/webhook` with Telegram. All supported commands now use this webhook; do not run `getUpdates` polling for this bot.
 
 ### MongoDB Atlas
 
@@ -121,6 +122,8 @@ Set these GitHub Repository Variables:
 | `GEMINI_RETRY_MAX_DELAY_SECONDS` | `8` |
 
 The monitor, daily-digest, and weekly-digest workflows prefer Telegram identifiers from Repository Variables and accept the existing `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_ID` secrets as a migration fallback.
+`NEWSBOT_GITHUB_TOKEN` is not needed as a GitHub Actions secret; configure it
+only in Vercel for webhook workflow dispatch.
 
 ### Integration checks
 
@@ -152,15 +155,28 @@ Vercel uses the file-based Python Functions in `api/`; the root `main.py` remain
 the existing command-line application. The endpoints reuse its monitor and
 digest functions rather than maintaining a second implementation. The handlers
 follow Vercel's [Python `/api` directory conventions](https://vercel.com/docs/functions/runtimes/python/api-directory);
-the function and cron settings use the documented
+`framework: null` selects Vercel's **Other** preset so each file under `api/`
+is deployed as its own function. The function and cron settings use the documented
 [`vercel.json` schema](https://vercel.com/docs/project-configuration/vercel-json).
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api` | Public liveness response (`{"status":"ok","service":"newsbot"}`) |
-| `POST` | `/api/monitor` | Run existing monitor and Telegram command processing |
+| `POST` | `/api/monitor` | Run the existing news monitor |
 | `POST` | `/api/daily` | Generate and send the daily digest |
 | `POST` | `/api/weekly` | Generate and send the weekly digest |
+| `POST` | `/api/telegram/webhook` | Validate Telegram updates and dispatch authorized `/latest` requests |
+
+The webhook validates `X-Telegram-Bot-Api-Secret-Token` and
+`TELEGRAM_ALLOWED_USER_ID`, accepts the existing supported bot commands, and
+uses a MongoDB-backed update-ID check. `/latest` dispatches only
+`ThinukaVinjaya/Newsbot`'s `news-monitor.yml` workflow with the
+`request_source=telegram_latest` input; news collection stays in the existing
+GitHub Actions monitor. Repeated `/latest` requests are limited to one every 15
+minutes. The webhook replies with “🔎 Newsbot is checking the latest news. I'll
+send you an update shortly.” The workflow sends a completion message for
+success, no new articles, or failure. `/start`, `/help`, `/daily`, `/weekly`,
+and `/status` remain available through this webhook.
 
 Daily and weekly endpoints also accept authenticated `GET` requests for Vercel
 Cron Jobs, which invoke paths with `GET`. Monitor remains `POST`-only. Scheduled
@@ -168,14 +184,21 @@ task endpoints require `Authorization: Bearer <NEWSBOT_CRON_SECRET>`; missing or
 incorrect credentials do not trigger work. A missing server-side secret returns
 `503`, invalid credentials return `401`, overlapping monitor execution returns
 `409`, and task failures return a generic `500` JSON response without exception
-details. The monitor lock and existing digest-period reservation prevent
-overlapping execution and duplicate digest delivery where practical.
+details. Successful responses include `status: "succeeded"` or
+`status: "no_new_articles"` and task counts; a previously reserved digest
+returns `status: "already_processed"`. Task failures return
+`{"ok":false,"status":"failed","error":"task_failed"}`. The monitor lock and existing
+digest-period reservation prevent overlapping execution and duplicate digest
+delivery where practical. Unsupported methods return JSON `405` responses;
+`GET /api/monitor` is rejected, while authenticated digest GETs are retained
+for Vercel Cron.
 
 ### Deploy to Vercel
 
 1. Import the GitHub repository into Vercel and set the project root to the
-   repository root. Leave the Python runtime detection enabled; dependencies
-   are installed from `requirements.txt`.
+   repository root. Keep the **Other** framework preset from `vercel.json`;
+   Vercel detects the Python functions and installs dependencies from
+   `requirements.txt`.
 2. Add the environment variables below in **Project Settings → Environment
    Variables** for Production (and Preview if you will test there). Mark all
    credentials as sensitive. Do not put secret values in source control.
@@ -199,6 +222,13 @@ Required settings for scheduled task endpoints:
 | `GEMINI_API_KEY` | Required by monitoring, not by digest generation |
 | `GEMINI_MODEL` | Required by monitoring, not by digest generation |
 
+Additional settings for the Telegram webhook:
+
+| Name | Use |
+|---|---|
+| `TELEGRAM_WEBHOOK_SECRET` | Secret Telegram sends in the webhook header; must match the value registered with `setWebhook` |
+| `NEWSBOT_GITHUB_TOKEN` | Fine-grained PAT restricted to `ThinukaVinjaya/Newsbot` with **Actions: write** permission; used only by the Vercel webhook |
+
 The monitor also accepts `GEMINI_MAX_ATTEMPTS`,
 `GEMINI_RETRY_BASE_DELAY_SECONDS`, `GEMINI_RETRY_MAX_DELAY_SECONDS`, and
 `GITHUB_TOKEN`. The Gemini retry settings default to `3`, `1`, and `8`
@@ -206,6 +236,41 @@ respectively; GitHub release collection works without a token at a lower API
 rate limit. `CRON_SECRET` is an optional alias recognized by the API. Vercel's
 native Cron feature automatically sends `CRON_SECRET` as a Bearer token, so set
 it to the same value as `NEWSBOT_CRON_SECRET` if using Vercel Cron.
+
+To configure the Telegram webhook:
+
+1. In Vercel **Project Settings → Environment Variables**, set
+   `TELEGRAM_WEBHOOK_SECRET` to a randomly generated value using only letters,
+   digits, underscores, or hyphens. Add `NEWSBOT_GITHUB_TOKEN` as a fine-grained
+   personal access token limited to this repository with **Actions: write**.
+   Also configure the existing `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`,
+   `TELEGRAM_ALLOWED_USER_ID`, `MONGODB_URI`, and `MONGODB_DATABASE` settings.
+2. Deploy or redeploy so the Production function receives these values.
+3. From a PowerShell session where `TELEGRAM_BOT_TOKEN` and
+   `TELEGRAM_WEBHOOK_SECRET` are set, register the endpoint (replace the host
+   with the deployed Production domain):
+
+   ```powershell
+   curl.exe --fail-with-body --silent --show-error -X POST `
+     "https://api.telegram.org/bot$env:TELEGRAM_BOT_TOKEN/setWebhook" `
+     --data-urlencode "url=https://<deployment>/api/telegram/webhook" `
+     --data-urlencode "secret_token=$env:TELEGRAM_WEBHOOK_SECRET" `
+     --data-urlencode 'allowed_updates=["message"]'
+   ```
+
+   Telegram must be able to reach the HTTPS deployment. Check the returned
+   `ok` value and, if needed, inspect
+   `https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo`.
+4. Send `/latest` from the account whose numeric ID is configured in
+   `TELEGRAM_ALLOWED_USER_ID`. The bot acknowledges the request, **News
+   monitor** should appear under GitHub **Actions**, and the bot sends the
+   completion result when the workflow finishes. A new request is throttled
+   for 15 minutes.
+
+The GitHub token is not included in dispatch responses or application logs. Do
+not add it to the GitHub workflow secrets unless needed for another independent
+purpose. Vercel's `TELEGRAM_WEBHOOK_SECRET` must exactly match the secret passed
+to Telegram's `setWebhook`.
 
 ### Scheduling and execution limits
 
@@ -253,8 +318,9 @@ Failed feeds are logged individually and do not prevent other sources from runni
 - A scheduled monitor run does not send a message if no new qualifying story is found.
 - Duplicate detection uses URL/content/headline similarity. It can miss paraphrased event duplicates or occasionally group very similar headlines; it is deliberately conservative.
 - Telegram calls are retried on failures and pending/failed HIGH or CRITICAL alerts are retried on later monitor runs. Delivery status is only set to `sent` after API confirmation. A crash after Telegram accepts a message but before MongoDB records success cannot be made exactly-once by Telegram's API; notification reservations reduce concurrent duplicates but cannot eliminate that distributed-systems edge case.
-- `/latest`, `/daily`, `/weekly`, `/status`, `/start`, and `/help` are authorized using `TELEGRAM_ALLOWED_USER_ID`. Unauthorized updates are ignored.
-- The bot sends no web interface and will not reply until the next successful monitor workflow checks updates.
+- `/latest`, `/daily`, `/weekly`, `/status`, `/start`, and `/help` are authorized using `TELEGRAM_ALLOWED_USER_ID`; webhook requests also require Telegram's configured secret header.
+- `/latest` dispatches the existing monitor workflow. Completion messages distinguish successful monitoring, no new articles, and failure.
+- The monitor workflow no longer calls `getUpdates` or removes the webhook. Do not run another polling client for this bot.
 
 ## Testing
 
@@ -276,7 +342,7 @@ To run live integration checks locally, configure the GitHub workflow's environm
 
 - **Missing environment variables:** Check spelling in `.env` or Actions secrets. Secrets are not available to workflows from some fork contexts.
 - **MongoDB timeout:** Check URI encoding, Atlas database user, TLS, IP access list, and runner egress policy.
-- **Telegram `getUpdates` conflict:** Ensure no other long-running client is polling this bot. This project does not use a webhook.
+- **Telegram webhook errors:** Confirm the deployed URL, `TELEGRAM_WEBHOOK_SECRET`, registered `setWebhook` secret, bot token, and Vercel logs. Do not use `getUpdates` while the webhook is active.
 - **Telegram unauthorized:** Verify both the destination chat ID and numeric allowed user ID.
 - **Gemini quota/model error:** Check account quota and current model names; set `GEMINI_MODEL` to an available model.
 - **No messages:** A source may have no new articles; an item must have content to summarize, a valid original URL, and HIGH/CRITICAL importance for an immediate alert.

@@ -1,6 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
   "functions": {
+    "api/telegram/webhook.py": {
+      "maxDuration": 60
+    },
     "api/**/*.py": {
       "maxDuration": 300
     }

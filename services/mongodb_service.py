@@ -31,6 +31,7 @@ class MongoDBService:
         self.digests = self.db["digests"]
         self.sources = self.db["sources"]
         self.bot_state = self.db["bot_state"]
+        self.telegram_updates = self.db["telegram_webhook_updates"]
 
     def initialize(self) -> None:
 
@@ -116,6 +117,11 @@ class MongoDBService:
         self.sources.create_index(
             [("source_id", ASCENDING)],
             unique=True,
+        )
+
+        self.telegram_updates.create_index(
+            [("created_at", ASCENDING)],
+            expireAfterSeconds=7 * 86400,
         )
 
     # --------------------------------------------------
@@ -445,6 +451,21 @@ class MongoDBService:
             if doc
             else default
         )
+
+    def reserve_telegram_update(self, update_id: int) -> bool:
+        try:
+            self.telegram_updates.insert_one(
+                {
+                    "_id": str(update_id),
+                    "created_at": utc_now(),
+                }
+            )
+        except DuplicateKeyError:
+            return False
+        return True
+
+    def remove_telegram_update(self, update_id: int) -> None:
+        self.telegram_updates.delete_one({"_id": str(update_id)})
 
     def acquire_execution_lock(
         self,

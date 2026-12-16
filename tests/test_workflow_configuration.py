@@ -45,3 +45,14 @@ def test_news_monitor_limits_gemini_work_per_scheduled_run():
     assert 'MAX_ARTICLES_PER_RUN: "8"' in workflow
     assert 'cron: "*/15 * * * *"' in workflow
     assert "timeout-minutes: 12" in workflow
+
+
+def test_news_monitor_dispatch_input_and_completion_reporting():
+    workflow = (WORKFLOWS / "news-monitor.yml").read_text(encoding="utf-8")
+    assert "request_source:" in workflow
+    assert "- telegram_latest" in workflow
+    assert "request_id:" in workflow
+    assert "inputs.request_source == 'telegram_latest'" in workflow
+    assert "python -m scripts.notify_latest_result" in workflow
+    assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
+    assert "getUpdates" not in workflow

@@ -1,71 +1,18 @@
 from __future__ import annotations
 
-import logging
-import re
 from datetime import datetime, timezone
-
-from utils.url_utils import is_usable_source_url
-
-LOG = logging.getLogger(__name__)
 
 
 class TelegramCommands:
-    def __init__(self, db, telegram, allowed_user_id: int):
+    def __init__(self, db):
         self.db = db
-        self.telegram = telegram
-        self.allowed_user_id = allowed_user_id
 
-    def process_pending(self) -> int:
-        last_update = int(self.db.get_state("telegram_update_offset", 0))
-        self.telegram.delete_webhook()
-        updates = self.telegram.get_updates(last_update or None)
-        for update in updates:
-            update_id = int(update["update_id"])
-            message = update.get("message", {})
-            sender = message.get("from", {})
-            try:
-                sender_id = int(sender.get("id", -1))
-            except (TypeError, ValueError):
-                sender_id = -1
-            if sender_id != self.allowed_user_id:
-                LOG.warning("Ignoring Telegram command from an unauthorized user")
-                self.db.set_state("telegram_update_offset", update_id + 1)
-                continue
-            message_text = (message.get("text") or "").strip()
-            command_parts = message_text.split()
-            if not command_parts or not re.fullmatch(
-                r"/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?",
-                command_parts[0],
-            ):
-                self.db.set_state("telegram_update_offset", update_id + 1)
-                continue
-            command = command_parts[0].split("@", 1)[0].lower()
-            response = self._response(command)
-            if response:
-                self.telegram.send_text(response)
-            self.db.set_state("telegram_update_offset", update_id + 1)
-        return len(updates)
-
-    def _response(self, command: str) -> str:
+    def response_for(self, command: str) -> str:
         if command in {"/start", "/help"}:
             return (
                 "Personal AI News Assistant\n"
                 "Commands: /latest, /daily, /weekly, /status, /help\n"
                 "Bilingual technology, AI, automation and space news."
-            )
-        if command == "/latest":
-            articles = [
-                article
-                for article in self.db.get_recent_articles(limit=20)
-                if is_usable_source_url(article.get("original_url") or article.get("url"))
-            ][:5]
-            if not articles:
-                return "No recent articles have been processed."
-            return "\n\n".join(
-                f"[{a.get('importance', 'MEDIUM')}] {a.get('title', '')}\n"
-                f"{a.get('english_summary', '')}\n{a.get('sinhala_summary', '')}\n"
-                f"{a.get('original_url', '')}"
-                for a in articles
             )
         if command in {"/daily", "/weekly"}:
             digest = self.db.latest_digest(command[1:])

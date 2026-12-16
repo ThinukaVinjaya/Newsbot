@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,6 @@ from pathlib import Path
 
 import yaml
 
-from bot.commands import TelegramCommands
 from collectors.arxiv_collector import collect_arxiv
 from collectors.article_extractor import extract_article
 from collectors.github_collector import collect_releases
@@ -1049,7 +1049,7 @@ def deliver_pending_notifications(
 # MONITOR
 # --------------------------------------------------
 
-def run_monitor(settings: Settings) -> bool:
+def run_monitor(settings: Settings) -> dict[str, str | int] | None:
 
     run_started = time.perf_counter()
 
@@ -1069,7 +1069,7 @@ def run_monitor(settings: Settings) -> bool:
 
         if lock_token is None:
             LOG.info("Skipping monitor: another monitor run is active")
-            return False
+            return None
 
         _record_health(
             db,
@@ -1095,36 +1095,6 @@ def run_monitor(settings: Settings) -> bool:
         telegram = TelegramService(
             settings.telegram_bot_token,
             settings.telegram_chat_id,
-        )
-
-        stage_started = time.perf_counter()
-
-        try:
-
-            TelegramCommands(
-                db,
-                telegram,
-                settings.telegram_allowed_user_id,
-            ).process_pending()
-
-        except Exception as exc:
-
-            _record_health(
-                db,
-                "telegram",
-                "Telegram",
-                False,
-                error=type(exc).__name__,
-            )
-
-            LOG.warning(
-                "Telegram command processing failed (%s)",
-                type(exc).__name__,
-            )
-
-        LOG.info(
-            "[TIMING] Telegram command processing: %.2fs",
-            time.perf_counter() - stage_started,
         )
 
         stage_started = time.perf_counter()
@@ -1285,7 +1255,12 @@ def run_monitor(settings: Settings) -> bool:
             duration,
         )
 
-        return True
+        return {
+            "status": "no_new_articles" if not collected else "succeeded",
+            "candidate_count": len(collected),
+            "processed_count": successful,
+            "alert_count": delivered,
+        }
 
     finally:
 
@@ -1303,7 +1278,7 @@ def run_monitor(settings: Settings) -> bool:
 def run_digest(
     settings: Settings,
     digest_type: str,
-) -> None:
+) -> dict[str, str | int]:
 
     db = MongoDBService(
         settings.mongodb_uri,
@@ -1347,7 +1322,10 @@ def run_digest(
                 digest_type,
             )
 
-            return
+            return {
+                "status": "already_processed",
+                "article_count": 0,
+            }
 
         articles = db.get_articles_for_period(
             window_start,
@@ -1439,6 +1417,13 @@ def run_digest(
             len(eligible),
         )
 
+        return {
+            "status": "succeeded" if eligible else "no_new_articles",
+            "article_count": min(len(eligible), 20),
+            "period_start": window_start.isoformat(),
+            "period_end": end.isoformat(),
+        }
+
     finally:
 
         db.close()
@@ -1462,7 +1447,6 @@ def main() -> None:
             "monitor",
             "daily",
             "weekly",
-            "commands",
         ),
         nargs="?",
         default="monitor",
@@ -1476,31 +1460,14 @@ def main() -> None:
 
     if args.task == "monitor":
 
-        run_monitor(settings)
-
-    elif args.task == "commands":
-
-        db = MongoDBService(
-            settings.mongodb_uri,
-            settings.mongodb_database,
-        )
-
-        try:
-
-            db.initialize()
-
-            TelegramCommands(
-                db,
-                TelegramService(
-                    settings.telegram_bot_token,
-                    settings.telegram_chat_id,
-                ),
-                settings.telegram_allowed_user_id,
-            ).process_pending()
-
-        finally:
-
-            db.close()
+        result = run_monitor(settings)
+        output_path = os.getenv("GITHUB_OUTPUT")
+        if output_path and result:
+            status = result.get("status", "failed")
+            if status not in {"succeeded", "no_new_articles"}:
+                status = "failed"
+            with open(output_path, "a", encoding="utf-8") as output:
+                output.write(f"status={status}\n")
 
     else:
 

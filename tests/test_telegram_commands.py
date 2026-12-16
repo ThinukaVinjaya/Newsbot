@@ -8,79 +8,27 @@ class FakeDB:
     def get_state(self, key, default=None):
         return self.state.get(key, default)
 
-    def set_state(self, key, value):
-        self.state[key] = value
+    def latest_digest(self, kind):
+        return {"text": f"{kind} digest"} if kind == "daily" else None
 
-    def get_recent_articles(self, limit):
+    def get_source_health(self):
         return []
 
 
-class FakeTelegram:
-    def __init__(self):
-        self.sent = []
+def test_webhook_command_responses_preserve_help_and_digest_commands():
+    commands = TelegramCommands(FakeDB())
 
-    def delete_webhook(self):
-        pass
-
-    def get_updates(self, offset):
-        return [
-            {"update_id": 10, "message": {"from": {"id": 123}, "text": "/help"}},
-            {"update_id": 11, "message": {"from": {"id": 999}, "text": "/latest"}},
-        ]
-
-    def send_text(self, text):
-        self.sent.append(text)
+    assert "Commands:" in commands.response_for("/help")
+    assert commands.response_for("/daily") == "daily digest"
+    assert commands.response_for("/weekly") == "No weekly digest is available yet."
 
 
-def test_commands_reply_only_to_authorized_user_and_advance_offset():
-    db, telegram = FakeDB(), FakeTelegram()
-    processed = TelegramCommands(db, telegram, 123).process_pending()
-    assert processed == 2
-    assert len(telegram.sent) == 1
-    assert "Commands:" in telegram.sent[0]
-    assert db.state["telegram_update_offset"] == 12
-
-
-def test_plain_messages_are_ignored_and_commands_accept_bot_username():
-    class Telegram(FakeTelegram):
-        def get_updates(self, offset):
-            return [
-                {"update_id": 20, "message": {"from": {"id": 123}, "text": "hello"}},
-                {"update_id": 21, "message": {"from": {"id": 123}, "text": "/help@newsbot"}},
-            ]
-
-    db, telegram = FakeDB(), Telegram()
-    TelegramCommands(db, telegram, 123).process_pending()
-    assert len(telegram.sent) == 1
-    assert db.state["telegram_update_offset"] == 22
-
-
-def test_failed_command_action_does_not_advance_update_offset():
-    class Telegram(FakeTelegram):
-        def send_text(self, text):
-            raise RuntimeError("temporary network failure")
-
+def test_status_command_uses_existing_monitor_state():
     db = FakeDB()
-    try:
-        TelegramCommands(db, Telegram(), 123).process_pending()
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("Expected command action failure")
-    assert "telegram_update_offset" not in db.state
+    db.state["last_execution_completed"] = "2026-12-16T00:00:00Z"
 
+    response = TelegramCommands(db).response_for("/status")
 
-def test_commands_resume_from_the_persisted_update_offset():
-    class Telegram(FakeTelegram):
-        requested_offset = None
-
-        def get_updates(self, offset):
-            self.requested_offset = offset
-            return [{"update_id": 41, "message": {"from": {"id": 999}, "text": "/help"}}]
-
-    db, telegram = FakeDB(), Telegram()
-    db.state["telegram_update_offset"] = 41
-    TelegramCommands(db, telegram, 123).process_pending()
-    assert telegram.requested_offset == 41
-    assert db.state["telegram_update_offset"] == 42
+    assert "Last completed run:" in response
+    assert "Last Gemini success:" in response
 

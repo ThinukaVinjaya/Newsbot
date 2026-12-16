@@ -218,15 +218,6 @@ class TelegramService:
             message_ids.append(result["message_id"])
         return message_ids[0]
 
-    def get_updates(self, offset: int | None = None) -> list[dict]:
-        payload = {"timeout": 0, "allowed_updates": ["message"]}
-        if offset is not None:
-            payload["offset"] = offset
-        return self._call("getUpdates", payload)
-
     def get_me(self) -> dict:
         return self._call("getMe", {})
-
-    def delete_webhook(self) -> None:
-        self._call("deleteWebhook", {"drop_pending_updates": False})
 

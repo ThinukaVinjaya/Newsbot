@@ -12,7 +12,7 @@ from utils.logging_utils import configure_logging
 LOG = logging.getLogger(__name__)
 
 
-def execute_task(task: str) -> bool | None:
+def execute_task(task: str) -> dict[str, Any] | None:
     from config.settings import Settings
     from main import run_digest, run_monitor
 
@@ -22,8 +22,7 @@ def execute_task(task: str) -> bool | None:
     if task == "monitor":
         return run_monitor(settings)
     if task in {"daily", "weekly"}:
-        run_digest(settings, task)
-        return None
+        return run_digest(settings, task)
     raise ValueError("Unsupported Newsbot task")
 
 
@@ -37,23 +36,39 @@ def dispatch_request(
     if task == "health":
         if method == "GET":
             return 200, {"status": "ok", "service": "newsbot"}, "GET"
-        return 405, {"error": "method_not_allowed"}, "GET"
+        return 405, {
+            "ok": False,
+            "status": "rejected",
+            "error": "method_not_allowed",
+        }, "GET"
 
     allowed_methods = "GET, POST" if allow_cron_get else "POST"
     if method != "POST" and not (method == "GET" and allow_cron_get):
-        return 405, {"error": "method_not_allowed"}, allowed_methods
+        return 405, {
+            "ok": False,
+            "status": "rejected",
+            "error": "method_not_allowed",
+        }, allowed_methods
 
     secret = os.getenv("NEWSBOT_CRON_SECRET") or os.getenv("CRON_SECRET")
     if not secret:
         LOG.error("Scheduled API authorization secret is not configured")
-        return 503, {"error": "service_unavailable"}, allowed_methods
+        return 503, {
+            "ok": False,
+            "status": "failed",
+            "error": "service_unavailable",
+        }, allowed_methods
 
     expected = f"Bearer {secret}"
     if not authorization or not hmac.compare_digest(
         authorization.encode("utf-8"),
         expected.encode("utf-8"),
     ):
-        return 401, {"error": "unauthorized"}, allowed_methods
+        return 401, {
+            "ok": False,
+            "status": "rejected",
+            "error": "unauthorized",
+        }, allowed_methods
 
     configure_logging()
     LOG.info("newsbot_api task=%s status=started", task)
@@ -66,17 +81,33 @@ def dispatch_request(
             task,
             type(exc).__name__,
         )
-        return 500, {"error": "task_failed"}, allowed_methods
+        return 500, {
+            "ok": False,
+            "status": "failed",
+            "error": "task_failed",
+        }, allowed_methods
 
-    if task == "monitor" and result is False:
+    if task == "monitor" and result is None:
         LOG.info(
             "newsbot_api task=%s status=skipped reason=already_running",
             task,
         )
-        return 409, {"error": "task_already_running"}, allowed_methods
+        return 409, {
+            "ok": False,
+            "status": "skipped",
+            "error": "task_already_running",
+        }, allowed_methods
+
+    if not isinstance(result, dict):
+        LOG.error("newsbot_api task=%s returned an invalid result", task)
+        return 500, {
+            "ok": False,
+            "status": "failed",
+            "error": "task_failed",
+        }, allowed_methods
 
     LOG.info("newsbot_api task=%s status=completed", task)
-    return 200, {"ok": True, "task": task}, allowed_methods
+    return 200, {**result, "ok": True, "task": task}, allowed_methods
 
 
 class NewsbotRequestHandler(BaseHTTPRequestHandler):
