@@ -7,6 +7,7 @@ from utils.date_utils import parse_date
 from utils.text_utils import truncate
 from utils.url_utils import is_usable_source_url
 from reports.daily_digest_formatter import format_daily_digest
+from reports.weekly_digest_formatter import format_weekly_digest
 
 
 def digest_period(
@@ -91,6 +92,9 @@ def build_digest(
         selected.append(item)
         if len(selected) == 20:
             break
+    if digest_type == "weekly":
+        weekly = format_weekly_digest(selected, start, end)
+        return weekly.text, start, end
     heading = "DAILY" if digest_type == "daily" else "WEEKLY"
     if not selected:
         return f"📰 {heading} NEWS DIGEST\n\nNo qualifying new stories in this period.", start, end

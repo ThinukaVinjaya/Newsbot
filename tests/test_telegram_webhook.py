@@ -62,6 +62,7 @@ class FakeTelegram:
     def send_html_messages(self, messages, max_attempts=3):
         assert max_attempts == 1
         self.html_messages.extend(messages)
+        self.messages.extend(messages)
 
 
 class FakeResponse:
@@ -135,7 +136,8 @@ def test_authorized_latest_dispatches_news_monitor_and_sends_acknowledgement(
         },
     }
     assert github.call[1]["headers"]["Authorization"] == "Bearer github-token"
-    assert telegram.messages == [webhook.LATEST_ACKNOWLEDGEMENT]
+    assert "CHECKING LATEST INTELLIGENCE" in telegram.messages[0]
+    assert "I am checking the latest available updates" in telegram.messages[0]
     assert database.closed
 
 
@@ -159,6 +161,21 @@ def test_missing_webhook_secret_fails_closed(monkeypatch):
 
     assert status == 503
     assert payload["error"] == "service_unavailable"
+
+
+def test_latest_without_dispatch_token_sends_failure_without_claiming_started(monkeypatch):
+    _database, telegram = configure(monkeypatch)
+    monkeypatch.delenv("NEWSBOT_GITHUB_TOKEN")
+
+    status, payload = webhook.handle_telegram_webhook(
+        "webhook-secret",
+        request(),
+    )
+
+    assert status == 503
+    assert payload["status"] == "failed"
+    assert "CHECK NOT STARTED" in telegram.messages[0]
+    assert "CHECKING LATEST INTELLIGENCE" not in telegram.messages[0]
 
 
 def test_unauthorized_sender_cannot_dispatch_or_connect_to_database(monkeypatch):
@@ -196,7 +213,8 @@ def test_duplicate_telegram_update_does_not_dispatch_twice(monkeypatch):
     assert first[0] == 202
     assert second == (200, {"ok": True, "status": "duplicate"})
     assert github.call is not None
-    assert telegram.messages == [webhook.LATEST_ACKNOWLEDGEMENT]
+    assert len(telegram.messages) == 1
+    assert "CHECKING LATEST INTELLIGENCE" in telegram.messages[0]
     assert database.updates == {10}
 
 
@@ -218,7 +236,7 @@ def test_github_rate_limit_is_reported_without_exposing_credentials(monkeypatch)
         "status": "failed",
         "error": "github_rate_limited",
     }
-    assert telegram.messages == ["Monitoring failed. Please try again later."]
+    assert "CHECK COULD NOT START" in telegram.messages[0]
     assert "github-token" not in json.dumps(payload)
 
 
@@ -235,7 +253,7 @@ def test_github_network_failure_returns_a_sanitized_error(monkeypatch):
     assert status == 502
     assert payload["error"] == "workflow_dispatch_failed"
     assert "secret details" not in json.dumps(payload)
-    assert telegram.messages == ["Monitoring failed. Please try again later."]
+    assert "CHECK COULD NOT START" in telegram.messages[0]
 
 
 def test_repeated_latest_command_is_throttled(monkeypatch):
@@ -257,7 +275,7 @@ def test_repeated_latest_command_is_throttled(monkeypatch):
     assert status == 200
     assert payload["status"] == "already_running"
     assert github.call is not None
-    assert "already been requested" in telegram.messages[1]
+    assert "CHECK ALREADY REQUESTED" in telegram.messages[1]
     assert database.updates == {10, 11}
 
 
@@ -273,8 +291,22 @@ def test_existing_help_command_is_replied_to_without_dispatch(monkeypatch):
 
     assert status == 200
     assert payload["status"] == "replied"
-    assert "Commands: /latest, /daily, /weekly, /status, /help" in telegram.messages[0]
+    assert "/latest — Check for the latest available news." in telegram.messages[0]
     assert github.call is None
+
+
+def test_sources_command_returns_coverage_without_dispatch(monkeypatch):
+    _database, telegram = configure(monkeypatch)
+
+    status, payload = webhook.handle_telegram_webhook(
+        "webhook-secret",
+        request(text="/sources"),
+    )
+
+    assert status == 200
+    assert payload["status"] == "replied"
+    assert "NEWSBOT — SOURCE COVERAGE" in telegram.messages[0]
+    assert telegram.html_messages
 
 
 def test_daily_command_replays_formatted_digest_chunks(monkeypatch):
@@ -291,7 +323,7 @@ def test_daily_command_replays_formatted_digest_chunks(monkeypatch):
 
     assert status == 200
     assert payload["status"] == "replied"
-    assert telegram.messages == []
+    assert telegram.messages == ["<b>Daily briefing</b>", "<i>Continued</i>"]
     assert telegram.html_messages == [
         "<b>Daily briefing</b>",
         "<i>Continued</i>",

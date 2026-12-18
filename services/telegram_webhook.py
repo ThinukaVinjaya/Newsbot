@@ -13,6 +13,7 @@ from bot.commands import TelegramCommands
 from config.settings import Settings
 from services.mongodb_service import MongoDBService
 from services.telegram_service import TelegramService
+from utils.telegram_utils import format_command_message
 
 LOG = logging.getLogger(__name__)
 
@@ -20,13 +21,15 @@ GITHUB_REPOSITORY = "ThinukaVinjaya/Newsbot"
 GITHUB_WORKFLOW = "news-monitor.yml"
 GITHUB_REF = "main"
 LATEST_ACKNOWLEDGEMENT = (
-    "🔎 Newsbot is checking the latest news. I'll send you an update shortly."
+    "I am checking the latest available updates from the configured news sources. "
+    "You will receive a message when processing finishes."
 )
 LATEST_COOLDOWN_SECONDS = 15 * 60
 SUPPORTED_COMMANDS = {
     "/latest",
     "/daily",
     "/weekly",
+    "/sources",
     "/status",
     "/start",
     "/help",
@@ -194,6 +197,13 @@ def handle_telegram_webhook(
             if not github_token:
                 db.remove_telegram_update(update_id)
                 LOG.error("GitHub workflow dispatch token is not configured")
+                telegram.send_html_messages(
+                    [format_command_message(
+                        "⚠️ NEWSBOT — CHECK NOT STARTED",
+                        "The latest-news request could not be started. Please contact the bot administrator.",
+                    )],
+                    max_attempts=1,
+                )
                 return _json_response(503, "failed", "service_unavailable")
 
             lock_token = db.acquire_execution_lock(
@@ -201,9 +211,11 @@ def handle_telegram_webhook(
                 lease_seconds=LATEST_COOLDOWN_SECONDS,
             )
             if lock_token is None:
-                telegram.send_text(
-                    "A latest-news check has already been requested. "
-                    "Please wait up to 15 minutes before trying again.",
+                telegram.send_html_messages(
+                    [format_command_message(
+                        "🔎 NEWSBOT — CHECK ALREADY REQUESTED",
+                        "Please wait up to 15 minutes before requesting another check.",
+                    )],
                     max_attempts=1,
                 )
                 return _json_response(200, "already_running")
@@ -219,20 +231,38 @@ def handle_telegram_webhook(
                     "telegram_latest_dispatch",
                     lock_token,
                 )
-                telegram.send_text(
-                    "Monitoring failed. Please try again later.",
+                telegram.send_html_messages(
+                    [format_command_message(
+                        "⚠️ NEWSBOT — CHECK COULD NOT START",
+                        "The monitoring request failed. Please try again later.",
+                    )],
                     max_attempts=1,
                 )
                 if exc.rate_limited:
                     return _json_response(429, "failed", "github_rate_limited")
                 return _json_response(502, "failed", "workflow_dispatch_failed")
 
-            telegram.send_text(LATEST_ACKNOWLEDGEMENT, max_attempts=1)
+            telegram.send_html_messages(
+                [
+                    format_command_message(
+                        "🔎 NEWSBOT — CHECKING LATEST INTELLIGENCE",
+                        LATEST_ACKNOWLEDGEMENT
+                        + "\n\nTopics: AI · Technology · Automation · Astronomy and Space",
+                    )
+                ],
+                max_attempts=1,
+            )
             return _json_response(202, "accepted")
 
         response, html_messages = TelegramCommands(db).delivery_for(command)
         if html_messages:
             telegram.send_html_messages(html_messages, max_attempts=1)
+        elif command in {"/help", "/start", "/sources", "/status"}:
+            title, _, body = response.partition("\n")
+            telegram.send_html_messages(
+                [format_command_message(title, body)],
+                max_attempts=1,
+            )
         else:
             telegram.send_text(response, max_attempts=1)
         return _json_response(200, "replied")

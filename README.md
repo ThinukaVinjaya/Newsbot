@@ -31,7 +31,7 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Gemini bilingual analysis with local JSON validation and explicit content/verification status.
 - Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
 - MongoDB indexes, notification and monitor reservations, duplicate Telegram webhook update protection, and TTL cleanup indexes.
-- `/start`, `/help`, `/latest`, `/daily`, `/weekly`, and `/status` commands, restricted to the configured Telegram user ID.
+- `/start`, `/help`, `/latest`, `/daily`, `/weekly`, `/sources`, and `/status` commands, restricted to the configured Telegram user ID.
 - Unit tests that mock external services; real API credentials are not required for tests.
 
 Gemini output is model-generated and can still be wrong. The bot preserves source links, labels primary/preliminary/single-source items, avoids claiming corroboration it did not perform, and does not send articles with no usable source URL. A source's tier is a routing hint, not a guarantee of accuracy.
@@ -105,6 +105,28 @@ Articles without usable source URLs are excluded. The `/daily` command continues
 replay the latest formatted messages; older digest records without stored HTML
 messages fall back to their readable plain-text copy.
 
+The `/sources` command reports source-registry counts by health state, category,
+region, country, and language, along with the latest collection totals and current
+coverage gaps. Source metadata is maintained in `config/sources.yaml`; the registry
+does not discover or verify every news organization on the internet. Entries
+explicitly marked `verification_status: VERIFIED` and
+`verification_method: operator_config` are treated as operator-approved, not as
+proof of domain ownership. New entries default to pending and must remain disabled
+with `verification_status: PENDING_VERIFICATION` until an operator reviews them;
+enabling a pending entry is rejected.
+Only RSS and Atom feeds currently have active collectors; other declared source
+types cannot be enabled until their collector adapters are implemented. Removing a
+source from the YAML registry marks its persisted record retired and disabled.
+Unknown geographic or language metadata is reported as `Unknown` rather than
+inferred.
+
+Weekly reports use the same safe, section-based Telegram delivery and ranking rules,
+with top-story context, remaining category-grouped coverage, Sinhala summaries, and
+key takeaways. Immediate article alerts use a concise "what happened / why it matters"
+layout. `/help`, `/status`, and `/latest` responses use escaped HTML templates; the
+latest-news acknowledgement is sent only after the existing GitHub workflow dispatch
+succeeds. These scheduled workflows do not provide continuous or real-time monitoring.
+
 Example daily briefing layout:
 
 ```text
@@ -146,6 +168,30 @@ Category: Technology
 
 💡 KEY TAKEAWAYS
 • [A takeaway supported by the collected articles]
+```
+
+Example weekly report:
+
+```text
+📰 NEWSBOT — WEEKLY INTELLIGENCE REPORT
+
+Reporting period: [start date] – [end date]
+Relevant articles: [actual selected count]
+
+Overall highlights
+1. [Top headline]
+Category: [Category] · Source: [Publisher]
+[Collected English summary]
+Why it matters: [Supported impact]
+සිංහල සාරාංශය: [Natural Sinhala summary]
+Read original article: [Validated source URL]
+
+[Non-empty category sections and additional selected stories]
+
+KEY TAKEAWAYS
+• [Evidence-supported insight]
+
+Newsbot — Personal AI News & Cybersecurity Intelligence
 ```
 
 ## GitHub deployment

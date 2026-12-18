@@ -33,6 +33,37 @@ def test_weekly_digest_does_not_repeat_immediate_alerts():
     assert "Digest story" in text
     assert "Already alerted" not in text
     assert "Already sent" not in text
+    assert "WEEKLY INTELLIGENCE REPORT" in text
+    assert "Why it matters:" in text
+
+
+def test_weekly_digest_formats_html_and_splits_without_duplicate_stories():
+    from reports.weekly_digest_formatter import format_weekly_digest
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = start + timedelta(days=7)
+    articles = [
+        {
+            "title": f"Weekly story {index}",
+            "category": "Technology",
+            "importance": "MEDIUM",
+            "importance_score": index,
+            "publisher": "Source",
+            "english_summary": "A verified summary. " * 20,
+            "sinhala_summary": "සිංහල සාරාංශය",
+            "why_it_matters_en": "A supported impact.",
+            "url": f"https://example.com/story-{index}",
+        }
+        for index in range(20)
+    ]
+
+    digest = format_weekly_digest(articles, start, end)
+
+    assert len(digest.messages) > 1
+    assert "WEEKLY INTELLIGENCE REPORT" in digest.messages[0]
+    assert "සිංහල සාරාංශය" in "\n".join(digest.messages)
+    assert len(digest.articles) == 20
+    assert all(f"Weekly story {index}" in digest.text for index in range(20))
 
 
 def test_digest_rejects_unknown_period():

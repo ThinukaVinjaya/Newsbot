@@ -3,12 +3,15 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from html import escape
 from zoneinfo import ZoneInfo
 
-from utils.telegram_utils import SAFE_MESSAGE_LIMIT, telegram_text_length
 from utils.date_utils import parse_date
 from utils.text_utils import truncate
+from utils.telegram_utils import (
+    escape_telegram_html,
+    paginate_html_sections,
+    telegram_text_length,
+)
 from utils.url_utils import is_usable_source_url, normalize_url
 
 COLOMBO = ZoneInfo("Asia/Colombo")
@@ -20,7 +23,6 @@ CATEGORIES = (
 )
 TOP_STORY_LIMIT = 3
 MAX_ARTICLES = 20
-CONTINUATION_RESERVE = 64
 MAX_LINK_ATTRIBUTE_LENGTH = 1500
 LOG = logging.getLogger(__name__)
 
@@ -48,7 +50,7 @@ def _escaped(
     length = 0
     truncated = False
     for character in text:
-        escaped_character = escape(character, quote=True)
+        escaped_character = escape_telegram_html(character)
         character_length = telegram_text_length(escaped_character)
         if length + character_length > escaped_limit:
             truncated = True
@@ -65,7 +67,7 @@ def _article_url(article: dict) -> tuple[str, str] | None:
     if not is_usable_source_url(url):
         return None
     normalized = normalize_url(url)
-    if telegram_text_length(escape(url, quote=True)) > MAX_LINK_ATTRIBUTE_LENGTH:
+    if telegram_text_length(escape_telegram_html(url)) > MAX_LINK_ATTRIBUTE_LENGTH:
         LOG.warning(
             "Omitting a daily digest article because its source URL exceeds "
             "the safe Telegram message budget"
@@ -150,7 +152,7 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         240,
         "The collected analysis does not state why this story matters.",
     )
-    escaped_url = escape(source_url, quote=True)
+    escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
     escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
     escaped_source = _escaped(article.get("publisher"), 100, 120, "Source name unavailable")
@@ -194,7 +196,7 @@ def _more_news_block(article: dict) -> tuple[str, str]:
         220,
         "A summary is not available in the collected analysis.",
     )
-    escaped_url = escape(source_url, quote=True)
+    escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
     escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
     escaped_summary = _escaped(
@@ -238,42 +240,6 @@ def _takeaways(articles: list[dict]) -> list[str]:
                 if len(result) == 5:
                     return result
     return result
-
-
-def _pack_blocks(blocks: list[str], limit: int) -> list[str]:
-    chunks = []
-    current = ""
-    for block in blocks:
-        candidate = f"{current}\n\n{block}" if current else block
-        if telegram_text_length(block) > limit:
-            raise ValueError("A daily digest section exceeds the Telegram message limit")
-        if current and telegram_text_length(candidate) > limit:
-            chunks.append(current)
-            current = block
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _paginate(blocks: list[str]) -> list[str]:
-    chunks = _pack_blocks(blocks, SAFE_MESSAGE_LIMIT)
-    if len(chunks) == 1:
-        return chunks
-    chunks = _pack_blocks(blocks, SAFE_MESSAGE_LIMIT - CONTINUATION_RESERVE)
-    total = len(chunks)
-    labeled = []
-    for index, chunk in enumerate(chunks, 1):
-        label = (
-            f"📄 PART {index} OF {total}"
-            if index == 1
-            else f"⏭ CONTINUED — PART {index} OF {total}"
-        )
-        labeled.append(f"<i>{label}</i>\n\n{chunk}")
-    if any(telegram_text_length(chunk) > SAFE_MESSAGE_LIMIT for chunk in labeled):
-        raise ValueError("A paginated daily digest exceeds the Telegram message limit")
-    return labeled
 
 
 def format_daily_digest(
@@ -410,6 +376,6 @@ def format_daily_digest(
 
     return DailyDigest(
         text="\n\n".join(text_blocks),
-        messages=_paginate(html_blocks),
+        messages=paginate_html_sections(html_blocks),
         articles=selected,
     )

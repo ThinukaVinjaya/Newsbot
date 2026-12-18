@@ -19,9 +19,11 @@ from collectors.google_news_collector import (
     extract_embedded_publisher_url,
     is_google_news_url,
 )
+from config.source_registry import normalize_sources
 from config.settings import Settings
-from reports.digests import build_digest, digest_period
+from reports.digests import digest_period
 from reports.daily_digest_formatter import format_daily_digest
+from reports.weekly_digest_formatter import format_weekly_digest
 from services.deduplication_service import find_duplicate
 from services.gemini_service import GeminiService
 from services.importance_service import (
@@ -78,6 +80,7 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
             "config/sources.yaml must contain a sources list"
         )
 
+    data["sources"] = normalize_sources(data.get("sources", []))
     return data
 
 
@@ -481,18 +484,7 @@ def collect_news(
 
     configured_sources = config.get("sources", [])
 
-    for source in configured_sources:
-
-        source_id = (
-            source.get("source_id")
-            or source.get("name", "unnamed source")
-        )
-
-        db.set_source_enabled(
-            source_id,
-            source.get("name", source_id),
-            bool(source.get("enabled")),
-        )
+    db.sync_source_registry(configured_sources)
 
     sources = [
         source
@@ -717,6 +709,12 @@ def collect_news(
         for url, article in unique.items()
         if url not in known_urls
     ]
+    db.set_state("last_global_collection_completed", utc_now())
+    db.set_state("last_global_collection_new_articles", len(unseen))
+    db.set_state(
+        "last_global_collection_duplicates_rejected",
+        len(unique) - len(unseen),
+    )
 
     return (
         _select_diverse_candidates(
@@ -1356,22 +1354,21 @@ def run_digest(
             text = daily_digest.text
             digest_articles = daily_digest.articles
             end = window_end
+            message_chunks = daily_digest.messages
         else:
-            text, _, end = build_digest(
+            weekly_digest = format_weekly_digest(
                 eligible,
-                digest_type,
-                now,
-                period_start=window_start,
-                period_end=window_end,
+                window_start,
+                window_end,
             )
-            digest_articles = eligible[:20]
+            text = weekly_digest.text
+            digest_articles = weekly_digest.articles
+            end = window_end
+            message_chunks = weekly_digest.messages
 
         try:
 
-            if digest_type == "daily":
-                telegram.send_html_messages(daily_digest.messages)
-            else:
-                telegram.send_text(text)
+            telegram.send_html_messages(message_chunks)
 
             _record_health(
                 db,
@@ -1395,11 +1392,7 @@ def run_digest(
                 [item["article_id"] for item in digest_articles],
                 "sent",
                 text=text,
-                **(
-                    {"messages": daily_digest.messages}
-                    if digest_type == "daily"
-                    else {}
-                ),
+                messages=message_chunks,
             )
 
             db.mark_digest_articles([

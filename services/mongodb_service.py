@@ -118,6 +118,15 @@ class MongoDBService:
             [("source_id", ASCENDING)],
             unique=True,
         )
+        self.sources.create_index(
+            [("verification_status", ASCENDING), ("enabled", ASCENDING)]
+        )
+        self.sources.create_index(
+            [("record_kind", ASCENDING), ("source_name", ASCENDING)]
+        )
+        self.sources.create_index([("supported_categories", ASCENDING)])
+        self.sources.create_index([("country", ASCENDING), ("region", ASCENDING)])
+        self.sources.create_index([("language", ASCENDING)])
 
         self.telegram_updates.create_index(
             [("created_at", ASCENDING)],
@@ -230,7 +239,19 @@ class MongoDBService:
         limit: int = 40,
     ) -> list[dict]:
 
-        query = {
+        query = self._pending_notification_query()
+
+        articles = list(
+            self.articles.find(query)
+            .sort("created_at", ASCENDING)
+            .limit(limit)
+        )
+
+        return articles
+
+    @staticmethod
+    def _pending_notification_query() -> dict:
+        return {
             "notification_status": {
                 "$in": ["pending", "failed"],
             },
@@ -249,13 +270,11 @@ class MongoDBService:
             ],
         }
 
-        articles = list(
-            self.articles.find(query)
-            .sort("created_at", ASCENDING)
-            .limit(limit)
+    def get_pending_notification_count(self) -> int:
+        return self.articles.count_documents(
+            self._pending_notification_query()
         )
 
-        return articles
 
     def find_similar_articles(
         self,
@@ -626,6 +645,18 @@ class MongoDBService:
             sort=[("period_end", DESCENDING)],
         )
 
+    def latest_successful_digest(
+        self,
+        digest_type: str,
+    ) -> dict | None:
+        return self.digests.find_one(
+            {
+                "digest_type": digest_type,
+                "delivery_status": "sent",
+            },
+            sort=[("period_end", DESCENDING)],
+        )
+
     def mark_digest_articles(
         self,
         article_ids: list[str],
@@ -657,20 +688,61 @@ class MongoDBService:
 
         source_id = record["source_id"]
 
+        checked_at = utc_now()
+        source_fields = {
+            "last_check": checked_at,
+            "last_checked_at": checked_at,
+            "last_error": record["error"],
+            "article_count": record["count"],
+            "record_kind": record.get("record_kind", "integration"),
+            "source_name": record.get("source_name"),
+            "description": record.get("description"),
+            "organization_name": record.get(
+                "organization_name",
+                record.get("source_name"),
+            ),
+            "official_domain": record.get("official_domain"),
+            "category": record.get("category"),
+            "supported_categories": record.get(
+                "supported_categories",
+                [record.get("category")] if record.get("category") else [],
+            ),
+            "country": record.get("country", "Unknown"),
+            "region": record.get("region", "Unknown"),
+            "language": record.get("language", "Unknown"),
+            "feed_type": record.get("feed_type"),
+            "feed_url": record.get("feed_url"),
+            "api_endpoint": record.get("api_endpoint"),
+            "authentication_required": record.get(
+                "authentication_required",
+                False,
+            ),
+            "verification_status": record.get(
+                "verification_status",
+                "PENDING_VERIFICATION",
+            ),
+            "verification_method": record.get("verification_method"),
+            "source_url": record.get("source_url"),
+            "source_type": record.get("source_type"),
+            "source_tier": record.get("source_tier"),
+            "enabled": record.get("enabled", True),
+            "expected_interval_hours": record.get(
+                "expected_interval_hours",
+                24,
+            ),
+            "etag": record.get("etag"),
+            "last_modified": record.get("last_modified"),
+            "http_status": record.get("status_code"),
+            "updated_at": checked_at,
+        }
+        if record.get("last_published_article_at") is not None:
+            source_fields["last_published_article_at"] = record[
+                "last_published_article_at"
+            ]
+
         update = {
             "$set": {
-                "last_check": utc_now(),
-                "last_error": record["error"],
-                "article_count": record["count"],
-                "source_name": record.get("source_name"),
-                "category": record.get("category"),
-                "source_url": record.get("source_url"),
-                "source_type": record.get("source_type"),
-                "source_tier": record.get("source_tier"),
-                "enabled": record.get("enabled", True),
-                "etag": record.get("etag"),
-                "last_modified": record.get("last_modified"),
-                "http_status": record.get("status_code"),
+                **source_fields,
             },
             "$setOnInsert": {
                 "created_at": utc_now(),
@@ -679,7 +751,8 @@ class MongoDBService:
 
         if record["ok"]:
             update["$set"]["consecutive_failures"] = 0
-            update["$set"]["last_successful_fetch"] = utc_now()
+            update["$set"]["last_successful_fetch"] = checked_at
+            update["$set"]["last_successful_fetch_at"] = checked_at
             update["$set"]["last_successful_processing"] = utc_now()
         else:
             update["$inc"] = {
@@ -702,8 +775,77 @@ class MongoDBService:
             {
                 "etag": 1,
                 "last_modified": 1,
+                "last_checked_at": 1,
+                "last_successful_fetch_at": 1,
+                "last_check": 1,
+                "last_successful_fetch": 1,
+                "consecutive_failures": 1,
+                "next_retry_at": 1,
             },
         ) or {}
+
+    def register_source(self, source: dict) -> None:
+        source_id = source["source_id"]
+        now = utc_now()
+        fields = {
+            key: source.get(key)
+            for key in (
+                "organization_name",
+                "description",
+                "official_domain",
+                "source_url",
+                "source_type",
+                "supported_categories",
+                "category",
+                "country",
+                "region",
+                "language",
+                "feed_type",
+                "feed_url",
+                "api_endpoint",
+                "authentication_required",
+                "source_tier",
+                "verification_status",
+                "verification_method",
+                "enabled",
+                "expected_interval_hours",
+            )
+        }
+        fields.update(
+            {
+                "source_id": source_id,
+                "record_kind": "news_source",
+                "registry_status": "configured",
+                "source_name": source.get("name") or source["organization_name"],
+                "updated_at": now,
+            }
+        )
+        self.sources.update_one(
+            {"source_id": source_id},
+            {
+                "$set": fields,
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+
+    def sync_source_registry(self, sources: list[dict]) -> None:
+        for source in sources:
+            self.register_source(source)
+        source_ids = [source["source_id"] for source in sources]
+        self.sources.update_many(
+            {
+                "record_kind": "news_source",
+                "source_id": {"$nin": source_ids},
+            },
+            {
+                "$set": {
+                    "enabled": False,
+                    "registry_status": "retired",
+                    "updated_at": utc_now(),
+                }
+            },
+        )
 
     def set_source_enabled(
         self,
@@ -735,17 +877,82 @@ class MongoDBService:
                 {
                     "source_id": 1,
                     "source_name": 1,
+                    "organization_name": 1,
+                    "description": 1,
+                    "official_domain": 1,
+                    "source_url": 1,
+                    "source_type": 1,
+                    "supported_categories": 1,
+                    "category": 1,
+                    "country": 1,
+                    "region": 1,
+                    "language": 1,
+                    "feed_type": 1,
+                    "feed_url": 1,
+                    "api_endpoint": 1,
+                    "authentication_required": 1,
+                    "source_tier": 1,
+                    "verification_status": 1,
+                    "verification_method": 1,
+                    "registry_status": 1,
                     "last_check": 1,
+                    "last_checked_at": 1,
                     "last_successful_fetch": 1,
+                    "last_successful_fetch_at": 1,
+                    "last_published_article_at": 1,
                     "last_successful_processing": 1,
                     "last_error": 1,
                     "http_status": 1,
                     "article_count": 1,
                     "consecutive_failures": 1,
+                    "expected_interval_hours": 1,
+                    "updated_at": 1,
                     "enabled": 1,
                 },
-            ).sort("source_name", ASCENDING)
+            ).sort("source_name", ASCENDING).limit(1000)
         )
+
+    def get_registered_sources(self) -> list[dict]:
+        cursor = self.sources.find(
+            {"record_kind": "news_source"},
+            {
+                "source_id": 1,
+                "source_name": 1,
+                "organization_name": 1,
+                "description": 1,
+                "official_domain": 1,
+                "source_url": 1,
+                "source_type": 1,
+                "supported_categories": 1,
+                "category": 1,
+                "country": 1,
+                "region": 1,
+                "language": 1,
+                "feed_type": 1,
+                "feed_url": 1,
+                "api_endpoint": 1,
+                "authentication_required": 1,
+                "source_tier": 1,
+                "verification_status": 1,
+                "verification_method": 1,
+                "registry_status": 1,
+                "last_check": 1,
+                "last_checked_at": 1,
+                "last_successful_fetch": 1,
+                "last_successful_fetch_at": 1,
+                "last_published_article_at": 1,
+                "last_error": 1,
+                "http_status": 1,
+                "article_count": 1,
+                "consecutive_failures": 1,
+                "expected_interval_hours": 1,
+                "enabled": 1,
+            },
+        )
+        cursor = cursor.sort("source_name", ASCENDING)
+        if hasattr(cursor, "batch_size"):
+            cursor = cursor.batch_size(250)
+        return list(cursor)
 
     # --------------------------------------------------
     # CONNECTION

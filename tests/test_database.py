@@ -151,6 +151,126 @@ def test_digest_update_persists_formatted_message_chunks():
     assert service.digests.update[1]["$set"]["messages"] == messages
 
 
+def test_pending_notification_count_uses_same_eligibility_filter():
+    class Articles:
+        query = None
+
+        def count_documents(self, query):
+            self.query = query
+            return 7
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+
+    assert service.get_pending_notification_count() == 7
+    assert service.articles.query["notification_status"] == {
+        "$in": ["pending", "failed"]
+    }
+
+
+def test_source_registration_upserts_metadata_without_touching_health_fields():
+    class Sources:
+        update = None
+
+        def update_one(self, query, update, upsert):
+            self.update = (query, update, upsert)
+
+    service = MongoDBService("", "test", client=Client())
+    service.sources = Sources()
+    source = {
+        "source_id": "nasa",
+        "name": "NASA",
+        "organization_name": "NASA",
+        "official_domain": "nasa.gov",
+        "source_url": "https://www.nasa.gov/news/feed/",
+        "source_type": "rss",
+        "supported_categories": ["Astronomy and Space"],
+        "category": "Astronomy and Space",
+        "country": "United States",
+        "region": "North America",
+        "language": "en",
+        "feed_type": "rss",
+        "feed_url": "https://www.nasa.gov/news/feed/",
+        "authentication_required": False,
+        "source_tier": 1,
+        "verification_status": "VERIFIED",
+        "verification_method": "operator_config",
+        "enabled": True,
+    }
+
+    service.register_source(source)
+
+    query, update, upsert = service.sources.update
+    assert query == {"source_id": "nasa"}
+    assert upsert is True
+    assert update["$set"]["record_kind"] == "news_source"
+    assert update["$set"]["verification_method"] == "operator_config"
+    assert update["$setOnInsert"]["created_at"]
+    assert "last_successful_fetch" not in update["$set"]
+
+
+def test_source_registry_sync_retires_entries_removed_from_configuration():
+    class Sources:
+        def __init__(self):
+            self.updates = []
+            self.retirement = None
+
+        def update_one(self, query, update, upsert):
+            self.updates.append((query, update, upsert))
+
+        def update_many(self, query, update):
+            self.retirement = (query, update)
+
+    service = MongoDBService("", "test", client=Client())
+    service.sources = Sources()
+    service.sync_source_registry([
+        {
+            "source_id": "nasa",
+            "name": "NASA",
+            "organization_name": "NASA",
+        }
+    ])
+
+    assert service.sources.updates[0][0] == {"source_id": "nasa"}
+    query, update = service.sources.retirement
+    assert query == {
+        "record_kind": "news_source",
+        "source_id": {"$nin": ["nasa"]},
+    }
+    assert update["$set"]["enabled"] is False
+    assert update["$set"]["registry_status"] == "retired"
+
+
+def test_source_health_updates_track_fetch_timestamps_and_keep_last_article_date():
+    class Sources:
+        update = None
+
+        def update_one(self, query, update, upsert):
+            self.update = (query, update, upsert)
+
+    service = MongoDBService("", "test", client=Client())
+    service.sources = Sources()
+    article_date = datetime(2026, 12, 17, tzinfo=timezone.utc)
+    service.record_source_health({
+        "source_id": "nasa",
+        "source_name": "NASA",
+        "record_kind": "news_source",
+        "ok": True,
+        "count": 2,
+        "error": None,
+        "last_published_article_at": article_date,
+    })
+
+    query, update, upsert = service.sources.update
+    fields = update["$set"]
+    assert query == {"source_id": "nasa"}
+    assert upsert is True
+    assert fields["last_checked_at"] == fields["last_check"]
+    assert fields["last_successful_fetch_at"] == fields["last_successful_fetch"]
+    assert fields["last_published_article_at"] == article_date
+    assert fields["consecutive_failures"] == 0
+
+
 def test_notification_reservation_is_an_atomic_lease_claim():
     class Notifications:
         query = None

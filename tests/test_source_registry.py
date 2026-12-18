@@ -1,3 +1,6 @@
+import pytest
+
+from config.source_registry import normalize_source
 from main import load_source_config
 
 
@@ -23,3 +26,42 @@ def test_source_registry_uses_only_the_four_supported_categories():
         "The Robot Report",
         "Robohub",
     } <= {source["name"] for source in sources if source["category"] == "Automation"}
+    assert all(
+        source["verification_status"] == "VERIFIED"
+        for source in sources
+        if source["enabled"]
+    )
+    assert all(
+        source["verification_method"] == "operator_config"
+        for source in sources
+        if source["enabled"]
+    )
+
+
+def test_new_source_requires_explicit_approval_before_enablement():
+    candidate = {
+        "name": "New Publisher",
+        "category": "Technology",
+        "source_url": "https://publisher.example/feed.xml",
+        "source_type": "rss",
+        "enabled": False,
+    }
+
+    normalized = normalize_source(candidate)
+
+    assert normalized["verification_status"] == "PENDING_VERIFICATION"
+    assert normalized["enabled"] is False
+    with pytest.raises(ValueError, match="verified before it can be enabled"):
+        normalize_source({**candidate, "enabled": True})
+
+
+def test_source_types_without_a_collector_cannot_be_enabled():
+    with pytest.raises(ValueError, match="No active collector"):
+        normalize_source({
+            "name": "Research API",
+            "category": "Artificial Intelligence",
+            "source_url": "https://research.example/api",
+            "source_type": "api",
+            "verification_status": "VERIFIED",
+            "enabled": True,
+        })

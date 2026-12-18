@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 
 from services.telegram_service import TelegramService
+from utils.telegram_utils import format_command_message
 
 
 def result_message(monitor_status: str, monitor_outcome: str) -> str:
@@ -20,11 +21,12 @@ def main() -> None:
         os.getenv("TELEGRAM_BOT_TOKEN", ""),
         os.getenv("TELEGRAM_CHAT_ID", ""),
     )
-    telegram.send_text(
-        result_message(
-            os.getenv("MONITOR_STATUS", "failed"),
-            os.getenv("MONITOR_OUTCOME", "failure"),
-        )
+    message = result_message(
+        os.getenv("MONITOR_STATUS", "failed"),
+        os.getenv("MONITOR_OUTCOME", "failure"),
+    )
+    telegram.send_html_messages(
+        [format_command_message("🔎 NEWSBOT — MONITORING UPDATE", message)]
     )
 
 

@@ -48,6 +48,32 @@ def test_send_text_splits_long_plain_text_safely():
     assert all(len(message) <= 3500 for message in session.messages)
 
 
+def test_send_text_splits_emoji_by_telegram_utf16_character_length():
+    from utils.telegram_utils import telegram_text_length
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, message_id):
+            self.message_id = message_id
+
+        def json(self):
+            return {"ok": True, "result": {"message_id": self.message_id}}
+
+    class Session:
+        def __init__(self):
+            self.messages = []
+
+        def post(self, url, json, timeout):
+            self.messages.append(json["text"])
+            return Response(len(self.messages))
+
+    session = Session()
+    TelegramService("token", "chat", session=session).send_text("🛰️" * 2000)
+    assert len(session.messages) > 1
+    assert all(telegram_text_length(message) <= 3500 for message in session.messages)
+
+
 def test_send_html_messages_preserves_chunks_and_uses_html_parse_mode():
     class Response:
         status_code = 200
