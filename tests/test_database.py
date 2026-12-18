@@ -1,20 +1,32 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from pymongo.errors import DuplicateKeyError
 
+from services.deduplication_service import url_fingerprint
 from services.mongodb_service import MongoDBService
+from utils.url_utils import article_id
 
 
 class Collection:
     def __init__(self):
         self.indexes = []
         self.existing = {}
+        self.documents = []
+        self.updates = []
 
     def create_index(self, *args, **kwargs):
         self.indexes.append((args, kwargs))
 
     def index_information(self):
         return self.existing
+
+    def find(self, *_args, **_kwargs):
+        return self.documents
+
+    def update_one(self, *args, **kwargs):
+        self.updates.append((args, kwargs))
+        return SimpleNamespace(upserted_id="fingerprint")
 
     def drop_index(self, name):
         del self.existing[name]
@@ -23,10 +35,14 @@ class Collection:
 class Database:
     def __init__(self):
         self.collections = {}
+        self.commands = []
 
     def __getitem__(self, name):
         self.collections.setdefault(name, Collection())
         return self.collections[name]
+
+    def command(self, *args, **kwargs):
+        self.commands.append((args, kwargs))
 
 
 class Client:
@@ -42,9 +58,10 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
     service = MongoDBService("", "test", client=client)
     service.initialize()
     article_indexes = client.database.collections["articles"].indexes
+    queue_indexes = client.database.collections["article_queue"].indexes
     notification_indexes = client.database.collections["notifications"].indexes
     digest_indexes = client.database.collections["digests"].indexes
-    assert any(index[1].get("expireAfterSeconds") == 30 * 86400 for index in article_indexes)
+    assert any(index[1].get("expireAfterSeconds") == 7 * 86400 for index in article_indexes)
     assert any(index[1].get("expireAfterSeconds") == 30 * 86400 for index in notification_indexes)
     weekly_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 90 * 86400)
     daily_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 30 * 86400)
@@ -63,6 +80,26 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
         for index in digest_indexes
     )
     assert any(index[0][0] == [("content_hash", 1)] and not index[1].get("unique") for index in article_indexes)
+    assert any(
+        index[1].get("unique")
+        and index[0][0] == [("normalized_url", 1)]
+        for index in queue_indexes
+    )
+    assert any(
+        index[1].get("expireAfterSeconds") == 30 * 86400
+        and index[1].get("partialFilterExpression")
+        == {"processing_status": "PROCESSED"}
+        for index in queue_indexes
+    )
+    assert any(index[1].get("expireAfterSeconds") == 7 * 86400 for index in queue_indexes)
+    assert any(
+        index[1].get("expireAfterSeconds") == 0
+        for index in client.database.collections["dedup_fingerprints"].indexes
+    )
+    assert not any(
+        index[1].get("expireAfterSeconds") is not None
+        for index in client.database.collections["security_alerts"].indexes
+    )
 
 
 def test_known_url_lookup_includes_publisher_and_discovery_urls():
@@ -82,6 +119,318 @@ def test_known_url_lookup_includes_publisher_and_discovery_urls():
     }
 
 
+def test_known_url_lookup_includes_persisted_queue_entries():
+    class Articles:
+        def find(self, _query, _projection):
+            return []
+
+    class Queue:
+        def find(self, query, _projection):
+            assert query == {
+                "normalized_url": {"$in": ["https://example.com/queued"]}
+            }
+            return [{"normalized_url": "https://example.com/queued"}]
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+    service.article_queue = Queue()
+    assert service.known_article_urls(["https://example.com/queued"]) == {
+        "https://example.com/queued"
+    }
+
+
+def test_known_url_lookup_uses_persistent_fingerprint_hashes():
+    url = "https://example.com/expired-story"
+
+    class Articles:
+        def find(self, _query, _projection):
+            return []
+
+    class Fingerprints:
+        def find(self, query, _projection):
+            assert query["$or"][0]["url_hash"]["$in"] == [
+                url_fingerprint(url)
+            ]
+            return [{"url_hash": url_fingerprint(url)}]
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+    service.dedup_fingerprints = Fingerprints()
+
+    assert service.known_article_urls([url]) == {url}
+
+
+def test_fingerprint_storage_keeps_compact_dedup_fields_only():
+    class Fingerprints:
+        def update_one(self, query, update, upsert):
+            self.call = (query, update, upsert)
+
+    service = MongoDBService("", "test", client=Client())
+    fingerprints = Fingerprints()
+    service.dedup_fingerprints = fingerprints
+    queued_at = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    article = {
+        "url": "https://example.com/story",
+        "discovery_url": "https://news.example.com/story",
+        "title": "A" * 600,
+        "category": "Technology",
+        "content": "Article body " * 30,
+        "queued_at": queued_at,
+    }
+
+    service.record_article_fingerprint(article)
+
+    query, update, upsert = fingerprints.call
+    assert query["_id"] == article_id(article["url"])
+    assert upsert is True
+    assert update["$set"]["url_hash"] == url_fingerprint(article["url"])
+    assert len(update["$set"]["title"]) == 512
+    assert "content" not in update["$set"]
+    assert update["$setOnInsert"]["expires_at"] == queued_at + timedelta(days=90)
+
+
+def test_enqueue_articles_persists_all_candidates_idempotently():
+    class Queue:
+        def __init__(self):
+            self.documents = {}
+
+        def update_one(self, query, update, upsert=False):
+            normalized = query["normalized_url"]
+            if normalized in self.documents:
+                return SimpleNamespace(upserted_id=None)
+            assert upsert is True
+            self.documents[normalized] = update["$setOnInsert"]
+            return SimpleNamespace(upserted_id="inserted")
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    articles = [
+        {"title": "Article one", "url": "https://example.com/one"},
+        {"title": "Article two", "url": "https://example.com/two"},
+    ]
+
+    result = service.enqueue_articles(articles)
+    duplicate_result = service.enqueue_articles([articles[0]])
+
+    assert result == {"enqueued": 2, "duplicates": 0, "rejected": 0}
+    assert duplicate_result == {"enqueued": 0, "duplicates": 1, "rejected": 0}
+    assert len(service.article_queue.documents) == 2
+    assert all(
+        document["processing_status"] == "PENDING"
+        for document in service.article_queue.documents.values()
+    )
+
+
+def test_claim_queue_recovers_expired_leases_and_increments_attempts():
+    class Queue:
+        def __init__(self):
+            self.update_many_call = None
+            self.claim_call = None
+
+        def update_many(self, query, update):
+            self.update_many_call = (query, update)
+
+        def find_one_and_update(self, query, update, **kwargs):
+            self.claim_call = (query, update, kwargs)
+            return {
+                "article_id": "queued-1",
+                "url": "https://example.com/queued",
+                "queued_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+                "processing_attempts": 2,
+            }
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+
+    claimed = service.claim_queued_articles(1, now=now, lease_seconds=60)
+
+    assert claimed[0]["article_id"] == "queued-1"
+    assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
+    query, update, kwargs = service.article_queue.claim_call
+    assert query["$or"][0]["processing_status"]["$in"] == ["PENDING", "RETRY"]
+    assert update["$inc"]["processing_attempts"] == 1
+    assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
+    assert kwargs["sort"] == [("queued_at", 1)]
+
+
+def test_queue_failures_transition_to_retry_then_terminal_failed():
+    class Queue:
+        def __init__(self):
+            self.updates = []
+
+        def update_one(self, query, update):
+            self.updates.append((query, update))
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+
+    retry_status = service.finish_queued_article(
+        "article-1",
+        succeeded=False,
+        attempts=2,
+        error="RuntimeError",
+        now=now,
+        retry_base_seconds=60,
+    )
+    failed_status = service.finish_queued_article(
+        "article-1",
+        succeeded=False,
+        attempts=5,
+        error="RuntimeError",
+        now=now,
+    )
+
+    assert retry_status == "RETRY"
+    assert service.article_queue.updates[0][1]["$set"]["next_retry_at"] == (
+        now + timedelta(seconds=120)
+    )
+    assert failed_status == "FAILED"
+    assert service.article_queue.updates[1][1]["$set"]["failed_at"] == now
+
+
+def test_security_alert_enqueue_is_idempotent_and_tracks_severity():
+    class Alerts:
+        def __init__(self):
+            self.documents = {}
+
+        def find_one(self, query):
+            return self.documents.get(query["alert_id"])
+
+        def update_one(self, query, update, upsert=False):
+            alert_id = query["alert_id"]
+            if alert_id in self.documents and "$set" in update:
+                self.documents[alert_id].update(update["$set"])
+                return SimpleNamespace(upserted_id=None)
+            if alert_id in self.documents:
+                return SimpleNamespace(upserted_id=None)
+            assert upsert is True
+            self.documents[alert_id] = update["$setOnInsert"]
+            return SimpleNamespace(upserted_id=alert_id)
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+    alerts = [
+        {"alert_id": "cve-1", "severity": "RED"},
+        {"alert_id": "cve-2", "severity": "ORANGE"},
+    ]
+
+    assert service.enqueue_security_alerts(alerts) == {
+        "enqueued": 2,
+        "duplicates": 0,
+        "red": 1,
+        "orange": 1,
+    }
+    assert service.enqueue_security_alerts(alerts) == {
+        "enqueued": 0,
+        "duplicates": 2,
+        "red": 0,
+        "orange": 0,
+    }
+    assert {
+        document["delivery_status"]
+        for document in service.security_alerts.documents.values()
+    } == {"PENDING"}
+
+
+def test_cisa_evidence_escalates_existing_cvss_alert_without_losing_deduplication():
+    class Alerts:
+        def __init__(self):
+            self.document = {
+                "alert_id": "cve-id",
+                "severity": "ORANGE",
+                "delivery_status": "SENT",
+                "delivery_attempts": 1,
+                "cisa_known_exploited": False,
+                "sources": [
+                    {"name": "NVD", "url": "https://nvd.nist.gov/record"}
+                ],
+            }
+
+        def find_one(self, _query):
+            return self.document
+
+        def update_one(self, _query, update):
+            self.document.update(update["$set"])
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+    result = service.enqueue_security_alerts(
+        [
+            {
+                "alert_id": "cve-id",
+                "severity": "ORANGE",
+                "cisa_known_exploited": True,
+                "what_happened": "CISA documents known exploitation.",
+                "sources": [
+                    {"name": "CISA", "url": "https://www.cisa.gov/kev"}
+                ],
+            }
+        ]
+    )
+
+    assert result == {
+        "enqueued": 0,
+        "duplicates": 1,
+        "red": 0,
+        "orange": 1,
+    }
+    assert service.security_alerts.document["delivery_status"] == "PENDING"
+    assert service.security_alerts.document["cisa_known_exploited"] is True
+    assert len(service.security_alerts.document["sources"]) == 2
+
+
+def test_security_alert_delivery_failure_is_scheduled_for_retry():
+    class Alerts:
+        update = None
+
+        def update_one(self, query, update):
+            self.update = (query, update)
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+    now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+
+    status = service.finish_security_alert(
+        "alert-1",
+        succeeded=False,
+        attempts=2,
+        error="RuntimeError",
+        now=now,
+        retry_base_seconds=60,
+    )
+
+    assert status == "RETRY"
+    assert service.security_alerts.update[1]["$set"]["next_retry_at"] == (
+        now + timedelta(seconds=120)
+    )
+
+
+def test_gemini_circuit_breaker_persists_failures_and_resets_after_success():
+    class State:
+        def __init__(self):
+            self.values = {}
+
+        def update_one(self, query, update, upsert):
+            self.values[query["_id"]] = update["$set"]["value"]
+
+        def find_one(self, query):
+            value = self.values.get(query["_id"])
+            return {"value": value} if value is not None else None
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = State()
+
+    service.record_gemini_failure()
+    assert not service.is_gemini_circuit_open()
+    service.record_gemini_failure()
+    assert service.is_gemini_circuit_open()
+    service.reset_gemini_circuit()
+    assert not service.is_gemini_circuit_open()
+    assert service.get_state("gemini_circuit_state")["consecutive_failures"] == 0
+
+
 def test_initialize_migrates_unique_content_hash_index_without_deleting_articles():
     client = Client()
     articles = client.database.collections.setdefault("articles", Collection())
@@ -95,6 +444,45 @@ def test_initialize_migrates_unique_content_hash_index_without_deleting_articles
     assert any(
         index[0][0] == [("content_hash", 1)] and not index[1].get("unique")
         for index in articles.indexes
+    )
+
+
+def test_initialize_backfills_fingerprints_before_reducing_article_ttl(
+    monkeypatch,
+):
+    now = datetime(2026, 12, 18, tzinfo=timezone.utc)
+    monkeypatch.setattr("services.mongodb_service.utc_now", lambda: now)
+    client = Client()
+    service = MongoDBService("", "test", client=client)
+    articles = client.database.collections.get("articles")
+    if articles is None:
+        articles = client.database["articles"]
+    created_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    articles.existing["created_at_1"] = {
+        "key": [("created_at", 1)],
+        "expireAfterSeconds": 30 * 86400,
+    }
+    articles.documents = [{
+        "_id": "article-doc",
+        "url": "https://example.com/old-story",
+        "title": "Old story",
+        "category": "Technology",
+        "created_at": created_at,
+    }]
+
+    service.initialize()
+
+    fingerprint_updates = (
+        client.database.collections["dedup_fingerprints"].updates
+    )
+    assert len(fingerprint_updates) == 1
+    assert fingerprint_updates[0][1]["upsert"] is True
+    assert fingerprint_updates[0][0][1]["$setOnInsert"]["expires_at"] == (
+        created_at + timedelta(days=90)
+    )
+    assert client.database.commands[0][0][:2] == (
+        "collMod",
+        "articles",
     )
 
 

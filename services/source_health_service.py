@@ -155,16 +155,17 @@ def source_health_status(
     if failures:
         return "DEGRADED"
 
-    last_success = (
-        source.get("last_successful_fetch_at")
+    freshness_timestamp = (
+        source.get("last_published_article_at")
+        or source.get("last_successful_fetch_at")
         or source.get("last_successful_fetch")
     )
-    if isinstance(last_success, str):
-        last_success = parse_date(last_success)
-    if not isinstance(last_success, datetime):
+    if isinstance(freshness_timestamp, str):
+        freshness_timestamp = parse_date(freshness_timestamp)
+    if not isinstance(freshness_timestamp, datetime):
         return "DEGRADED"
-    if last_success.tzinfo is None:
-        last_success = last_success.replace(tzinfo=timezone.utc)
+    if freshness_timestamp.tzinfo is None:
+        freshness_timestamp = freshness_timestamp.replace(tzinfo=timezone.utc)
 
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -173,7 +174,7 @@ def source_health_status(
         interval = max(1, int(source.get("expected_interval_hours", 24)))
     except (TypeError, ValueError):
         interval = 24
-    age = now.astimezone(timezone.utc) - last_success.astimezone(timezone.utc)
+    age = now.astimezone(timezone.utc) - freshness_timestamp.astimezone(timezone.utc)
     if age > timedelta(hours=interval * 3):
         return "STALE"
     return "HEALTHY"

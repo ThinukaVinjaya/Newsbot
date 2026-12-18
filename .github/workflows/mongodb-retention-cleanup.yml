@@ -1,0 +1,47 @@
+name: MongoDB Retention Cleanup
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newsbot-mongodb-retention-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run MongoDB retention cleanup
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DATABASE: ${{ vars.MONGODB_DATABASE }}
+          ARTICLE_RETENTION_DAYS: ${{ vars.ARTICLE_RETENTION_DAYS || '7' }}
+          DEDUP_RETENTION_DAYS: ${{ vars.DEDUP_RETENTION_DAYS || '90' }}
+          RESOLVED_INCIDENT_RETENTION_DAYS: ${{ vars.RESOLVED_INCIDENT_RETENTION_DAYS || '90' }}
+          SECURITY_ALERT_RETENTION_DAYS: ${{ vars.SECURITY_ALERT_RETENTION_DAYS || '90' }}
+          SOURCE_HEALTH_RETENTION_DAYS: ${{ vars.SOURCE_HEALTH_RETENTION_DAYS || '30' }}
+          SYSTEM_LOG_RETENTION_DAYS: ${{ vars.SYSTEM_LOG_RETENTION_DAYS || '30' }}
+          MONGODB_STORAGE_LIMIT_MB: ${{ vars.MONGODB_STORAGE_LIMIT_MB || '500' }}
+        run: python -u main.py cleanup

@@ -85,6 +85,7 @@ def test_gemini_retries_each_temporary_http_status(monkeypatch, status_code):
         models = Models()
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
     result = GeminiService(
         "",
         model="supported-test-model",
@@ -112,6 +113,7 @@ def test_gemini_exponential_backoff_is_capped(monkeypatch):
         models = Models()
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
     GeminiService(
         "",
         model="supported-test-model",
@@ -159,6 +161,7 @@ def test_gemini_exhausted_quota_reports_clear_failure_after_configured_attempts(
         models = Models()
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
     with pytest.raises(RuntimeError, match="rate limit or quota exhausted after 3 attempts"):
         GeminiService(
             "",
@@ -217,6 +220,7 @@ def test_gemini_network_failure_is_retried_and_reported_safely(monkeypatch):
         models = Models()
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
     result = GeminiService(
         "",
         model="supported-test-model",
@@ -226,4 +230,56 @@ def test_gemini_network_failure_is_retried_and_reported_safely(monkeypatch):
     assert result["english_summary"]
     assert calls == 2
     assert delays == [1.0]
+
+
+def test_gemini_retry_delay_uses_jitter_and_respects_the_cap(monkeypatch):
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ApiFailure(503, "temporary backend failure")
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.2)
+    GeminiService(
+        "",
+        model="supported-test-model",
+        max_attempts=2,
+        retry_base_delay_seconds=1,
+        retry_max_delay_seconds=10,
+        client=Client(),
+    ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+    assert delays == [1.2]
+
+
+def test_gemini_circuit_breaker_skips_requests_when_open():
+    class Circuit:
+        def is_gemini_circuit_open(self):
+            return True
+
+        def reset_gemini_circuit(self):
+            raise AssertionError("An open circuit cannot be reset without success")
+
+    class Models:
+        def generate_content(self, **kwargs):
+            raise AssertionError("Open circuit must prevent API requests")
+
+    class Client:
+        models = Models()
+
+    with pytest.raises(RuntimeError, match="circuit breaker is open"):
+        GeminiService(
+            "",
+            model="supported-test-model",
+            client=Client(),
+            circuit_breaker=Circuit(),
+        ).analyze({"title": "Title", "content": "Source"}, "SINGLE_SOURCE", "LOW")
 

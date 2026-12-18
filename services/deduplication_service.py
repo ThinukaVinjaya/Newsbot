@@ -7,6 +7,10 @@ from difflib import SequenceMatcher
 from utils.url_utils import normalize_url
 
 
+def url_fingerprint(url: str) -> str:
+    return hashlib.sha256(normalize_url(url).encode("utf-8")).hexdigest()
+
+
 def content_hash(article: dict) -> str | None:
     # Content hashes are useful match hints, but must not be a unique article key:
     # distinct publishers can legitimately syndicate identical text.
@@ -30,9 +34,14 @@ def title_similarity(left: str, right: str) -> float:
 
 def find_duplicate(article: dict, existing: list[dict], threshold: float = 0.88) -> dict | None:
     normalized = normalize_url(article["url"])
+    url_hash = url_fingerprint(normalized)
     digest = content_hash(article)
     for candidate in existing:
-        if candidate.get("normalized_url") == normalized:
+        if (
+            candidate.get("normalized_url") == normalized
+            or candidate.get("url_hash") == url_hash
+            or candidate.get("discovery_url_hash") == url_hash
+        ):
             return candidate
         if (
             digest

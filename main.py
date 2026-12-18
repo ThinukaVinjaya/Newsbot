@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import time
@@ -31,7 +32,9 @@ from services.importance_service import (
     should_notify_immediately,
 )
 from services.mongodb_service import MongoDBService
-from services.source_health_service import collect_all
+from services.mongodb_cleanup_service import MongoDBCleanupService
+from services.source_health_service import collect_all, source_health_status
+from services.security_monitor_service import SecurityMonitorService
 from services.telegram_service import TelegramService
 from services.verification_service import verification_status
 from utils.date_utils import parse_date, utc_now
@@ -709,12 +712,22 @@ def collect_news(
         for url, article in unique.items()
         if url not in known_urls
     ]
-    db.set_state("last_global_collection_completed", utc_now())
-    db.set_state("last_global_collection_new_articles", len(unseen))
-    db.set_state(
-        "last_global_collection_duplicates_rejected",
-        len(unique) - len(unseen),
+    queue_result = db.enqueue_articles(unseen)
+    duplicates_rejected = (
+        max(0, len(articles) - len(unique))
+        + max(0, len(unique) - len(unseen))
+        + queue_result["duplicates"]
     )
+    db.set_state("last_collection_articles_discovered", len(articles))
+    db.set_state(
+        "last_collection_duplicates_rejected",
+        duplicates_rejected,
+    )
+    db.set_state("last_collection_articles_enqueued", queue_result["enqueued"])
+    db.set_state("last_collection_invalid_articles", queue_result["rejected"])
+    db.set_state("last_global_collection_completed", utc_now())
+    db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
+    db.set_state("last_global_collection_duplicates_rejected", duplicates_rejected)
 
     return (
         _select_diverse_candidates(
@@ -809,6 +822,17 @@ def process_article(
     )
 
     if duplicate:
+
+        record_fingerprint = getattr(
+            db,
+            "record_article_fingerprint",
+            None,
+        )
+        if record_fingerprint:
+            record_fingerprint(
+                article,
+                refresh_expiry=True,
+            )
 
         LOG.info(
             "Skipping duplicate story: %s",
@@ -1041,6 +1065,8 @@ def deliver_pending_notifications(
         failed,
     )
 
+    db.set_state("last_notification_delivery_sent", delivered)
+    db.set_state("last_notification_delivery_failed", failed)
     return delivered
 
 
@@ -1057,6 +1083,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
     db = MongoDBService(
         settings.mongodb_uri,
         settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
     )
     lock_token = None
 
@@ -1078,14 +1106,6 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             processed=True,
         )
 
-        gemini = GeminiService(
-            settings.gemini_api_key,
-            settings.gemini_model,
-            settings.gemini_max_attempts,
-            settings.gemini_retry_base_delay_seconds,
-            settings.gemini_retry_max_delay_seconds,
-        )
-
         db.set_state(
             "last_execution_started",
             utc_now(),
@@ -1096,9 +1116,20 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             settings.telegram_chat_id,
         )
 
+        security_metrics = SecurityMonitorService(db, telegram).run()
+
+        gemini = GeminiService(
+            settings.gemini_api_key,
+            settings.gemini_model,
+            settings.gemini_max_attempts,
+            settings.gemini_retry_base_delay_seconds,
+            settings.gemini_retry_max_delay_seconds,
+            circuit_breaker=db,
+        )
+
         stage_started = time.perf_counter()
 
-        collected, health = collect_news(
+        new_candidates, health = collect_news(
             config,
             settings,
             db,
@@ -1110,8 +1141,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
         )
 
         LOG.info(
-            "Collected %d candidate articles (per-run limit: %d)",
-            len(collected),
+            "Discovered %d newly selected candidates; processing queue limit: %d",
+            len(new_candidates),
             settings.max_articles_per_run,
         )
 
@@ -1119,6 +1150,49 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             "Source health: %d healthy, %d failed",
             sum(1 for item in health if item["ok"]),
             sum(1 for item in health if not item["ok"]),
+        )
+
+        circuit_checker = getattr(db, "is_gemini_circuit_open", None)
+        circuit_open = bool(circuit_checker and circuit_checker())
+        queue_items = (
+            []
+            if circuit_open
+            else db.claim_queued_articles(settings.max_articles_per_run)
+        )
+        if circuit_open:
+            LOG.warning("Gemini circuit is open; queued articles remain pending")
+        processing_info = {
+            item["article_id"]: {
+                "attempts": item["processing_attempts"],
+                "normalized_url": item["normalized_url"],
+            }
+            for item in queue_items
+        }
+        queue_metadata = {
+            "_id",
+            "processing_status",
+            "processing_attempts",
+            "processing_lease_until",
+            "processing_started_at",
+            "next_retry_at",
+            "queued_at",
+            "last_error",
+            "processed_at",
+            "failed_at",
+            "processing_result",
+        }
+        collected = [
+            {
+                key: value
+                for key, value in item.items()
+                if key not in queue_metadata
+            }
+            for item in queue_items
+        ]
+        LOG.info(
+            "Claimed %d queued articles; %d selected for this run",
+            len(queue_items),
+            settings.max_articles_per_run,
         )
 
         stage_started = time.perf_counter()
@@ -1135,10 +1209,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
                 for article in collected
             ]
 
-            collected = _merge_candidates([
+            collected = [
                 future.result()
                 for future in as_completed(futures)
-            ])
+            ]
 
         LOG.info(
             "[TIMING] Article extraction: %.2fs",
@@ -1164,32 +1238,69 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             processed=True,
         )
 
-        for item in collected:
-            item.pop("_extraction_error", None)
-
         successful = 0
+        stale_rejected = 0
 
         stage_started = time.perf_counter()
 
         for article in collected:
+            article_id_value = article["article_id"]
+            queue_state = processing_info[article_id_value]
+            extraction_error = article.pop("_extraction_error", None)
+            article.pop("_extraction_attempted", None)
+
+            if extraction_error:
+                status = db.finish_queued_article(
+                    article_id_value,
+                    succeeded=False,
+                    attempts=queue_state["attempts"],
+                    error=f"extraction:{extraction_error}",
+                )
+                LOG.warning(
+                    "Article extraction queued for retry status=%s error_type=%s",
+                    status,
+                    extraction_error,
+                )
+                continue
 
             try:
-
-                successful += int(
-                    process_article(
-                        article,
-                        db,
-                        gemini,
-                        settings.max_article_age_hours,
-                    )
+                processed = process_article(
+                    article,
+                    db,
+                    gemini,
+                    settings.max_article_age_hours,
                 )
 
             except Exception as exc:
+                status = db.finish_queued_article(
+                    article_id_value,
+                    succeeded=False,
+                    attempts=queue_state["attempts"],
+                    error=type(exc).__name__,
+                )
 
                 LOG.error(
-                    "Failed to process article %s (%s)",
-                    article.get("title", "untitled"),
+                    "Failed to process queued article (status=%s, error_type=%s)",
+                    status,
                     type(exc).__name__,
+                )
+            else:
+                successful += int(processed)
+                is_stale = article.get("freshness_status") in {
+                    "stale",
+                    "undated",
+                    "future_dated",
+                }
+                stale_rejected += int(is_stale)
+                db.finish_queued_article(
+                    article_id_value,
+                    succeeded=True,
+                    attempts=queue_state["attempts"],
+                    result=(
+                        article.get("freshness_status")
+                        if is_stale
+                        else "processed" if processed else "skipped"
+                    ),
                 )
 
         LOG.info(
@@ -1245,6 +1356,75 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             delivered,
         )
 
+        queue_metrics = db.get_article_queue_metrics()
+        registered_sources_reader = getattr(
+            db,
+            "get_registered_sources",
+            None,
+        )
+        registered_sources = (
+            registered_sources_reader()
+            if registered_sources_reader
+            else []
+        )
+        source_metrics = {
+            "sources_attempted": (
+                len(health)
+                + security_metrics["security_sources_attempted"]
+            ),
+            "sources_healthy": (
+                sum(item["ok"] is True for item in health)
+                + security_metrics["security_sources_attempted"]
+                - security_metrics["security_sources_failed"]
+            ),
+            "sources_failed": (
+                sum(item["ok"] is False for item in health)
+                + security_metrics["security_sources_failed"]
+            ),
+            "sources_stale": sum(
+                source_health_status(source) == "STALE"
+                for source in registered_sources
+            ),
+        }
+        metrics = {
+            **source_metrics,
+            "articles_discovered": db.get_state(
+                "last_collection_articles_discovered",
+                0,
+            ),
+            "articles_rejected_duplicates": db.get_state(
+                "last_collection_duplicates_rejected",
+                0,
+            ),
+            "articles_rejected_stale": stale_rejected,
+            "articles_awaiting_processing": (
+                queue_metrics.get("pending", 0)
+                + queue_metrics.get("processing", 0)
+                + queue_metrics.get("retry", 0)
+            ),
+            "articles_processed": successful,
+            "articles_failed": queue_metrics.get("failed", 0),
+            "articles_scheduled_for_retry": queue_metrics.get("retry", 0),
+            "telegram_notifications_sent": (
+                delivered + security_metrics["security_alerts_delivered"]
+            ),
+            "article_telegram_notifications_sent": delivered,
+            "telegram_notifications_failed": db.get_state(
+                "last_notification_delivery_failed",
+                0,
+            ) + security_metrics["security_alert_delivery_failures"],
+            "security_alerts_detected": security_metrics["security_alerts_detected"],
+            "security_alerts_delivered": security_metrics["security_alerts_delivered"],
+            "security_sources_attempted": security_metrics["security_sources_attempted"],
+            "security_sources_failed": security_metrics["security_sources_failed"],
+            "red_alerts_detected": security_metrics["red_alerts_detected"],
+            "red_alerts_delivered": security_metrics["red_alerts_delivered"],
+            "orange_alerts_detected": security_metrics["orange_alerts_detected"],
+            "orange_alerts_delivered": security_metrics["orange_alerts_delivered"],
+        }
+        db.set_state("last_run_metrics", metrics)
+        LOG.info("Reliability metrics: %s", metrics)
+
         LOG.info(
             "Processed %d of %d candidate articles "
             "and delivered %d immediate alerts in %.2fs",
@@ -1255,7 +1435,11 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
         )
 
         return {
-            "status": "no_new_articles" if not collected else "succeeded",
+            "status": (
+                "no_new_articles"
+                if not new_candidates and not queue_items
+                else "succeeded"
+            ),
             "candidate_count": len(collected),
             "processed_count": successful,
             "alert_count": delivered,
@@ -1282,6 +1466,8 @@ def run_digest(
     db = MongoDBService(
         settings.mongodb_uri,
         settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
     )
 
     try:
@@ -1443,6 +1629,20 @@ def run_digest(
 # APPLICATION ENTRY POINT
 # --------------------------------------------------
 
+def run_cleanup(settings: Settings) -> dict:
+    db = MongoDBService(
+        settings.mongodb_uri,
+        settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
+    )
+    try:
+        db.initialize()
+        return MongoDBCleanupService(db, settings).run()
+    finally:
+        db.close()
+
+
 def main() -> None:
 
     configure_logging()
@@ -1457,6 +1657,7 @@ def main() -> None:
             "monitor",
             "daily",
             "weekly",
+            "cleanup",
         ),
         nargs="?",
         default="monitor",
@@ -1465,10 +1666,70 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = Settings.from_env(
-        require_gemini=args.task == "monitor"
+        require_gemini=args.task == "monitor",
+        require_telegram=args.task != "cleanup",
     )
 
-    if args.task == "monitor":
+    if args.task == "cleanup":
+        report = run_cleanup(settings)
+        LOG.info(
+            "MongoDB cleanup report: %s",
+            json.dumps(report, sort_keys=True),
+        )
+        summary_path = os.getenv("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                summary.write(
+                    "# MongoDB retention cleanup\n\n"
+                    f"- Status: {'success' if report['success'] else 'failed'}\n"
+                    f"- Deleted documents: {report['deleted_documents']}\n"
+                    f"- Expired articles found: {report['expired_articles']}\n"
+                    f"- Execution time: {report['execution_seconds']:.2f}s\n"
+                )
+                storage = report.get("storage_after", {})
+                if storage.get("available"):
+                    summary.write(
+                        f"- Database logical data: "
+                        f"{storage['data_bytes'] / 1_000_000:.1f} MB\n"
+                        f"- Database allocated storage: "
+                        f"{storage['allocated_bytes'] / 1_000_000:.1f} MB\n"
+                        f"- Database documents: {storage['document_count']}\n"
+                        f"- Collections: {storage['collection_count']}\n\n"
+                        "## Largest collections\n\n"
+                        "| Collection | Documents | Data MB | Allocated MB |\n"
+                        "|---|---:|---:|---:|\n"
+                    )
+                    for collection in storage.get(
+                        "largest_collections",
+                        [],
+                    ):
+                        summary.write(
+                            f"| {collection['name']} | "
+                            f"{collection['document_count']} | "
+                            f"{collection.get('data_bytes', 0) / 1_000_000:.2f} | "
+                            f"{collection.get('allocated_bytes', 0) / 1_000_000:.2f} |\n"
+                        )
+                else:
+                    summary.write(
+                        "- Database storage statistics: unavailable "
+                        f"({storage.get('error', 'not reported')})\n"
+                    )
+                summary.write("\n## Deleted by collection\n\n")
+                for collection, count in report.get(
+                    "deleted_by_collection",
+                    {},
+                ).items():
+                    summary.write(f"- `{collection}`: {count}\n")
+                for warning in report.get("storage_warnings", []):
+                    summary.write(f"\n> Warning: {warning}\n")
+                summary.write(
+                    "\n- Note: deletion does not guarantee immediate release "
+                    "of allocated MongoDB storage.\n"
+                )
+        if not report["success"]:
+            raise SystemExit(1)
+
+    elif args.task == "monitor":
 
         result = run_monitor(settings)
         output_path = os.getenv("GITHUB_OUTPUT")

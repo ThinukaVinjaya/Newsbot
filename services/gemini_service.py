@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import random
 import time
 from typing import Any
 
@@ -152,6 +153,7 @@ class GeminiService:
         retry_max_delay_seconds: float = 8.0,
         client=None,
         request_timeout_ms: int = 30_000,
+        circuit_breaker=None,
     ):
         if not api_key and client is None:
             raise ValueError("Gemini API key is required")
@@ -196,6 +198,7 @@ class GeminiService:
         self.retry_base_delay_seconds = retry_base_delay_seconds
         self.retry_max_delay_seconds = retry_max_delay_seconds
         self.request_timeout_ms = request_timeout_ms
+        self.circuit_breaker = circuit_breaker
 
     @classmethod
     def _status_code(cls, error: Exception) -> int | None:
@@ -278,6 +281,14 @@ class GeminiService:
         return "Gemini API request failed"
 
     def _request(self, operation: str, call):
+        if (
+            self.circuit_breaker
+            and self.circuit_breaker.is_gemini_circuit_open()
+        ):
+            raise RuntimeError(
+                "Gemini circuit breaker is open; article processing is deferred"
+            )
+
         for attempt in range(1, self.max_attempts + 1):
             print(
                 f"[Gemini] {operation}: starting attempt "
@@ -293,6 +304,8 @@ class GeminiService:
                     flush=True,
                 )
 
+                if self.circuit_breaker:
+                    self.circuit_breaker.reset_gemini_circuit()
                 return result
 
             except Exception as exc:
@@ -305,6 +318,8 @@ class GeminiService:
                 )
 
                 if not retryable or attempt == self.max_attempts:
+                    if retryable and self.circuit_breaker:
+                        self.circuit_breaker.record_gemini_failure()
                     suffix = (
                         f" after {attempt} attempts"
                         if retryable and attempt == self.max_attempts
@@ -319,6 +334,10 @@ class GeminiService:
                     self.retry_max_delay_seconds,
                     self.retry_base_delay_seconds
                     * (2 ** (attempt - 1)),
+                )
+                delay = min(
+                    self.retry_max_delay_seconds,
+                    delay * random.uniform(0.8, 1.2),
                 )
 
                 LOG.warning(

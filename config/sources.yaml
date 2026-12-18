@@ -178,7 +178,7 @@ sources:
     verification_status: VERIFIED
     verification_method: operator_config
     language: en
-    description: Independent robotics and automation industry reporting. Endpoint verified 2026-12-10.
+    description: Independent robotics and automation industry reporting. The configured endpoint returned HTTP 403 during the reliability audit; it remains configured for recovery retries, and no replacement was substituted.
   - name: Robohub
     category: Automation
     source_url: https://robohub.org/feed/

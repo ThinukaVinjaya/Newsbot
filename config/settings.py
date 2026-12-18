@@ -25,15 +25,30 @@ class Settings:
     log_level: str
     max_articles_per_run: int
     max_article_age_hours: int
+    article_retention_days: int
+    dedup_retention_days: int
+    resolved_incident_retention_days: int
+    security_alert_retention_days: int
+    source_health_retention_days: int
+    system_log_retention_days: int
+    mongodb_storage_limit_mb: int
 
     @classmethod
-    def from_env(cls, require_secrets: bool = True, require_gemini: bool = True) -> "Settings":
-        required = [
-            "MONGODB_URI",
-            "TELEGRAM_BOT_TOKEN",
-            "TELEGRAM_CHAT_ID",
-            "TELEGRAM_ALLOWED_USER_ID",
-        ]
+    def from_env(
+        cls,
+        require_secrets: bool = True,
+        require_gemini: bool = True,
+        require_telegram: bool = True,
+    ) -> "Settings":
+        required = ["MONGODB_URI"]
+        if require_telegram:
+            required.extend(
+                (
+                    "TELEGRAM_BOT_TOKEN",
+                    "TELEGRAM_CHAT_ID",
+                    "TELEGRAM_ALLOWED_USER_ID",
+                )
+            )
         if require_gemini:
             required.append("GEMINI_API_KEY")
             required.append("GEMINI_MODEL")
@@ -49,9 +64,28 @@ class Settings:
             gemini_max_attempts = int(os.getenv("GEMINI_MAX_ATTEMPTS", "3"))
             gemini_retry_base_delay = float(os.getenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "1"))
             gemini_retry_max_delay = float(os.getenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "8"))
+            article_retention_days = int(os.getenv("ARTICLE_RETENTION_DAYS", "7"))
+            dedup_retention_days = int(os.getenv("DEDUP_RETENTION_DAYS", "90"))
+            resolved_incident_retention_days = int(
+                os.getenv("RESOLVED_INCIDENT_RETENTION_DAYS", "90")
+            )
+            security_alert_retention_days = int(
+                os.getenv("SECURITY_ALERT_RETENTION_DAYS", "90")
+            )
+            source_health_retention_days = int(
+                os.getenv("SOURCE_HEALTH_RETENTION_DAYS", "30")
+            )
+            system_log_retention_days = int(
+                os.getenv("SYSTEM_LOG_RETENTION_DAYS", "30")
+            )
+            mongodb_storage_limit_mb = int(
+                os.getenv("MONGODB_STORAGE_LIMIT_MB", "500")
+            )
         except ValueError as exc:
             raise RuntimeError(
-                "TELEGRAM_ALLOWED_USER_ID, article limits, and Gemini retry settings must be valid numbers"
+                "TELEGRAM_ALLOWED_USER_ID, article limits, Gemini retry "
+                "settings, retention periods, and storage limit must be "
+                "valid numbers"
             ) from exc
         if max_articles < 1:
             raise RuntimeError("MAX_ARTICLES_PER_RUN must be greater than zero")
@@ -68,8 +102,20 @@ class Settings:
             raise RuntimeError(
                 "Gemini retry delays must be positive and the maximum must be at least the base delay"
             )
-        if require_secrets and allowed_user_id < 1:
+        if require_secrets and require_telegram and allowed_user_id < 1:
             raise RuntimeError("TELEGRAM_ALLOWED_USER_ID must be a positive numeric ID")
+        retention_settings = {
+            "ARTICLE_RETENTION_DAYS": article_retention_days,
+            "DEDUP_RETENTION_DAYS": dedup_retention_days,
+            "RESOLVED_INCIDENT_RETENTION_DAYS": resolved_incident_retention_days,
+            "SECURITY_ALERT_RETENTION_DAYS": security_alert_retention_days,
+            "SOURCE_HEALTH_RETENTION_DAYS": source_health_retention_days,
+            "SYSTEM_LOG_RETENTION_DAYS": system_log_retention_days,
+            "MONGODB_STORAGE_LIMIT_MB": mongodb_storage_limit_mb,
+        }
+        for name, value in retention_settings.items():
+            if value < 1:
+                raise RuntimeError(f"{name} must be greater than zero")
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
             gemini_model=os.getenv("GEMINI_MODEL", "").strip(),
@@ -85,5 +131,12 @@ class Settings:
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
             max_articles_per_run=max_articles,
             max_article_age_hours=max_article_age_hours,
+            article_retention_days=article_retention_days,
+            dedup_retention_days=dedup_retention_days,
+            resolved_incident_retention_days=resolved_incident_retention_days,
+            security_alert_retention_days=security_alert_retention_days,
+            source_health_retention_days=source_health_retention_days,
+            system_log_retention_days=system_log_retention_days,
+            mongodb_storage_limit_mb=mongodb_storage_limit_mb,
         )
 

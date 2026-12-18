@@ -47,6 +47,13 @@ def test_source_health_states_use_verification_failures_and_fetch_age():
         },
         now,
     ) == "STALE"
+    assert source_health_status(
+        {
+            **verified,
+            "last_published_article_at": now - timedelta(days=4),
+        },
+        now,
+    ) == "STALE"
     assert source_health_status({**verified, "enabled": False}, now) == "DISABLED"
     assert source_health_status(
         {**verified, "verification_status": "PENDING_VERIFICATION"},

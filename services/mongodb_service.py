@@ -6,16 +6,25 @@ from uuid import uuid4
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-from services.deduplication_service import content_hash
-from utils.date_utils import utc_now
+from services.deduplication_service import content_hash, url_fingerprint
+from utils.date_utils import parse_date, utc_now
 from utils.url_utils import article_id, normalize_url
 
 
 class MongoDBService:
 
-    def __init__(self, uri: str, database: str, client=None):
+    def __init__(
+        self,
+        uri: str,
+        database: str,
+        client=None,
+        article_retention_days: int = 7,
+        dedup_retention_days: int = 90,
+    ):
         if not uri and client is None:
             raise ValueError("MongoDB URI is required")
+        if article_retention_days < 1 or dedup_retention_days < 1:
+            raise ValueError("MongoDB retention periods must be positive")
 
         self.client = client or MongoClient(
             uri,
@@ -27,11 +36,152 @@ class MongoDBService:
         self.db = self.client[database]
 
         self.articles = self.db["articles"]
+        self.article_queue = self.db["article_queue"]
         self.notifications = self.db["notifications"]
+        self.security_alerts = self.db["security_alerts"]
         self.digests = self.db["digests"]
         self.sources = self.db["sources"]
         self.bot_state = self.db["bot_state"]
         self.telegram_updates = self.db["telegram_webhook_updates"]
+        self.dedup_fingerprints = self.db["dedup_fingerprints"]
+        self.article_retention_days = article_retention_days
+        self.dedup_retention_days = dedup_retention_days
+
+    def _ensure_ttl_index(
+        self,
+        collection,
+        collection_name: str,
+        keys: list[tuple[str, int]],
+        expire_after_seconds: int,
+        name: str,
+    ) -> None:
+        index_information = getattr(collection, "index_information", None)
+        indexes = index_information() if index_information else {}
+        existing = indexes.get(name)
+        if existing is None:
+            existing = next(
+                (
+                    details
+                    for details in indexes.values()
+                    if details.get("key") == keys
+                ),
+                None,
+            )
+        if existing is None:
+            collection.create_index(
+                keys,
+                expireAfterSeconds=expire_after_seconds,
+                name=name,
+            )
+        elif existing.get("expireAfterSeconds") != expire_after_seconds:
+            existing_name = next(
+                (
+                    index_name
+                    for index_name, details in indexes.items()
+                    if details is existing
+                ),
+                name,
+            )
+            self.db.command(
+                "collMod",
+                collection_name,
+                index={
+                    "name": existing_name,
+                    "expireAfterSeconds": expire_after_seconds,
+                },
+            )
+
+    def _backfill_article_fingerprints(self) -> None:
+        index_information = getattr(
+            self.articles,
+            "index_information",
+            None,
+        )
+        indexes = index_information() if index_information else {}
+        target_seconds = self.article_retention_days * 86400
+        article_ttl = next(
+            (
+                details
+                for details in indexes.values()
+                if details.get("key") == [("created_at", ASCENDING)]
+            ),
+            None,
+        )
+        if (
+            article_ttl
+            and article_ttl.get("expireAfterSeconds") == target_seconds
+        ):
+            return
+
+        cutoff = utc_now() - timedelta(days=self.dedup_retention_days)
+        articles = self.articles.find(
+            {"created_at": {"$type": "date", "$gte": cutoff}},
+            {
+                "article_id": 1,
+                "url": 1,
+                "original_url": 1,
+                "normalized_url": 1,
+                "discovery_url": 1,
+                "content_hash": 1,
+                "title": 1,
+                "category": 1,
+                "created_at": 1,
+            },
+        )
+        batch_size = getattr(articles, "batch_size", None)
+        if batch_size:
+            articles = batch_size(200)
+        for article in articles:
+            self.record_article_fingerprint(
+                article,
+                retained_from=article.get("created_at"),
+            )
+
+    def _backfill_queue_fingerprints(self) -> None:
+        index_information = getattr(
+            self.article_queue,
+            "index_information",
+            None,
+        )
+        indexes = index_information() if index_information else {}
+        target_seconds = self.article_retention_days * 86400
+        queue_ttl = next(
+            (
+                details
+                for details in indexes.values()
+                if details.get("key") == [("queued_at", ASCENDING)]
+            ),
+            None,
+        )
+        if (
+            queue_ttl
+            and queue_ttl.get("expireAfterSeconds") == target_seconds
+        ):
+            return
+
+        cutoff = utc_now() - timedelta(days=self.dedup_retention_days)
+        queued_articles = self.article_queue.find(
+            {"queued_at": {"$type": "date", "$gte": cutoff}},
+            {
+                "article_id": 1,
+                "url": 1,
+                "original_url": 1,
+                "normalized_url": 1,
+                "discovery_url": 1,
+                "content_hash": 1,
+                "title": 1,
+                "category": 1,
+                "queued_at": 1,
+            },
+        )
+        batch_size = getattr(queued_articles, "batch_size", None)
+        if batch_size:
+            queued_articles = batch_size(200)
+        for article in queued_articles:
+            self.record_article_fingerprint(
+                article,
+                retained_from=article.get("queued_at"),
+            )
 
     def initialize(self) -> None:
 
@@ -66,13 +216,52 @@ class MongoDBService:
             [("content_hash", ASCENDING)]
         )
 
-        self.articles.create_index(
+        self._backfill_article_fingerprints()
+        self._backfill_queue_fingerprints()
+        self._ensure_ttl_index(
+            self.articles,
+            "articles",
             [("created_at", ASCENDING)],
-            expireAfterSeconds=30 * 86400,
+            self.article_retention_days * 86400,
+            "created_at_1",
         )
 
         self.articles.create_index(
             [("published_at", DESCENDING)]
+        )
+
+        self.article_queue.create_index(
+            [("normalized_url", ASCENDING)],
+            unique=True,
+        )
+        self.article_queue.create_index(
+            [
+                ("processing_status", ASCENDING),
+                ("next_retry_at", ASCENDING),
+                ("queued_at", ASCENDING),
+            ]
+        )
+        self._ensure_ttl_index(
+            self.article_queue,
+            "article_queue",
+            [("queued_at", ASCENDING)],
+            self.article_retention_days * 86400,
+            "queued_at_1",
+        )
+        self.article_queue.create_index(
+            [("processing_lease_until", ASCENDING)]
+        )
+        self.article_queue.create_index(
+            [("processed_at", ASCENDING)],
+            expireAfterSeconds=30 * 86400,
+            partialFilterExpression={"processing_status": "PROCESSED"},
+            name="processed_queue_ttl",
+        )
+        self.article_queue.create_index(
+            [("failed_at", ASCENDING)],
+            expireAfterSeconds=90 * 86400,
+            partialFilterExpression={"processing_status": "FAILED"},
+            name="failed_queue_ttl",
         )
 
         self.notifications.create_index(
@@ -87,6 +276,33 @@ class MongoDBService:
             [("created_at", ASCENDING)],
             expireAfterSeconds=30 * 86400,
         )
+
+        self.security_alerts.create_index(
+            [("alert_id", ASCENDING)],
+            unique=True,
+        )
+        self.security_alerts.create_index(
+            [
+                ("delivery_status", ASCENDING),
+                ("next_retry_at", ASCENDING),
+                ("created_at", ASCENDING),
+            ]
+        )
+        security_indexes = getattr(
+            self.security_alerts,
+            "index_information",
+            None,
+        )
+        if security_indexes:
+            existing_security_indexes = security_indexes()
+            for name in (
+                "sent_security_alert_ttl",
+                "failed_security_alert_ttl",
+            ):
+                if name in existing_security_indexes:
+                    self.security_alerts.drop_index(name)
+        self.security_alerts.create_index([("resolved_at", ASCENDING)])
+        self.security_alerts.create_index([("created_at", ASCENDING)])
 
         self.digests.create_index(
             [
@@ -124,6 +340,9 @@ class MongoDBService:
         self.sources.create_index(
             [("record_kind", ASCENDING), ("source_name", ASCENDING)]
         )
+        self.sources.create_index(
+            [("record_kind", ASCENDING), ("updated_at", ASCENDING)]
+        )
         self.sources.create_index([("supported_categories", ASCENDING)])
         self.sources.create_index([("country", ASCENDING), ("region", ASCENDING)])
         self.sources.create_index([("language", ASCENDING)])
@@ -131,6 +350,83 @@ class MongoDBService:
         self.telegram_updates.create_index(
             [("created_at", ASCENDING)],
             expireAfterSeconds=7 * 86400,
+        )
+        self._ensure_ttl_index(
+            self.dedup_fingerprints,
+            "dedup_fingerprints",
+            [("expires_at", ASCENDING)],
+            0,
+            "expires_at_1",
+        )
+        self.dedup_fingerprints.create_index(
+            [("url_hash", ASCENDING), ("expires_at", ASCENDING)]
+        )
+        self.dedup_fingerprints.create_index(
+            [("category", ASCENDING), ("expires_at", ASCENDING)]
+        )
+
+    def record_article_fingerprint(
+        self,
+        article: dict,
+        *,
+        retained_from: datetime | None = None,
+        refresh_expiry: bool = False,
+    ) -> None:
+        url = (
+            article.get("normalized_url")
+            or article.get("original_url")
+            or article.get("url")
+        )
+        normalized = normalize_url(str(url or ""))
+        discovery_url = article.get("discovery_url")
+        try:
+            discovery_hash = (
+                url_fingerprint(str(discovery_url))
+                if discovery_url
+                else None
+            )
+        except ValueError:
+            discovery_hash = None
+        reference_time = retained_from or article.get("queued_at") or article.get(
+            "created_at"
+        )
+        if not isinstance(reference_time, datetime):
+            reference_time = utc_now()
+        if reference_time.tzinfo is None:
+            reference_time = reference_time.replace(tzinfo=utc_now().tzinfo)
+        reference_time = reference_time.astimezone(utc_now().tzinfo)
+        expires_at = reference_time + timedelta(
+            days=self.dedup_retention_days
+        )
+        title = " ".join(str(article.get("title") or "").split())[:512]
+        fields = {
+            "url_hash": url_fingerprint(normalized),
+            "discovery_url_hash": discovery_hash,
+            "content_hash": article.get("content_hash") or content_hash(article),
+            "title": title,
+            "category": article.get("category"),
+        }
+        fields = {
+            key: value
+            for key, value in fields.items()
+            if value is not None
+        }
+        update = {
+            "$set": fields,
+            "$setOnInsert": {
+                "created_at": reference_time,
+            },
+        }
+        if refresh_expiry:
+            update["$max"] = {"expires_at": utc_now() + timedelta(
+                days=self.dedup_retention_days
+            )}
+        else:
+            update["$setOnInsert"]["expires_at"] = expires_at
+        self.dedup_fingerprints.update_one(
+            {"_id": article_id(normalized)},
+            update,
+            upsert=True,
         )
 
     # --------------------------------------------------
@@ -169,6 +465,10 @@ class MongoDBService:
 
         try:
             self.articles.insert_one(document)
+            self.record_article_fingerprint(
+                document,
+                refresh_expiry=True,
+            )
             return document, True
 
         except DuplicateKeyError:
@@ -183,6 +483,10 @@ class MongoDBService:
                         },
                     ]
                 }
+            )
+            self.record_article_fingerprint(
+                existing or document,
+                refresh_expiry=True,
             )
 
             return existing or document, False
@@ -204,6 +508,401 @@ class MongoDBService:
             .sort("created_at", DESCENDING)
             .limit(limit)
         )
+
+    def enqueue_articles(self, articles: list[dict]) -> dict[str, int]:
+        enqueued = duplicates = rejected = 0
+        now = utc_now()
+        for article in articles:
+            url = article.get("original_url") or article.get("url")
+            try:
+                normalized = normalize_url(str(url or ""))
+            except ValueError:
+                rejected += 1
+                continue
+            document = {
+                **article,
+                "article_id": article_id(normalized),
+                "normalized_url": normalized,
+                "original_url": str(url),
+                "url": str(url),
+                "content_hash": content_hash(article),
+                "queued_at": now,
+                "processing_status": "PENDING",
+                "processing_attempts": 0,
+                "next_retry_at": now,
+            }
+            document.pop("_id", None)
+            try:
+                result = self.article_queue.update_one(
+                    {"normalized_url": normalized},
+                    {"$setOnInsert": document},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                duplicates += 1
+                self.record_article_fingerprint(
+                    document,
+                    refresh_expiry=True,
+                )
+                continue
+            self.record_article_fingerprint(
+                document,
+                refresh_expiry=True,
+            )
+            if result.upserted_id is not None:
+                enqueued += 1
+            else:
+                duplicates += 1
+        return {
+            "enqueued": enqueued,
+            "duplicates": duplicates,
+            "rejected": rejected,
+        }
+
+    def claim_queued_articles(
+        self,
+        limit: int,
+        *,
+        now: datetime | None = None,
+        lease_seconds: int = 900,
+        max_attempts: int = 5,
+    ) -> list[dict]:
+        if limit < 1:
+            return []
+        if lease_seconds < 1 or max_attempts < 1:
+            raise ValueError("Queue lease and retry limit must be positive")
+        now = now or utc_now()
+        self.article_queue.update_many(
+            {
+                "processing_status": "PROCESSING",
+                "processing_lease_until": {"$lte": now},
+                "processing_attempts": {"$gte": max_attempts},
+            },
+            {
+                "$set": {
+                    "processing_status": "FAILED",
+                    "last_error": "processing lease expired after retry limit",
+                    "failed_at": now,
+                },
+                "$unset": {"processing_lease_until": ""},
+            },
+        )
+
+        claimed = []
+        eligible = {
+            "$or": [
+                {
+                    "processing_status": {"$in": ["PENDING", "RETRY"]},
+                    "next_retry_at": {"$lte": now},
+                    "processing_attempts": {"$lt": max_attempts},
+                },
+                {
+                    "processing_status": "PROCESSING",
+                    "processing_lease_until": {"$lte": now},
+                    "processing_attempts": {"$lt": max_attempts},
+                },
+            ]
+        }
+        for _ in range(limit):
+            article = self.article_queue.find_one_and_update(
+                eligible,
+                {
+                    "$set": {
+                        "processing_status": "PROCESSING",
+                        "processing_lease_until": now
+                        + timedelta(seconds=lease_seconds),
+                        "processing_started_at": now,
+                    },
+                    "$inc": {"processing_attempts": 1},
+                },
+                sort=[("queued_at", ASCENDING)],
+                return_document=ReturnDocument.AFTER,
+            )
+            if article is None:
+                break
+            self.record_article_fingerprint(
+                article,
+                refresh_expiry=True,
+            )
+            claimed.append(article)
+        return claimed
+
+    def finish_queued_article(
+        self,
+        article_id_value: str,
+        *,
+        succeeded: bool,
+        attempts: int,
+        error: str | None = None,
+        result: str | None = None,
+        now: datetime | None = None,
+        max_attempts: int = 5,
+        retry_base_seconds: int = 300,
+        retry_max_seconds: int = 21600,
+    ) -> str:
+        if attempts < 1 or max_attempts < 1:
+            raise ValueError("Queue attempts and retry limit must be positive")
+        now = now or utc_now()
+        if succeeded:
+            status = "PROCESSED"
+            fields = {
+                "processing_status": status,
+                "processed_at": now,
+                "processing_result": result or "processed",
+                "last_error": None,
+            }
+        elif attempts < max_attempts:
+            status = "RETRY"
+            delay = min(
+                retry_max_seconds,
+                retry_base_seconds * (2 ** (attempts - 1)),
+            )
+            fields = {
+                "processing_status": status,
+                "next_retry_at": now + timedelta(seconds=delay),
+                "last_error": error or "processing failed",
+            }
+        else:
+            status = "FAILED"
+            fields = {
+                "processing_status": status,
+                "failed_at": now,
+                "last_error": error or "processing failed",
+            }
+        self.article_queue.update_one(
+            {"article_id": article_id_value},
+            {
+                "$set": fields,
+                "$unset": {"processing_lease_until": ""},
+            },
+        )
+        return status
+
+    def get_article_queue_metrics(self) -> dict[str, int]:
+        return {
+            status.lower(): self.article_queue.count_documents(
+                {"processing_status": status}
+            )
+            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED", "RETRY")
+        }
+
+    def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
+        enqueued = duplicates = red = orange = 0
+        now = utc_now()
+        severity_rank = {"BLUE": 0, "GREEN": 0, "ORANGE": 1, "RED": 2}
+        for alert in alerts:
+            alert_id = alert["alert_id"]
+            existing = self.security_alerts.find_one({"alert_id": alert_id})
+            if existing:
+                existing_sources = existing.get("sources") or []
+                source_by_url = {
+                    source.get("url"): source
+                    for source in existing_sources
+                    if isinstance(source, dict) and source.get("url")
+                }
+                source_by_url.update(
+                    {
+                        source["url"]: source
+                        for source in alert.get("sources", [])
+                        if isinstance(source, dict) and source.get("url")
+                    }
+                )
+                update_fields = {
+                    "sources": list(source_by_url.values()),
+                    "updated_at": now,
+                }
+                incoming_rank = severity_rank.get(alert.get("severity"), 0)
+                existing_rank = severity_rank.get(existing.get("severity"), 0)
+                cisa_evidence_upgrade = (
+                    alert.get("cisa_known_exploited") is True
+                    and existing.get("cisa_known_exploited") is not True
+                )
+                if incoming_rank > existing_rank or cisa_evidence_upgrade:
+                    for field in (
+                        "severity",
+                        "threat",
+                        "what_happened",
+                        "why_it_matters",
+                        "affected_systems",
+                        "protective_actions",
+                        "english_explanation",
+                        "sinhala_explanation",
+                        "english_actions",
+                        "sinhala_actions",
+                        "confidence",
+                        "detection_time",
+                        "cisa_known_exploited",
+                        "active_exploitation_verified",
+                        "active_exploitation_source_id",
+                    ):
+                        if field in alert:
+                            update_fields[field] = alert[field]
+                    if existing.get("delivery_status") in {"SENT", "FAILED"}:
+                        update_fields.update(
+                            {
+                                "delivery_status": "PENDING",
+                                "delivery_attempts": 0,
+                                "next_retry_at": now,
+                            }
+                        )
+                self.security_alerts.update_one(
+                    {"alert_id": alert_id},
+                    {"$set": update_fields},
+                )
+                duplicates += 1
+                if incoming_rank > existing_rank or cisa_evidence_upgrade:
+                    red += int(alert.get("severity") == "RED")
+                    orange += int(alert.get("severity") == "ORANGE")
+                continue
+
+            document = {
+                **alert,
+                "created_at": now,
+                "delivery_status": "PENDING",
+                "delivery_attempts": 0,
+                "next_retry_at": now,
+            }
+            document.pop("_id", None)
+            try:
+                result = self.security_alerts.update_one(
+                    {"alert_id": alert_id},
+                    {"$setOnInsert": document},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                duplicates += 1
+                continue
+            if result.upserted_id is None:
+                duplicates += 1
+                continue
+            enqueued += 1
+            red += int(alert.get("severity") == "RED")
+            orange += int(alert.get("severity") == "ORANGE")
+        return {
+            "enqueued": enqueued,
+            "duplicates": duplicates,
+            "red": red,
+            "orange": orange,
+        }
+
+    def claim_pending_security_alerts(
+        self,
+        limit: int = 20,
+        *,
+        now: datetime | None = None,
+        lease_seconds: int = 900,
+        max_attempts: int = 5,
+    ) -> list[dict]:
+        if limit < 1:
+            return []
+        if lease_seconds < 1 or max_attempts < 1:
+            raise ValueError("Alert lease and retry limit must be positive")
+        now = now or utc_now()
+        self.security_alerts.update_many(
+            {
+                "delivery_status": "SENDING",
+                "delivery_lease_until": {"$lte": now},
+                "delivery_attempts": {"$gte": max_attempts},
+            },
+            {
+                "$set": {
+                    "delivery_status": "FAILED",
+                    "last_delivery_error": "delivery lease expired after retry limit",
+                    "failed_at": now,
+                },
+                "$unset": {"delivery_lease_until": ""},
+            },
+        )
+        eligible = {
+            "$or": [
+                {
+                    "delivery_status": {"$in": ["PENDING", "RETRY"]},
+                    "next_retry_at": {"$lte": now},
+                    "delivery_attempts": {"$lt": max_attempts},
+                },
+                {
+                    "delivery_status": "SENDING",
+                    "delivery_lease_until": {"$lte": now},
+                    "delivery_attempts": {"$lt": max_attempts},
+                },
+            ]
+        }
+        claimed = []
+        for _ in range(limit):
+            alert = self.security_alerts.find_one_and_update(
+                eligible,
+                {
+                    "$set": {
+                        "delivery_status": "SENDING",
+                        "delivery_lease_until": now
+                        + timedelta(seconds=lease_seconds),
+                    },
+                    "$inc": {"delivery_attempts": 1},
+                },
+                sort=[("created_at", ASCENDING)],
+                return_document=ReturnDocument.AFTER,
+            )
+            if alert is None:
+                break
+            claimed.append(alert)
+        return claimed
+
+    def finish_security_alert(
+        self,
+        alert_id: str,
+        *,
+        succeeded: bool,
+        attempts: int = 1,
+        error: str | None = None,
+        now: datetime | None = None,
+        max_attempts: int = 5,
+        retry_base_seconds: int = 300,
+        retry_max_seconds: int = 21600,
+    ) -> str:
+        if attempts < 1 or max_attempts < 1:
+            raise ValueError("Alert attempts and retry limit must be positive")
+        now = now or utc_now()
+        if succeeded:
+            status = "SENT"
+            fields = {
+                "delivery_status": status,
+                "sent_at": now,
+                "last_delivery_error": None,
+            }
+        elif attempts < max_attempts:
+            status = "RETRY"
+            delay = min(
+                retry_max_seconds,
+                retry_base_seconds * (2 ** (attempts - 1)),
+            )
+            fields = {
+                "delivery_status": status,
+                "next_retry_at": now + timedelta(seconds=delay),
+                "last_delivery_error": error or "Telegram delivery failed",
+            }
+        else:
+            status = "FAILED"
+            fields = {
+                "delivery_status": status,
+                "failed_at": now,
+                "last_delivery_error": error or "Telegram delivery failed",
+            }
+        self.security_alerts.update_one(
+            {"alert_id": alert_id},
+            {
+                "$set": fields,
+                "$unset": {"delivery_lease_until": ""},
+            },
+        )
+        return status
+
+    def get_security_alert_metrics(self) -> dict[str, int]:
+        return {
+            status.lower(): self.security_alerts.count_documents(
+                {"delivery_status": status}
+            )
+            for status in ("PENDING", "SENDING", "RETRY", "SENT", "FAILED")
+        }
 
     def get_articles_for_period(
         self,
@@ -286,19 +985,44 @@ class MongoDBService:
             "category": article.get("category"),
         }
 
-        return list(
+        projection = {
+            "title": 1,
+            "category": 1,
+            "normalized_url": 1,
+            "content_hash": 1,
+        }
+        documents = list(
             self.articles.find(
                 query,
-                {
-                    "title": 1,
-                    "category": 1,
-                    "normalized_url": 1,
-                    "content_hash": 1,
-                },
+                projection,
             )
             .sort("created_at", DESCENDING)
             .limit(limit)
         )
+        fingerprint_find = getattr(
+            self.dedup_fingerprints,
+            "find",
+            None,
+        )
+        if fingerprint_find:
+            documents.extend(
+                fingerprint_find(
+                    {
+                        "category": article.get("category"),
+                        "expires_at": {"$gt": utc_now()},
+                    },
+                    {
+                        "title": 1,
+                        "category": 1,
+                        "url_hash": 1,
+                        "discovery_url_hash": 1,
+                        "content_hash": 1,
+                    },
+                )
+                .sort("created_at", DESCENDING)
+                .limit(limit)
+            )
+        return documents
 
     def known_article_urls(
         self,
@@ -308,7 +1032,7 @@ class MongoDBService:
         if not normalized_urls:
             return set()
 
-        return {
+        known = {
             url
             for document in self.articles.find(
                 {
@@ -336,6 +1060,48 @@ class MongoDBService:
             )
             if url
         }
+        fingerprint_find = getattr(
+            self.dedup_fingerprints,
+            "find",
+            None,
+        )
+        if fingerprint_find:
+            by_hash = {
+                url_fingerprint(url): url
+                for url in normalized_urls
+            }
+            fingerprints = fingerprint_find(
+                {
+                    "$or": [
+                        {"url_hash": {"$in": list(by_hash)}},
+                        {
+                            "discovery_url_hash": {
+                                "$in": list(by_hash),
+                            }
+                        },
+                    ],
+                    "expires_at": {"$gt": utc_now()},
+                },
+                {
+                    "url_hash": 1,
+                    "discovery_url_hash": 1,
+                },
+            )
+            for fingerprint in fingerprints:
+                for field in ("url_hash", "discovery_url_hash"):
+                    if fingerprint.get(field) in by_hash:
+                        known.add(by_hash[fingerprint[field]])
+        queue_find = getattr(self.article_queue, "find", None)
+        if queue_find:
+            known.update(
+                document["normalized_url"]
+                for document in queue_find(
+                    {"normalized_url": {"$in": normalized_urls}},
+                    {"normalized_url": 1},
+                )
+                if document.get("normalized_url")
+            )
+        return known
 
     def reserve_notification(
         self,
@@ -469,6 +1235,63 @@ class MongoDBService:
             doc.get("value", default)
             if doc
             else default
+        )
+
+    def is_gemini_circuit_open(self) -> bool:
+        state = self.get_state("gemini_circuit_state", {})
+        if not isinstance(state, dict):
+            return False
+        open_until = state.get("open_until")
+        if isinstance(open_until, str):
+            open_until = parse_date(open_until)
+        if not isinstance(open_until, datetime):
+            return False
+        if open_until.tzinfo is None:
+            open_until = open_until.replace(tzinfo=utc_now().tzinfo)
+        return open_until > utc_now()
+
+    def record_gemini_failure(
+        self,
+        *,
+        threshold: int = 2,
+        cooldown_seconds: int = 900,
+    ) -> None:
+        if threshold < 1 or cooldown_seconds < 1:
+            raise ValueError("Circuit threshold and cooldown must be positive")
+        now = utc_now()
+        state = self.get_state("gemini_circuit_state", {})
+        if not isinstance(state, dict):
+            state = {}
+        open_until = state.get("open_until")
+        if isinstance(open_until, str):
+            open_until = parse_date(open_until)
+        if isinstance(open_until, datetime):
+            if open_until.tzinfo is None:
+                open_until = open_until.replace(tzinfo=now.tzinfo)
+            if open_until > now:
+                return
+        failures = int(state.get("consecutive_failures", 0) or 0) + 1
+        self.set_state(
+            "gemini_circuit_state",
+            {
+                "consecutive_failures": failures,
+                "last_failure_at": now,
+                "open_until": (
+                    now + timedelta(seconds=cooldown_seconds)
+                    if failures >= threshold
+                    else None
+                ),
+            },
+        )
+
+    def reset_gemini_circuit(self) -> None:
+        self.set_state(
+            "gemini_circuit_state",
+            {
+                "consecutive_failures": 0,
+                "last_success_at": utc_now(),
+                "open_until": None,
+            },
         )
 
     def reserve_telegram_update(self, update_id: int) -> bool:
@@ -914,7 +1737,7 @@ class MongoDBService:
 
     def get_registered_sources(self) -> list[dict]:
         cursor = self.sources.find(
-            {"record_kind": "news_source"},
+            {"record_kind": {"$in": ["news_source", "security_source"]}},
             {
                 "source_id": 1,
                 "source_name": 1,

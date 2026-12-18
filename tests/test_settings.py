@@ -73,3 +73,36 @@ def test_settings_default_monitoring_batch_is_bounded(monkeypatch):
     set_required_environment(monkeypatch)
     monkeypatch.delenv("MAX_ARTICLES_PER_RUN", raising=False)
     assert Settings.from_env().max_articles_per_run == 8
+
+
+def test_cleanup_settings_need_only_mongodb_credentials(monkeypatch):
+    monkeypatch.setenv("MONGODB_URI", "mongodb://example.invalid")
+    for key in (
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TELEGRAM_ALLOWED_USER_ID",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = Settings.from_env(
+        require_gemini=False,
+        require_telegram=False,
+    )
+
+    assert settings.article_retention_days == 7
+    assert settings.dedup_retention_days == 90
+    assert settings.resolved_incident_retention_days == 90
+    assert settings.security_alert_retention_days == 90
+    assert settings.source_health_retention_days == 30
+    assert settings.system_log_retention_days == 30
+    assert settings.mongodb_storage_limit_mb == 500
+
+
+def test_retention_settings_reject_non_positive_values(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.setenv("ARTICLE_RETENTION_DAYS", "0")
+
+    with pytest.raises(RuntimeError, match="ARTICLE_RETENTION_DAYS"):
+        Settings.from_env()

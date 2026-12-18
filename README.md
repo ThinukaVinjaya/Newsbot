@@ -10,6 +10,8 @@ The collector covers a configurable set of verified publisher feeds, regional Go
 GitHub Actions schedule/manual run, Telegram `/latest` webhook, or authenticated
 Vercel API request
   -> RSS/Atom + regional Google News + arXiv + GitHub releases
+  -> official cybersecurity advisories (CISA KEV, NVD, CERT/CC,
+     Sri Lanka CERT, and GitHub Security Advisories)
   -> URL/content/headline duplicate checks
   -> bounded, public-HTTP article extraction
   -> deterministic importance and source verification
@@ -25,16 +27,20 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Regional Google News searches (one region per run, rotated over time), arXiv categories `cs.AI`, `cs.LG`, `cs.RO`, and `astro-ph`, and periodically checked GitHub releases.
 - Google News publisher destinations are extracted from supported wrapper URLs or resolved through redirects/canonical links. Telegram labels unresolved Google News links as discovery links rather than publisher articles.
 - Bounded HTTP article extraction, timeouts, redirect validation, and source health records. Each destination is resolved and checked before connecting directly to a public IP; redirects are checked and pinned separately, with the original host retained for HTTP/TLS validation.
-- Automation coverage includes Open Robotics Discourse and its robotics/ROS 2 topic feeds, The Robot Report, and Robohub. These configured feed endpoints were checked for valid feed responses; availability can change.
+- Automation coverage includes Open Robotics Discourse and its robotics/ROS 2 topic feeds, The Robot Report, and Robohub. The Robot Report endpoint returned HTTP 403 during the reliability audit; it remains configured for scheduled recovery attempts, and no replacement endpoint was guessed.
 - Duplicate checks by normalized URL, content hash, and conservative title similarity.
 - Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
 - Gemini bilingual analysis with local JSON validation and explicit content/verification status.
 - Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
+- A MongoDB-backed article queue persists discoveries before extraction or Gemini processing, retries temporary failures with capped backoff, and recovers expired processing leases.
+- Gemini retries transient HTTP and timeout failures with exponential jitter. A MongoDB-persisted circuit breaker pauses article processing during sustained outages while leaving queued work available for later runs.
+- Official-source cybersecurity alerts are fetched independently of Gemini, deduplicated and queued in MongoDB, and retried after Telegram delivery failures. CISA KEV findings are ORANGE; CVSS alone never produces RED. RED requires explicit active-exploitation evidence from a verified CISA or CERT/CC source.
 - MongoDB indexes, notification and monitor reservations, duplicate Telegram webhook update protection, and TTL cleanup indexes.
+- A daily MongoDB retention cleanup at 03:00 UTC, with a manual `workflow_dispatch` option and storage-usage reporting.
 - `/start`, `/help`, `/latest`, `/daily`, `/weekly`, `/sources`, and `/status` commands, restricted to the configured Telegram user ID.
 - Unit tests that mock external services; real API credentials are not required for tests.
 
-Gemini output is model-generated and can still be wrong. The bot preserves source links, labels primary/preliminary/single-source items, avoids claiming corroboration it did not perform, and does not send articles with no usable source URL. A source's tier is a routing hint, not a guarantee of accuracy.
+Gemini output is model-generated and can still be wrong. The bot preserves source links, labels primary/preliminary/single-source items, avoids claiming corroboration it did not perform, and does not send articles with no usable source URL. A source's tier is a routing hint, not a guarantee of accuracy. Security alerts use fixed English and Sinhala defensive guidance and do not call Gemini.
 
 ## Requirements
 
@@ -72,11 +78,34 @@ Do not paste tokens, passwords, connection strings, or API keys into source file
 
 The first monitor run creates MongoDB indexes and may process multiple unseen articles. Use a test Telegram bot and test database first if you want to inspect behavior without sending messages to your main chat.
 
+Run the unit suite without live API credentials:
+
+```powershell
+python -m pytest -q
+```
+
+The workflow-configuration tests currently contain three assertions for older
+cron/integration-command text. The workflows are intentionally unchanged; do not
+change production schedules or commands to satisfy those stale expectations.
+
+To run a monitor through GitHub Actions without changing its schedule:
+
+```powershell
+gh workflow run news-monitor.yml --ref <branch>
+gh run list --workflow news-monitor.yml --limit 1
+gh run watch <run-id>
+```
+
+The existing 15-minute workflow schedule, GitHub dispatch, Telegram webhook
+authentication, and `/latest` behavior are unchanged. The monitor still needs
+the current configured MongoDB, Gemini, and Telegram settings; no new
+environment-variable names were added.
+
 ## Create/configure the services
 
 ### Gemini
 
-Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMINI_MODEL` explicitly in GitHub Repository Variables (or `.env` locally); the application does not silently select a model. As checked against Google's model documentation on 2026-12-10, `gemini-4-hydrogen` is a stable text-generation model with structured-output support, but capacity can still cause temporary 503 responses. The monitor validates that the configured model supports `generateContent` before collecting news and retries temporary network, rate-limit, and server errors with a capped exponential delay. An unavailable or unsupported model and invalid credentials fail without retrying indefinitely.
+Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMINI_MODEL` explicitly in GitHub Repository Variables (or `.env` locally); the application does not silently select a model. As checked against Google's model documentation on 2026-12-10, `gemini-4-hydrogen` is a stable text-generation model with structured-output support, but capacity can still cause temporary 503 responses. The monitor retries temporary network, rate-limit, and server errors with capped exponential jitter; after two failed request operations, a MongoDB circuit breaker defers queued work for 15 minutes. An unavailable or unsupported model and invalid credentials fail without unbounded retries.
 
 ### Telegram
 
@@ -92,7 +121,29 @@ Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMIN
 3. Keep TLS enabled (the SRV URI does this by default), use a strong unique database password, and restrict network access where feasible.
 4. GitHub-hosted runner egress IPs can change and may require a maintained allowlist. If you choose Atlas's broad `0.0.0.0/0` network rule to make hosted runners connect, understand that it exposes the database endpoint to the internet; compensate with a dedicated least-privilege user, strong rotated credentials, and no public database permissions. Never commit the URI.
 
-MongoDB TTL deletion is asynchronous: expired records may remain briefly after their expiry time. Articles and notification records expire after 30 days; daily digest records after 30 days; weekly digest records after 90 days. Source configuration and bot state do not expire. Index initialization is idempotent.
+MongoDB retention is enforced by the `cleanup` command and a daily GitHub Actions workflow at 03:00 UTC. Articles, queued article records, extracted content, and copied digest text are retained for 7 days; the exact retention boundary is eligible for cleanup. The `dedup_fingerprints` collection stores only URL hashes, the existing content hash, a bounded title, category, and expiry timestamp—not article bodies—and retains fingerprints for 90 days. Notifications retain the existing 30-day policy; webhook update records retain 7 days. RED/ORANGE security alerts are retained until explicitly resolved, then for 90 days; BLUE/GREEN alert history uses the 90-day alert-retention policy. The cleanup does not delete source-registry entries, bot state, or records with missing/invalid timestamps. Integration health records use the configured 30-day retention; there is no separate MongoDB system-error-log collection.
+
+MongoDB TTL deletion is asynchronous. The cleanup command also deletes eligible records in small batches and reports actual deletion counts. Database statistics include logical data and allocated collection/index storage, plus per-collection document counts and largest collections. Usage warnings are emitted at 70%, 85%, and 95% of `MONGODB_STORAGE_LIMIT_MB` (default 500 MB). MongoDB providers may retain allocated storage after documents are deleted; deletion does not guarantee an immediate reduction in allocated storage or provider-reported usage.
+
+Retention settings can be overridden with `ARTICLE_RETENTION_DAYS` (7), `DEDUP_RETENTION_DAYS` (90), `RESOLVED_INCIDENT_RETENTION_DAYS` (90), `SECURITY_ALERT_RETENTION_DAYS` (90), `SOURCE_HEALTH_RETENTION_DAYS` (30), `SYSTEM_LOG_RETENTION_DAYS` (30), and `MONGODB_STORAGE_LIMIT_MB` (500). Values must be positive integers. Cleanup requires only `MONGODB_URI` and optional `MONGODB_DATABASE`; it does not require Telegram or Gemini credentials.
+
+Run cleanup locally against a test database first:
+
+```powershell
+$env:MONGODB_URI = "mongodb://<test-database-connection>"
+$env:MONGODB_DATABASE = "newsbot_test"
+python main.py cleanup
+```
+
+Run the scheduled workflow manually from GitHub Actions, or dispatch it from the CLI:
+
+```powershell
+gh workflow run mongodb-retention-cleanup.yml --ref <branch>
+gh run list --workflow mongodb-retention-cleanup.yml --limit 1
+gh run watch <run-id>
+```
+
+The workflow uses the existing `MONGODB_URI` secret and optional `MONGODB_DATABASE` repository variable. It does not need Telegram or Gemini secrets. It writes the deletion and storage summary to the GitHub Actions job summary and exits unsuccessfully if the MongoDB connection or any cleanup operation fails.
 
 Daily digests select articles published in the completed 24-hour window ending at 21:00 Asia/Colombo. Weekly digests select the completed seven-day window ending Sunday at 22:00 Asia/Colombo. The start is included and the end is excluded; selection uses `published_at`, not when an article happened to be collected. A manual run before its scheduled boundary sends the most recently completed window.
 
@@ -105,20 +156,44 @@ Articles without usable source URLs are excluded. The `/daily` command continues
 replay the latest formatted messages; older digest records without stored HTML
 messages fall back to their readable plain-text copy.
 
-The `/sources` command reports source-registry counts by health state, category,
+The `/sources` command reports news and built-in security source-registry counts by health state, category,
 region, country, and language, along with the latest collection totals and current
-coverage gaps. Source metadata is maintained in `config/sources.yaml`; the registry
+coverage gaps. News-feed metadata is maintained in `config/sources.yaml`; the separate
+cybersecurity adapters are defined in `services/security_monitor_service.py`. The registry
 does not discover or verify every news organization on the internet. Entries
 explicitly marked `verification_status: VERIFIED` and
 `verification_method: operator_config` are treated as operator-approved, not as
 proof of domain ownership. New entries default to pending and must remain disabled
 with `verification_status: PENDING_VERIFICATION` until an operator reviews them;
 enabling a pending entry is rejected.
-Only RSS and Atom feeds currently have active collectors; other declared source
-types cannot be enabled until their collector adapters are implemented. Removing a
+For configured news feeds, only RSS and Atom types currently have active collectors;
+other declared feed types cannot be enabled until their adapters are implemented. Removing a
 source from the YAML registry marks its persisted record retired and disabled.
 Unknown geographic or language metadata is reported as `Unknown` rather than
-inferred.
+inferred. The cybersecurity monitor checks CISA KEV, NIST NVD, CERT/CC, Sri Lanka
+CERT, and GitHub Security Advisories as separate official-source adapters. Their
+health and last-success timestamps are reported independently; endpoint
+availability is not guaranteed. Current endpoint checks received successful
+responses from CISA, NVD, CERT/CC, and GitHub. Sri Lanka CERT's TLS certificate
+could not be validated from this workstation; the monitor keeps normal
+certificate verification enabled and retries on later runs.
+
+The monitor persists newly discovered articles before extraction and Gemini
+processing. Failed work is retried on later scheduled runs with a five-attempt
+limit and capped exponential backoff; exhausted items remain visible as FAILED
+for 90 days. The Gemini circuit opens after two failed request operations and
+remains open for 15 minutes. No new environment variables are required.
+
+Cybersecurity alert policy is deliberately conservative: CISA KEV entries are
+ORANGE because they document known exploitation, without claiming exploitation
+is ongoing. NVD CVSS scores can make an alert ORANGE but cannot alone make it
+RED. RED requires explicit active-exploitation wording in verified CISA or
+CERT/CC evidence. GREEN requires explicit verified resolution evidence; the
+current adapters do not infer resolution merely from an advisory becoming old.
+Alerts retain official references, affected products when provided, and fixed
+English/Sinhala defensive instructions. Telegram delivery failures are retried;
+Telegram cannot guarantee exactly-once delivery if the network response is lost
+after a message was accepted.
 
 Weekly reports use the same safe, section-based Telegram delivery and ranking rules,
 with top-story context, remaining category-grouped coverage, Sinhala summaries, and

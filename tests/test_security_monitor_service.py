@@ -1,0 +1,303 @@
+from datetime import datetime, timezone
+
+import requests
+
+from services.security_monitor_service import (
+    SECURITY_SOURCES,
+    SecurityMonitorService,
+    classify_security_event,
+)
+
+
+NOW = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+
+
+class FakeDatabase:
+    def __init__(self):
+        self.state = {}
+        self.health = []
+        self.alerts = {}
+
+    def get_state(self, key, default=None):
+        return self.state.get(key, default)
+
+    def set_state(self, key, value):
+        self.state[key] = value
+
+    def record_source_health(self, record):
+        self.health.append(record)
+
+    def enqueue_security_alerts(self, alerts):
+        enqueued = duplicates = red = orange = 0
+        for alert in alerts:
+            if alert["alert_id"] in self.alerts:
+                duplicates += 1
+                continue
+            self.alerts[alert["alert_id"]] = alert
+            enqueued += 1
+            red += alert["severity"] == "RED"
+            orange += alert["severity"] == "ORANGE"
+        return {
+            "enqueued": enqueued,
+            "duplicates": duplicates,
+            "red": red,
+            "orange": orange,
+        }
+
+    def claim_pending_security_alerts(self, limit):
+        assert limit > 0
+        return []
+
+
+def test_cvss_alone_never_produces_red_and_cisa_kev_is_orange():
+    assert classify_security_event(
+        {
+            "cvss_score": 10.0,
+            "sources": [
+                {"source_id": "nvd_cve", "url": "https://nvd.nist.gov/record"}
+            ],
+        }
+    ) == "ORANGE"
+    assert classify_security_event(
+        {
+            "cisa_known_exploited": True,
+            "sources": [
+                {
+                    "source_id": "cisa_kev",
+                    "url": "https://www.cisa.gov/kev",
+                }
+            ],
+        }
+    ) == "ORANGE"
+    assert classify_security_event(
+        {
+            "cvss_score": 10.0,
+            "active_exploitation_verified": True,
+            "active_exploitation_source_id": "nvd_cve",
+            "sources": [
+                {"source_id": "nvd_cve", "url": "https://nvd.nist.gov/record"}
+            ],
+        }
+    ) == "ORANGE"
+
+
+def test_red_requires_verified_active_exploitation_and_official_evidence():
+    assert classify_security_event(
+        {
+            "active_exploitation_verified": True,
+            "active_exploitation_source_id": "cisa",
+            "sources": [{
+                "source_id": "cisa",
+                "url": "https://www.cisa.gov/advisory",
+            }],
+        }
+    ) == "RED"
+    assert classify_security_event(
+        {
+            "active_exploitation_verified": True,
+            "active_exploitation_source_id": "cisa",
+            "sources": [{"source_id": "nvd_cve", "url": "https://nvd.nist.gov"}],
+        }
+    ) == "BLUE"
+
+
+def test_certcc_active_exploitation_wording_can_raise_red_but_negation_cannot():
+    from services.security_monitor_service import _explicit_active_exploitation
+
+    assert _explicit_active_exploitation(
+        "The vulnerability is actively exploited in the wild."
+    )
+    assert not _explicit_active_exploitation(
+        "The vulnerability is not known to be actively exploited."
+    )
+    assert not _explicit_active_exploitation(
+        "There are no reports of it being actively exploited."
+    )
+
+
+def test_verified_certcc_active_exploitation_generates_red_alert(monkeypatch):
+    database = FakeDatabase()
+    service = SecurityMonitorService(database, object())
+    feed = """<?xml version="1.0"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <title>CVE-2026-12345 advisory</title>
+        <link href="https://www.kb.cert.org/vuls/id/12345"/>
+        <updated>2026-12-18T13:00:00Z</updated>
+        <summary>The vulnerability is actively exploited in the wild.</summary>
+      </entry>
+    </feed>"""
+
+    def get_feed(url):
+        assert url.endswith("/atomfeed/")
+        return feed
+
+    monkeypatch.setattr(
+        service,
+        "_get_text",
+        get_feed,
+    )
+
+    alert = service._persist(service._collect_cert_cc(NOW)[0])
+
+    assert alert["severity"] == "RED"
+    assert alert["active_exploitation_source_id"] == "cert_cc"
+    assert alert["detection_time"] == "2026-12-18 13:00 UTC"
+
+
+def test_green_requires_verified_resolution_evidence():
+    assert classify_security_event(
+        {
+            "resolved_verified": True,
+            "what_changed": "The vendor confirms the fix is deployed.",
+            "sources": [
+                {
+                    "source_id": "cisa_kev",
+                    "url": "https://www.cisa.gov/advisories/example",
+                }
+            ],
+        }
+    ) == "GREEN"
+
+
+def test_cisa_kev_event_contains_verified_scope_and_bilingual_guidance(monkeypatch):
+    database = FakeDatabase()
+    service = SecurityMonitorService(database, object())
+
+    def get_cisa_kev(url):
+        assert url.endswith("known_exploited_vulnerabilities.json")
+        return {
+            "vulnerabilities": [
+                {
+                    "cveID": "CVE-2026-12345",
+                    "dateAdded": "2026-12-18",
+                    "vendorProject": "Vendor",
+                    "product": "Product",
+                    "requiredAction": "Apply the vendor patch.",
+                    "dueDate": "2026-12-25",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(
+        service,
+        "_get_json",
+        get_cisa_kev,
+    )
+
+    alerts = service._collect_cisa_kev(NOW)
+
+    assert len(alerts) == 1
+    alert = service._persist(alerts[0])
+    assert alert["severity"] == "ORANGE"
+    assert "ongoing" in alert["what_happened"]
+    assert alert["affected_systems"] == ["Vendor Product"]
+    assert alert["protective_actions"] == ["Apply the vendor patch."]
+    assert any(ord(character) > 127 for character in alert["sinhala_explanation"])
+    assert any(ord(character) > 127 for character in alert["sinhala_actions"])
+    assert alert["sources"][0]["url"].startswith("https://")
+
+
+def test_security_sources_record_outage_and_recover_on_next_run(monkeypatch):
+    database = FakeDatabase()
+    service = SecurityMonitorService(database, object())
+    original = service._collect_cisa_kev
+    calls = 0
+
+    def recover(cursor):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise requests.Timeout("source timeout")
+        return original(cursor)
+
+    monkeypatch.setattr(service, "_collect_cisa_kev", recover)
+    def no_alerts(*args):
+        assert args
+        return []
+
+    def empty_response(url, params=None):
+        if url.endswith("/cves/2.0"):
+            assert params["startIndex"] == 0
+            return {"vulnerabilities": []}
+        if url.endswith("known_exploited_vulnerabilities.json"):
+            return {"vulnerabilities": []}
+        return []
+
+    monkeypatch.setattr(service, "_collect_nvd", no_alerts)
+    monkeypatch.setattr(service, "_collect_cert_cc", no_alerts)
+    monkeypatch.setattr(service, "_collect_slcert", no_alerts)
+    monkeypatch.setattr(service, "_collect_github_advisories", no_alerts)
+    monkeypatch.setattr(service, "_get_json", empty_response)
+    monkeypatch.setattr(
+        service,
+        "_get_text",
+        lambda url: f"<html><body>{url}</body></html>",
+    )
+
+    first = service.run()
+    assert database.get_state("security_source_cursor:cisa_kev") is None
+    second = service.run()
+
+    cisa_health = [
+        item for item in database.health if item["source_id"] == "cisa_kev"
+    ]
+    assert first["security_sources_failed"] == 1
+    assert second["security_sources_failed"] == 0
+    assert [item["ok"] for item in cisa_health] == [False, True]
+    assert isinstance(database.get_state("security_source_cursor:cisa_kev"), datetime)
+    assert len(SECURITY_SOURCES) == 5
+
+
+def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram():
+    class Database(FakeDatabase):
+        def __init__(self):
+            super().__init__()
+            self.finished = []
+
+        def claim_pending_security_alerts(self, limit):
+            assert limit == 20
+            return [{
+                "alert_id": "alert-1",
+                "severity": "RED",
+                "threat": "Verified incident",
+                "what_happened": "Official source confirms active exploitation.",
+                "why_it_matters": "Affected services need mitigation.",
+                "confidence": "OFFICIAL",
+                "detection_time": "2026-12-18 12:00 UTC",
+                "protective_actions": ["Apply the official mitigation."],
+                "english_actions": "Apply the official mitigation.",
+                "sinhala_actions": "නිල ආරක්ෂක උපදෙස් අනුගමනය කරන්න.",
+                "sinhala_explanation": "නිල මූලාශ්‍රය සක්‍රීය ප්‍රහාරයක් තහවුරු කරයි.",
+                "sources": [{
+                    "name": "CISA",
+                    "source_id": "cisa",
+                    "url": "https://www.cisa.gov/advisories/example",
+                }],
+                "delivery_attempts": 2,
+            }]
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            self.finished.append((alert_id, kwargs))
+
+    class Telegram:
+        def send_html_messages(self, messages):
+            assert messages
+            raise RuntimeError("Telegram unavailable")
+
+    database = Database()
+    service = SecurityMonitorService(database, Telegram())
+
+    result = service._deliver_pending()
+
+    assert result == {"sent": 0, "failed": 1, "red": 0, "orange": 0}
+    assert database.finished == [
+        (
+            "alert-1",
+            {
+                "succeeded": False,
+                "attempts": 2,
+                "error": "RuntimeError",
+            },
+        )
+    ]

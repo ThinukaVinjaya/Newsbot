@@ -6,7 +6,7 @@ WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
 
 def test_scheduled_workflows_have_expected_crons_and_independent_concurrency():
     expected = {
-        "news-monitor.yml": 'cron: "*/15 * * * *"',
+        "news-monitor.yml": 'cron: "7,22,37,52 * * * *"',
         "daily-digest.yml": 'cron: "30 15 * * *"',
         "weekly-digest.yml": 'cron: "30 16 * * 0"',
     }
@@ -27,13 +27,13 @@ def test_integration_workflow_is_manual_and_maps_existing_secrets():
     workflow = (WORKFLOWS / "integration-tests.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in workflow
     assert "python-version: \"3.12\"" in workflow
-    assert "run: python -m scripts.integration_checks" in workflow
+    assert "run: python -u -m scripts.integration_checks" in workflow
     assert "MONGODB_TEST_URI: ${{ secrets.MONGODB_URI }}" in workflow
     assert "MONGODB_TEST_DATABASE: newsbot_integration_tests" in workflow
     assert "GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}" in workflow
-    assert 'GEMINI_MAX_ATTEMPTS: "3"' in workflow
+    assert 'GEMINI_MAX_ATTEMPTS: "2"' in workflow
     assert 'GEMINI_RETRY_BASE_DELAY_SECONDS: "1"' in workflow
-    assert 'GEMINI_RETRY_MAX_DELAY_SECONDS: "8"' in workflow
+    assert 'GEMINI_RETRY_MAX_DELAY_SECONDS: "3"' in workflow
     assert "TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}" in workflow
     assert "TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}" in workflow
     assert "TELEGRAM_TEST_DELIVERY: send" in workflow
@@ -43,7 +43,7 @@ def test_integration_workflow_is_manual_and_maps_existing_secrets():
 def test_news_monitor_limits_gemini_work_per_scheduled_run():
     workflow = (WORKFLOWS / "news-monitor.yml").read_text(encoding="utf-8")
     assert 'MAX_ARTICLES_PER_RUN: "8"' in workflow
-    assert 'cron: "*/15 * * * *"' in workflow
+    assert 'cron: "7,22,37,52 * * * *"' in workflow
     assert "timeout-minutes: 12" in workflow
 
 
@@ -56,3 +56,15 @@ def test_news_monitor_dispatch_input_and_completion_reporting():
     assert "python -m scripts.notify_latest_result" in workflow
     assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
     assert "getUpdates" not in workflow
+
+
+def test_mongodb_cleanup_workflow_is_daily_and_manual():
+    workflow = (
+        WORKFLOWS / "mongodb-retention-cleanup.yml"
+    ).read_text(encoding="utf-8")
+    assert 'cron: "0 3 * * *"' in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "MONGODB_URI: ${{ secrets.MONGODB_URI }}" in workflow
+    assert "run: python -u main.py cleanup" in workflow
+    assert "TELEGRAM_BOT_TOKEN" not in workflow
+    assert "GEMINI_API_KEY" not in workflow

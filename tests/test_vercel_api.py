@@ -8,6 +8,7 @@ import main
 import pytest
 from api import daily, index, monitor, weekly
 from config.settings import Settings
+from utils.url_utils import article_id, normalize_url
 
 
 class FakeDatabase:
@@ -15,6 +16,7 @@ class FakeDatabase:
         self.state = {}
         self.digest_updates = []
         self.articles = []
+        self.queued_articles = []
 
     def initialize(self):
         pass
@@ -27,6 +29,39 @@ class FakeDatabase:
 
     def set_state(self, key, value):
         self.state[key] = value
+
+    def get_state(self, key, default=None):
+        return self.state.get(key, default)
+
+    def claim_queued_articles(self, _limit):
+        queued, self.queued_articles = self.queued_articles, []
+        return queued
+
+    def enqueue_articles(self, articles):
+        for article in articles:
+            url = article.get("original_url") or article.get("url")
+            normalized = normalize_url(url)
+            self.queued_articles.append(
+                {
+                    **article,
+                    "article_id": article_id(normalized),
+                    "normalized_url": normalized,
+                    "processing_attempts": 1,
+                }
+            )
+        return {"enqueued": len(articles), "duplicates": 0, "rejected": 0}
+
+    def finish_queued_article(self, *_args, **_kwargs):
+        return "PROCESSED"
+
+    def get_article_queue_metrics(self):
+        return {
+            "pending": 0,
+            "processing": 0,
+            "processed": 0,
+            "failed": 0,
+            "retry": 0,
+        }
 
     def acquire_execution_lock(self, _key):
         return "test-lock"
@@ -59,6 +94,24 @@ class FakeTelegram:
         self.messages.append("\n\n".join(messages))
 
 
+class FakeSecurityMonitor:
+    def __init__(self, *_args):
+        pass
+
+    def run(self):
+        return {
+            "security_sources_attempted": 5,
+            "security_sources_failed": 0,
+            "security_alerts_detected": 0,
+            "security_alerts_delivered": 0,
+            "security_alert_delivery_failures": 0,
+            "red_alerts_detected": 0,
+            "orange_alerts_detected": 0,
+            "red_alerts_delivered": 0,
+            "orange_alerts_delivered": 0,
+        }
+
+
 def configure_task_fakes(monkeypatch):
     database = FakeDatabase()
     telegram = FakeTelegram()
@@ -75,12 +128,24 @@ def configure_task_fakes(monkeypatch):
         telegram_allowed_user_id=1,
         max_articles_per_run=8,
         max_article_age_hours=48,
+        article_retention_days=7,
+        dedup_retention_days=90,
+        resolved_incident_retention_days=90,
+        security_alert_retention_days=90,
+        source_health_retention_days=30,
+        system_log_retention_days=30,
+        mongodb_storage_limit_mb=500,
         github_token="",
     )
     monkeypatch.setattr(Settings, "from_env", lambda **_kwargs: settings)
-    monkeypatch.setattr(main, "MongoDBService", lambda *_args: database)
+    monkeypatch.setattr(
+        main,
+        "MongoDBService",
+        lambda *_args, **_kwargs: database,
+    )
     monkeypatch.setattr(main, "TelegramService", lambda *_args: telegram)
-    monkeypatch.setattr(main, "GeminiService", lambda *_args: object())
+    monkeypatch.setattr(main, "GeminiService", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(main, "SecurityMonitorService", FakeSecurityMonitor)
     return database, telegram
 
 
@@ -219,7 +284,7 @@ def test_monitor_route_reports_candidates_processed_by_existing_monitor(
     monkeypatch,
 ):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
-    configure_task_fakes(monkeypatch)
+    database, _telegram = configure_task_fakes(monkeypatch)
     article = {
         "title": "Test news article",
         "url": "https://example.com/story",
@@ -227,7 +292,14 @@ def test_monitor_route_reports_candidates_processed_by_existing_monitor(
         "publisher": "Example",
         "source_type": "rss",
     }
-    monkeypatch.setattr(main, "collect_news", lambda *_args: ([article], []))
+    monkeypatch.setattr(
+        main,
+        "collect_news",
+        lambda *_args: (
+            database.enqueue_articles([article]) and [article],
+            [],
+        ),
+    )
     monkeypatch.setattr(main, "_extract_if_needed", lambda item: item)
     monkeypatch.setattr(main, "process_article", lambda *_args: True)
     monkeypatch.setattr(main, "deliver_pending_notifications", lambda *_args: 0)

@@ -1,6 +1,11 @@
 import pytest
 
-from services.deduplication_service import content_hash, find_duplicate, title_similarity
+from services.deduplication_service import (
+    content_hash,
+    find_duplicate,
+    title_similarity,
+    url_fingerprint,
+)
 from utils.url_utils import normalize_url
 
 
@@ -23,6 +28,17 @@ def test_duplicate_uses_normalized_url_and_similar_titles():
     assert by_url is existing[0]
     assert by_title is existing[0]
     assert title_similarity("New AI model announced", "New AI model announced") == 1
+
+
+def test_duplicate_matches_compact_persisted_url_fingerprint():
+    article = {"url": "https://example.com/story?utm_source=feed"}
+    fingerprint = {
+        "url_hash": url_fingerprint("https://example.com/story"),
+        "category": "Technology",
+        "title": "Original title",
+    }
+
+    assert find_duplicate(article, [fingerprint]) is fingerprint
 
 
 def test_empty_or_short_content_does_not_produce_a_shared_duplicate_hash():
