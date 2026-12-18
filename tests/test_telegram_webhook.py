@@ -13,6 +13,7 @@ class FakeDatabase:
         self.lock_token = lock_token
         self.lock_active = lock_token is None
         self.closed = False
+        self.digest = None
 
     def initialize(self):
         pass
@@ -39,8 +40,8 @@ class FakeDatabase:
     def release_execution_lock(self, _key, _token):
         self.lock_active = False
 
-    def latest_digest(self, _kind):
-        return None
+    def latest_digest(self, kind):
+        return self.digest if kind == "daily" else None
 
     def get_state(self, _key, default=None):
         return default
@@ -52,10 +53,15 @@ class FakeDatabase:
 class FakeTelegram:
     def __init__(self, *_args):
         self.messages = []
+        self.html_messages = []
 
     def send_text(self, text, max_attempts=3):
         assert max_attempts == 1
         self.messages.append(text)
+
+    def send_html_messages(self, messages, max_attempts=3):
+        assert max_attempts == 1
+        self.html_messages.extend(messages)
 
 
 class FakeResponse:
@@ -269,6 +275,27 @@ def test_existing_help_command_is_replied_to_without_dispatch(monkeypatch):
     assert payload["status"] == "replied"
     assert "Commands: /latest, /daily, /weekly, /status, /help" in telegram.messages[0]
     assert github.call is None
+
+
+def test_daily_command_replays_formatted_digest_chunks(monkeypatch):
+    database, telegram = configure(monkeypatch)
+    database.digest = {
+        "text": "Readable plain-text copy",
+        "messages": ["<b>Daily briefing</b>", "<i>Continued</i>"],
+    }
+
+    status, payload = webhook.handle_telegram_webhook(
+        "webhook-secret",
+        request(text="/daily"),
+    )
+
+    assert status == 200
+    assert payload["status"] == "replied"
+    assert telegram.messages == []
+    assert telegram.html_messages == [
+        "<b>Daily briefing</b>",
+        "<i>Continued</i>",
+    ]
 
 
 def test_workflow_completion_messages_cover_success_empty_and_failure():

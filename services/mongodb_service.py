@@ -589,7 +589,19 @@ class MongoDBService:
         article_ids: list[str],
         status: str,
         text: str = "",
+        messages: list[str] | None = None,
     ) -> None:
+
+        digest_update = {
+            "period_start": period_start,
+            "period_end": period_end,
+            "article_ids": article_ids,
+            "delivery_status": status,
+            "text": text,
+            "generated_at": utc_now(),
+        }
+        if messages is not None:
+            digest_update["messages"] = messages
 
         self.digests.update_one(
             {
@@ -597,14 +609,7 @@ class MongoDBService:
                 "period_key": period_key,
             },
             {
-                "$set": {
-                    "period_start": period_start,
-                    "period_end": period_end,
-                    "article_ids": article_ids,
-                    "delivery_status": status,
-                    "text": text,
-                    "generated_at": utc_now(),
-                },
+                "$set": digest_update,
                 "$unset": {
                     "lease_until": "",
                 },

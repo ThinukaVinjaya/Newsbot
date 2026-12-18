@@ -55,6 +55,9 @@ class FakeTelegram:
     def send_text(self, text):
         self.messages.append(text)
 
+    def send_html_messages(self, messages):
+        self.messages.append("\n\n".join(messages))
+
 
 def configure_task_fakes(monkeypatch):
     database = FakeDatabase()
@@ -277,7 +280,10 @@ def test_digest_routes_run_existing_digest_and_report_empty_period(
     assert body["article_count"] == 0
     assert body["task"] == task
     assert database.digest_updates[0][0][0] == task
-    assert "No qualifying new stories" in telegram.messages[0]
+    if task == "daily":
+        assert "No new relevant articles were found" in telegram.messages[0]
+    else:
+        assert "No qualifying new stories" in telegram.messages[0]
 
 
 def test_digest_routes_return_article_count_after_existing_digest_logic(
@@ -316,6 +322,7 @@ def test_digest_routes_return_article_count_after_existing_digest_logic(
     assert body["status"] == "succeeded"
     assert body["article_count"] == 1
     assert "Test digest story" in telegram.messages[0]
+    assert database.digest_updates[0][1]["messages"][0].startswith("<b>")
 
 
 def test_locked_monitor_returns_conflict(monkeypatch):

@@ -48,6 +48,42 @@ def test_send_text_splits_long_plain_text_safely():
     assert all(len(message) <= 3500 for message in session.messages)
 
 
+def test_send_html_messages_preserves_chunks_and_uses_html_parse_mode():
+    class Response:
+        status_code = 200
+
+        def __init__(self, message_id):
+            self.message_id = message_id
+
+        def json(self):
+            return {"ok": True, "result": {"message_id": self.message_id}}
+
+    class Session:
+        def __init__(self):
+            self.payloads = []
+
+        def post(self, url, json, timeout):
+            self.payloads.append(json)
+            return Response(len(self.payloads))
+
+    session = Session()
+    service = TelegramService("token", "chat", session=session)
+    ids = service.send_html_messages(["<b>First</b>", "<b>Second</b>"])
+    assert ids == [1, 2]
+    assert [payload["parse_mode"] for payload in session.payloads] == ["HTML", "HTML"]
+    assert [payload["text"] for payload in session.payloads] == ["<b>First</b>", "<b>Second</b>"]
+
+
+def test_send_html_messages_rejects_oversized_chunks_without_splitting_tags():
+    service = TelegramService("token", "chat")
+    try:
+        service.send_html_messages(["<b>" + ("x" * 3500) + "</b>"])
+    except ValueError as error:
+        assert "message limit" in str(error)
+    else:
+        raise AssertionError("Expected oversized HTML message to be rejected")
+
+
 def test_send_text_can_disable_retries_to_prevent_duplicate_delivery():
     class Response:
         status_code = 503

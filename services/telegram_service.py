@@ -6,9 +6,9 @@ from html import escape
 import requests
 
 from utils.text_utils import truncate
+from utils.telegram_utils import SAFE_MESSAGE_LIMIT, telegram_text_length
 from utils.url_utils import normalize_url
 
-SAFE_MESSAGE_LIMIT = 3500
 CONTENT_STATUS_LABELS = {
     "full": "Full article text",
     "partial": "Partial article text",
@@ -208,15 +208,41 @@ class TelegramService:
             chunks.append(current)
         if not chunks:
             chunks = [""]
+        return self._send_chunks(chunks, max_attempts)[0]
+
+    def send_html_messages(
+        self,
+        messages: list[str],
+        max_attempts: int = 3,
+    ) -> list[int]:
+        if not messages:
+            raise ValueError("At least one HTML message is required")
+        if any(not message or telegram_text_length(message) > SAFE_MESSAGE_LIMIT for message in messages):
+            raise ValueError("HTML messages must fit within the Telegram message limit")
+        return self._send_chunks(messages, max_attempts, parse_mode="HTML")
+
+    def _send_chunks(
+        self,
+        chunks: list[str],
+        max_attempts: int,
+        parse_mode: str | None = None,
+    ) -> list[int]:
         message_ids = []
         for chunk in chunks:
+            payload = {
+                "chat_id": self.chat_id,
+                "text": chunk,
+                "disable_web_page_preview": True,
+            }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
             result = self._call(
                 "sendMessage",
-                {"chat_id": self.chat_id, "text": chunk, "disable_web_page_preview": True},
+                payload,
                 max_attempts=max_attempts,
             )
             message_ids.append(result["message_id"])
-        return message_ids[0]
+        return message_ids
 
     def get_me(self) -> dict:
         return self._call("getMe", {})

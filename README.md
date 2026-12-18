@@ -96,6 +96,58 @@ MongoDB TTL deletion is asynchronous: expired records may remain briefly after t
 
 Daily digests select articles published in the completed 24-hour window ending at 21:00 Asia/Colombo. Weekly digests select the completed seven-day window ending Sunday at 22:00 Asia/Colombo. The start is included and the end is excluded; selection uses `published_at`, not when an article happened to be collected. A manual run before its scheduled boundary sends the most recently completed window.
 
+The daily Telegram briefing includes the reporting period, counts by monitored topic,
+up to three top stories ranked by the existing importance score, remaining relevant
+stories, Sinhala summaries, and evidence-based takeaways. It links to each included
+article's original URL, escapes article-supplied text for Telegram HTML, and sends
+long briefings as clearly labeled messages without splitting an article section.
+Articles without usable source URLs are excluded. The `/daily` command continues to
+replay the latest formatted messages; older digest records without stored HTML
+messages fall back to their readable plain-text copy.
+
+Example daily briefing layout:
+
+```text
+📰 NEWSBOT — DAILY NEWS BRIEFING
+
+📅 Date: Friday, 18 December 2026
+🕘 Reporting period: 17 Dec 2026, 21:00 – 18 Dec 2026, 21:00 (Asia/Colombo)
+
+Your daily briefing on AI, Technology, Automation and Space.
+
+📊 TODAY'S OVERVIEW
+Total new articles: 4
+Artificial Intelligence: 1
+Technology: 1
+Automation: 1
+Astronomy and Space: 1
+
+🔥 TOP STORIES
+1. [Collected article headline]
+🏷 Category: Artificial Intelligence
+📰 Source: [Collected source name]
+
+📝 Summary:
+[Short source-grounded explanation]
+
+💡 Why it matters:
+[Simple impact explanation]
+
+🔗 Read original article: [Original article URL]
+
+📌 MORE NEWS
+• [Another collected headline]
+Category: Technology
+[One-sentence summary]
+🔗 [Original article URL]
+
+🇱🇰 සිංහල සාරාංශය
+[Natural Sinhala summary of the key developments]
+
+💡 KEY TAKEAWAYS
+• [A takeaway supported by the collected articles]
+```
+
 ## GitHub deployment
 
 Push this project to a GitHub repository. Under **Settings → Secrets and variables → Actions**, add these repository secrets:

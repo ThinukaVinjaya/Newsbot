@@ -59,6 +59,9 @@ def test_gemini_service_uses_structured_output_without_real_credentials():
     assert client.models.kwargs["model"] == "configured-test-model"
     assert client.models.kwargs["config"]["response_mime_type"] == "application/json"
     assert "untrusted data" in client.models.kwargs["config"]["system_instruction"]
+    assert "do not repeat the headline" in client.models.kwargs["contents"]
+    assert "naturally in Sinhala" in client.models.kwargs["contents"]
+    assert "citations, statistics, sources, or links" in client.models.kwargs["contents"]
     data = valid_analysis()
     data["importance"] = "URGENT"
     with pytest.raises(ValueError):

@@ -8,17 +8,14 @@ class TelegramCommands:
         self.db = db
 
     def response_for(self, command: str) -> str:
+        if command in {"/daily", "/weekly"}:
+            return self.delivery_for(command)[0]
         if command in {"/start", "/help"}:
             return (
                 "Personal AI News Assistant\n"
                 "Commands: /latest, /daily, /weekly, /status, /help\n"
                 "Bilingual technology, AI, automation and space news."
             )
-        if command in {"/daily", "/weekly"}:
-            digest = self.db.latest_digest(command[1:])
-            if not digest:
-                return f"No {command[1:]} digest is available yet."
-            return digest.get("text") or "The latest digest record has no message text."
         if command == "/status":
             last_run = self.db.get_state("last_execution_completed", "not yet")
             last_check = self.db.get_state("last_successful_news_check", "not yet")
@@ -57,4 +54,22 @@ class TelegramCommands:
                 + ("Source health:\n" + "\n".join(health_lines) if health_lines else "Source health: not recorded")
             )
         return "Unknown command. Use /help to see available commands."
+
+    def delivery_for(self, command: str) -> tuple[str, list[str] | None]:
+        if command not in {"/daily", "/weekly"}:
+            return self.response_for(command), None
+        digest_type = command[1:]
+        digest = self.db.latest_digest(digest_type)
+        if not digest:
+            return f"No {digest_type} digest is available yet.", None
+        response = digest.get("text") or "The latest digest record has no message text."
+        messages = digest.get("messages")
+        if (
+            digest_type == "daily"
+            and isinstance(messages, list)
+            and messages
+            and all(isinstance(message, str) and message for message in messages)
+        ):
+            return response, messages
+        return response, None
 

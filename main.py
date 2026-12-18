@@ -21,6 +21,7 @@ from collectors.google_news_collector import (
 )
 from config.settings import Settings
 from reports.digests import build_digest, digest_period
+from reports.daily_digest_formatter import format_daily_digest
 from services.deduplication_service import find_duplicate
 from services.gemini_service import GeminiService
 from services.importance_service import (
@@ -1346,17 +1347,31 @@ def run_digest(
             )
         ]
 
-        text, _, end = build_digest(
-            eligible,
-            digest_type,
-            now,
-            period_start=window_start,
-            period_end=window_end,
-        )
+        if digest_type == "daily":
+            daily_digest = format_daily_digest(
+                eligible,
+                window_start,
+                window_end,
+            )
+            text = daily_digest.text
+            digest_articles = daily_digest.articles
+            end = window_end
+        else:
+            text, _, end = build_digest(
+                eligible,
+                digest_type,
+                now,
+                period_start=window_start,
+                period_end=window_end,
+            )
+            digest_articles = eligible[:20]
 
         try:
 
-            telegram.send_text(text)
+            if digest_type == "daily":
+                telegram.send_html_messages(daily_digest.messages)
+            else:
+                telegram.send_text(text)
 
             _record_health(
                 db,
@@ -1377,17 +1392,19 @@ def run_digest(
                 period_key,
                 window_start,
                 end,
-                [
-                    item["article_id"]
-                    for item in eligible[:20]
-                ],
+                [item["article_id"] for item in digest_articles],
                 "sent",
                 text=text,
+                **(
+                    {"messages": daily_digest.messages}
+                    if digest_type == "daily"
+                    else {}
+                ),
             )
 
             db.mark_digest_articles([
                 item["article_id"]
-                for item in eligible[:20]
+                for item in digest_articles
             ])
 
         except Exception:
@@ -1414,12 +1431,12 @@ def run_digest(
         LOG.info(
             "Sent %s digest with %d articles",
             digest_type,
-            len(eligible),
+            len(digest_articles),
         )
 
         return {
-            "status": "succeeded" if eligible else "no_new_articles",
-            "article_count": min(len(eligible), 20),
+            "status": "succeeded" if digest_articles else "no_new_articles",
+            "article_count": len(digest_articles),
             "period_start": window_start.isoformat(),
             "period_end": end.isoformat(),
         }

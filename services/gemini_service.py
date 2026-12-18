@@ -393,6 +393,11 @@ preliminary and do not call them peer-reviewed. Preserve uncertainty and conflic
 If only a title or RSS metadata is available, explicitly say evidence is insufficient and do not
 imply you read the full article. Make the English and Sinhala summaries, explanations, and
 limitations factually equivalent. Do not invent dates, figures, quotations, capabilities, or URLs.
+Keep each English summary to 1–2 concise, informative sentences and do not repeat the headline.
+Write the Sinhala summary naturally in Sinhala, with English technical terms only where appropriate,
+and keep it factually equivalent to the English summary. Keep each "why it matters" explanation to
+one short sentence in simple language. Include only facts supported by the supplied source material;
+do not speculate or add citations, statistics, sources, or links that are not present in it.
 Return ONLY a JSON object with these exact fields:
 title, category, importance, english_summary, sinhala_summary, why_it_matters_en,
 why_it_matters_si, key_details (array of strings), limitations_en, limitations_si,

@@ -230,8 +230,11 @@ def handle_telegram_webhook(
             telegram.send_text(LATEST_ACKNOWLEDGEMENT, max_attempts=1)
             return _json_response(202, "accepted")
 
-        response = TelegramCommands(db).response_for(command)
-        telegram.send_text(response, max_attempts=1)
+        response, html_messages = TelegramCommands(db).delivery_for(command)
+        if html_messages:
+            telegram.send_html_messages(html_messages, max_attempts=1)
+        else:
+            telegram.send_text(response, max_attempts=1)
         return _json_response(200, "replied")
 
     except Exception as exc:

@@ -124,6 +124,33 @@ def test_digest_article_query_uses_inclusive_start_and_exclusive_end():
     assert service.articles.query == {"published_at": {"$gte": start, "$lt": end}}
 
 
+def test_digest_update_persists_formatted_message_chunks():
+    class Digests:
+        update = None
+
+        def update_one(self, query, update):
+            self.update = (query, update)
+
+    service = MongoDBService("", "test", client=Client())
+    service.digests = Digests()
+    start = datetime(2026, 12, 17, 15, 30, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    messages = ["<b>Daily briefing</b>", "<i>Continued</i>"]
+
+    service.update_digest(
+        "daily",
+        end,
+        start,
+        end,
+        ["article-1"],
+        "sent",
+        text="Readable copy",
+        messages=messages,
+    )
+
+    assert service.digests.update[1]["$set"]["messages"] == messages
+
+
 def test_notification_reservation_is_an_atomic_lease_claim():
     class Notifications:
         query = None

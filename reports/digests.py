@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from utils.date_utils import parse_date
 from utils.text_utils import truncate
 from utils.url_utils import is_usable_source_url
+from reports.daily_digest_formatter import format_daily_digest
 
 
 def digest_period(
@@ -61,6 +62,14 @@ def build_digest(
     if end.tzinfo is None:
         end = end.replace(tzinfo=timezone.utc)
     filter_by_period = period_start is not None
+    if digest_type == "daily":
+        daily = format_daily_digest(
+            articles,
+            start,
+            end,
+            filter_by_period=filter_by_period,
+        )
+        return daily.text, start, end
     selected = []
     for item in articles:
         if item.get("importance") not in {"MEDIUM", "LOW"}:
