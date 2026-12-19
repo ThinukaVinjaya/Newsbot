@@ -63,7 +63,10 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
     notification_indexes = client.database.collections["notifications"].indexes
     digest_indexes = client.database.collections["digests"].indexes
     assert any(index[1].get("expireAfterSeconds") == 7 * 86400 for index in article_indexes)
-    assert any(index[1].get("expireAfterSeconds") == 30 * 86400 for index in notification_indexes)
+    assert not any(
+        index[1].get("expireAfterSeconds") is not None
+        for index in notification_indexes
+    )
     weekly_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 90 * 86400)
     daily_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 30 * 86400)
     assert weekly_ttl[1]["partialFilterExpression"] == {"digest_type": "weekly"}
@@ -143,7 +146,29 @@ def test_initialize_removes_legacy_queue_ttl_and_backfills_fingerprints():
         for index in queue.indexes
     )
     assert fingerprints.updates
-    assert "$max" in fingerprints.updates[0][0][1]
+    assert "$max" not in fingerprints.updates[0][0][1]
+    assert fingerprints.updates[0][0][1]["$setOnInsert"]["expires_at"] == (
+        datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(days=90)
+    )
+
+
+def test_initialize_removes_unconditional_notification_ttl():
+    client = Client()
+    notifications = client.database["notifications"]
+    notifications.existing["created_at_1"] = {
+        "key": [("created_at", 1)],
+        "expireAfterSeconds": 30 * 86400,
+    }
+
+    service = MongoDBService("", "test", client=client)
+    service.initialize()
+
+    assert notifications.dropped_indexes == ["created_at_1"]
+    assert any(
+        index[0][0] == [("created_at", 1)]
+        and index[1].get("expireAfterSeconds") is None
+        for index in notifications.indexes
+    )
 
 
 def test_known_url_lookup_includes_publisher_and_discovery_urls():
@@ -296,6 +321,8 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [("queued_at", 1)]
+    recovery_query = service.article_queue.update_many_call[0]
+    assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}
 
 
 def test_queue_claims_round_robin_categories_with_rotating_start():

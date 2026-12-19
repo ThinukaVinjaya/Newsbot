@@ -170,8 +170,30 @@ class MongoDBService:
             self.record_article_fingerprint(
                 article,
                 retained_from=article.get("queued_at"),
-                refresh_expiry=True,
+                refresh_expiry=False,
             )
+
+    def _remove_notification_ttl_index(self) -> bool:
+        index_information = getattr(
+            self.notifications,
+            "index_information",
+            None,
+        )
+        indexes = index_information() if index_information else {}
+        removed_ttl = False
+        for name, details in list(indexes.items()):
+            if (
+                details.get("key") == [("created_at", ASCENDING)]
+                and details.get("expireAfterSeconds") is not None
+            ):
+                self.notifications.drop_index(name)
+                removed_ttl = True
+                LOG.warning(
+                    "Removed unconditional notification TTL index name=%s; "
+                    "the cleanup service now preserves pending and retryable deliveries",
+                    name,
+                )
+        return removed_ttl
 
     def _remove_queue_age_ttl_index(self) -> bool:
         index_information = getattr(
@@ -269,6 +291,7 @@ class MongoDBService:
         queue_ttl_removed = self._remove_queue_age_ttl_index()
         if queue_ttl_removed:
             self._backfill_queue_fingerprints()
+        self._remove_notification_ttl_index()
 
         index_information = getattr(
             self.articles,
@@ -354,10 +377,7 @@ class MongoDBService:
             unique=True,
         )
 
-        self.notifications.create_index(
-            [("created_at", ASCENDING)],
-            expireAfterSeconds=30 * 86400,
-        )
+        self.notifications.create_index([("created_at", ASCENDING)])
 
         self.security_alerts.create_index(
             [("alert_id", ASCENDING)],
@@ -570,7 +590,7 @@ class MongoDBService:
             self.articles.insert_one(document)
             self.record_article_fingerprint(
                 document,
-                refresh_expiry=True,
+                refresh_expiry=False,
             )
             return document, True
 
@@ -589,7 +609,7 @@ class MongoDBService:
             )
             self.record_article_fingerprint(
                 existing or document,
-                refresh_expiry=True,
+                refresh_expiry=False,
             )
 
             return existing or document, False
@@ -645,12 +665,12 @@ class MongoDBService:
                 duplicates += 1
                 self.record_article_fingerprint(
                     document,
-                    refresh_expiry=True,
+                    refresh_expiry=False,
                 )
                 continue
             self.record_article_fingerprint(
                 document,
-                refresh_expiry=True,
+                refresh_expiry=False,
             )
             if result.upserted_id is not None:
                 enqueued += 1
@@ -676,10 +696,18 @@ class MongoDBService:
         if lease_seconds < 1 or max_attempts < 1:
             raise ValueError("Queue lease and retry limit must be positive")
         now = now or utc_now()
+        expired_or_missing_lease = {
+            "$or": [
+                {"processing_lease_until": {"$type": "date", "$lte": now}},
+                {"processing_lease_until": {"$exists": False}},
+                {"processing_lease_until": None},
+                {"processing_lease_until": {"$not": {"$type": "date"}}},
+            ]
+        }
         self.article_queue.update_many(
             {
                 "processing_status": "PROCESSING",
-                "processing_lease_until": {"$lte": now},
+                **expired_or_missing_lease,
                 "processing_attempts": {"$gte": max_attempts},
             },
             {
@@ -702,8 +730,11 @@ class MongoDBService:
                 },
                 {
                     "processing_status": "PROCESSING",
-                    "processing_lease_until": {"$lte": now},
-                    "processing_attempts": {"$lt": max_attempts},
+                    **expired_or_missing_lease,
+                    "$or": [
+                        {"processing_attempts": {"$exists": False}},
+                        {"processing_attempts": {"$lt": max_attempts}},
+                    ],
                 },
             ]
         }
@@ -757,7 +788,7 @@ class MongoDBService:
                 break
             self.record_article_fingerprint(
                 article,
-                refresh_expiry=True,
+                refresh_expiry=False,
             )
             claimed.append(article)
         return claimed
