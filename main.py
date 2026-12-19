@@ -209,15 +209,27 @@ def _select_diverse_candidates(
     articles: list[dict],
     limit: int,
 ) -> list[dict]:
+    if limit < 1:
+        return []
+    canonical_categories = (
+        "Artificial Intelligence",
+        "Technology",
+        "Automation",
+        "Astronomy and Space",
+    )
 
     categories: dict[str, dict[str, list[dict]]] = {}
 
     for article in articles:
-
-        category = article.get(
-            "category",
-            "Technology",
-        )
+        category = _metric_category(article.get("category"))
+        if category == "AI":
+            category = "Artificial Intelligence"
+        elif category == "Automation & Robotics":
+            category = "Automation"
+        elif category == "Astronomy & Space":
+            category = "Astronomy and Space"
+        elif category not in canonical_categories:
+            continue
 
         publisher = (
             article.get("publisher")
@@ -238,7 +250,11 @@ def _select_diverse_candidates(
 
     selected = []
 
-    category_names = list(categories)
+    category_names = [
+        category
+        for category in canonical_categories
+        if category in categories
+    ]
     round_index = 0
 
     while len(selected) < limit:
@@ -844,12 +860,39 @@ def collect_news(
         "last_collection_articles_discovered_by_category",
         category_counts,
     )
+    selected = _select_diverse_candidates(
+        unseen,
+        settings.max_articles_per_run,
+    )
+    selected_by_category = {
+        category: 0
+        for category in (
+            "AI",
+            "Technology",
+            "Automation & Robotics",
+            "Astronomy & Space",
+        )
+    }
+    new_by_category = {category: 0 for category in selected_by_category}
+    for article in unseen:
+        category = _metric_category(article.get("category"))
+        new_by_category[category] = new_by_category.get(category, 0) + 1
+    for article in selected:
+        category = _metric_category(article.get("category"))
+        selected_by_category[category] = (
+            selected_by_category.get(category, 0) + 1
+        )
+    db.set_state(
+        "last_collection_articles_new_by_category",
+        new_by_category,
+    )
+    db.set_state(
+        "last_collection_candidates_selected_by_category",
+        selected_by_category,
+    )
 
     return (
-        _select_diverse_candidates(
-            unseen,
-            settings.max_articles_per_run,
-        ),
+        selected,
         health,
     )
 
@@ -1074,6 +1117,8 @@ def process_article(
     )
     article["notification_decision"] = decision
     article["notification_decision_reason"] = classification["reason"]
+    article["priority"] = classification["priority"]
+    article["priority_rank"] = classification["priority_rank"]
 
     article.pop("_extraction_attempted", None)
 
@@ -1361,6 +1406,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
         if queue_items:
             last_category = queue_items[-1].get("category")
+            if str(last_category).casefold() in {
+                "automation",
+                "automation & robotics",
+                "automation and robotics",
+            }:
+                last_category = "Automation & Robotics"
             next_category_start = (
                 (QUEUE_CATEGORY_ORDER.index(last_category) + 1)
                 if last_category in QUEUE_CATEGORY_ORDER
@@ -1565,7 +1616,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         delivered = deliver_pending_notifications(
             db,
             telegram,
-            settings.max_articles_per_run,
+            max(40, settings.max_articles_per_run),
         )
 
         LOG.info(
@@ -1609,6 +1660,16 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
 
         queue_metrics = db.get_article_queue_metrics()
+        queue_by_category_reader = getattr(
+            db,
+            "get_article_queue_metrics_by_category",
+            None,
+        )
+        queue_by_category = (
+            queue_by_category_reader()
+            if queue_by_category_reader
+            else {}
+        )
         registered_sources_reader = getattr(
             db,
             "get_registered_sources",
@@ -1642,6 +1703,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "last_collection_articles_discovered_by_category",
             {},
         )
+        new_by_category = db.get_state(
+            "last_collection_articles_new_by_category",
+            {},
+        )
+        selected_by_category = db.get_state(
+            "last_collection_candidates_selected_by_category",
+            {},
+        )
         delivery_by_category = db.get_state(
             "last_notification_delivery_by_category",
             {},
@@ -1654,6 +1723,17 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         article_notification_by_category = {
             category: {
                 "discovered": discovered_by_category.get(category, 0),
+                "new": new_by_category.get(category, 0),
+                "candidates_selected": selected_by_category.get(category, 0),
+                "queue": queue_by_category.get(
+                    {
+                        "AI": "Artificial Intelligence",
+                        "Technology": "Technology",
+                        "Automation & Robotics": "Automation & Robotics",
+                        "Astronomy & Space": "Astronomy and Space",
+                    }.get(category),
+                    {},
+                ),
                 **classification_by_category.get(category, {}),
                 **delivery_by_category.get(category, {}),
             }
@@ -1666,6 +1746,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 0,
             ),
             "articles_discovered_by_category": discovered_by_category,
+            "articles_new_by_category": new_by_category,
+            "candidates_selected_by_category": selected_by_category,
+            "article_queue_by_category": queue_by_category,
             "articles_rejected_duplicates": db.get_state(
                 "last_collection_duplicates_rejected",
                 0,

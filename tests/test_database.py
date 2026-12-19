@@ -320,7 +320,10 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert query["$or"][0]["processing_status"]["$in"] == ["PENDING", "RETRY"]
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
-    assert kwargs["sort"] == [("queued_at", 1)]
+    assert kwargs["sort"] == [
+        ("candidate_priority_score", -1),
+        ("queued_at", -1),
+    ]
     recovery_query = service.article_queue.update_many_call[0]
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}
 
@@ -350,7 +353,14 @@ def test_queue_claims_round_robin_categories_with_rotating_start():
 
         def find_one_and_update(self, query, _update, **_kwargs):
             category = query.get("category")
-            if category and self.remaining[category]:
+            if isinstance(category, dict):
+                variants = category.get("$in", [])
+                for variant in variants:
+                    if variant in self.remaining and self.remaining[variant]:
+                        document = self.remaining[variant].pop()
+                        self.claimed.append(variant)
+                        return document
+            elif category and self.remaining.get(category):
                 document = self.remaining[category].pop()
                 self.claimed.append(category)
                 return document
@@ -844,7 +854,7 @@ def test_pending_notification_count_uses_same_eligibility_filter():
         {"notification_decision": "IMMEDIATE"} in branch.get("$and", [])
         and any(
             item.get("importance", {}).get("$in")
-            == ["HIGH", "CRITICAL", "MEDIUM"]
+            == ["HIGH", "CRITICAL"]
             for item in branch.get("$and", [])
         )
         for branch in service.articles.query["$or"]

@@ -124,6 +124,16 @@ def priority_for_importance(importance: object) -> str:
     }.get(normalized, "P3")
 
 
+def priority_rank(priority: object) -> int:
+    return {
+        "P0": 40,
+        "P1": 30,
+        "P2": 20,
+        "P3": 10,
+        "SKIP": 0,
+    }.get(str(priority or "").upper(), 0)
+
+
 def _category_name(value: object) -> str | None:
     return CATEGORY_ALIASES.get(str(value or "").strip().casefold())
 
@@ -230,6 +240,7 @@ def score_importance(article: dict) -> dict:
     return {
         "importance": level,
         "priority": priority_for_importance(level),
+        "priority_rank": priority_rank(priority_for_importance(level)),
         "importance_score": score,
         "major_development": major_development,
         "score_components": {
@@ -251,6 +262,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "reason": "unsupported_category",
             "category": str(article.get("category") or "unknown"),
             "priority": "SKIP",
+            "priority_rank": 0,
         }
     if category == "Cybersecurity":
         if (
@@ -265,6 +277,8 @@ def classify_notification(article: dict) -> dict[str, str]:
                 "decision": "IMMEDIATE",
                 "reason": "security_alert_uses_dedicated_delivery",
                 "category": category,
+                "priority": "P0" if str(article.get("severity")).upper() == "RED" else "P1",
+                "priority_rank": 40 if str(article.get("severity")).upper() == "RED" else 30,
             }
 
     freshness = article.get("freshness_status")
@@ -274,6 +288,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "reason": f"article_{freshness}",
             "category": category,
             "priority": "SKIP",
+            "priority_rank": 0,
         }
 
     text = " ".join(
@@ -286,6 +301,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "reason": "category_content_mismatch",
             "category": category,
             "priority": "SKIP",
+            "priority_rank": 0,
         }
 
     try:
@@ -328,12 +344,15 @@ def classify_notification(article: dict) -> dict[str, str]:
             "reason": "verified_high_impact_development",
             "category": category,
             "priority": priority_for_importance(importance),
+            "priority_rank": priority_rank(priority_for_importance(importance)),
         }
+    priority = "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
     return {
         "decision": "DIGEST",
         "reason": "relevant_routine_or_insufficient_impact",
         "category": category,
-        "priority": "P2" if importance in {"MEDIUM", "HIGH"} else "P3",
+        "priority": priority,
+        "priority_rank": priority_rank(priority),
     }
 
 

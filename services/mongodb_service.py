@@ -8,6 +8,7 @@ from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from services.deduplication_service import content_hash, url_fingerprint
+from services.importance_service import score_importance
 from utils.date_utils import parse_date, utc_now
 from utils.url_utils import article_id, normalize_url
 
@@ -17,7 +18,7 @@ EXECUTION_LOCK_LEASE_SECONDS = 20 * 60
 QUEUE_CATEGORY_ORDER = (
     "Artificial Intelligence",
     "Technology",
-    "Automation",
+    "Automation & Robotics",
     "Astronomy and Space",
 )
 
@@ -642,6 +643,7 @@ class MongoDBService:
             except ValueError:
                 rejected += 1
                 continue
+            ranking = score_importance(article)
             document = {
                 **article,
                 "article_id": article_id(normalized),
@@ -649,6 +651,9 @@ class MongoDBService:
                 "original_url": str(url),
                 "url": str(url),
                 "content_hash": content_hash(article),
+                "candidate_priority": ranking["priority"],
+                "candidate_priority_rank": ranking["priority_rank"],
+                "candidate_priority_score": ranking["importance_score"],
                 "queued_at": now,
                 "processing_status": "PENDING",
                 "processing_attempts": 0,
@@ -755,10 +760,18 @@ class MongoDBService:
         for _ in range(limit):
             article = None
             for category in category_order:
+                category_variants = (
+                    ["Automation", "Automation & Robotics", "Automation and Robotics"]
+                    if category == "Automation & Robotics"
+                    else [category]
+                )
                 article = self.article_queue.find_one_and_update(
-                    {**eligible, "category": category},
+                    {**eligible, "category": {"$in": category_variants}},
                     claim_update,
-                    sort=[("queued_at", ASCENDING)],
+                    sort=[
+                        ("candidate_priority_score", DESCENDING),
+                        ("queued_at", DESCENDING),
+                    ],
                     return_document=ReturnDocument.AFTER,
                 )
                 if article is not None:
@@ -781,7 +794,10 @@ class MongoDBService:
                         ]
                     },
                     claim_update,
-                    sort=[("queued_at", ASCENDING)],
+                    sort=[
+                        ("candidate_priority_score", DESCENDING),
+                        ("queued_at", DESCENDING),
+                    ],
                     return_document=ReturnDocument.AFTER,
                 )
             if article is None:
@@ -851,6 +867,37 @@ class MongoDBService:
             )
             for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED", "RETRY")
         }
+
+    def get_article_queue_metrics_by_category(self) -> dict[str, dict[str, int]]:
+        categories = (
+            "Artificial Intelligence",
+            "Technology",
+            "Automation & Robotics",
+            "Astronomy and Space",
+        )
+        result = {}
+        for category in categories:
+            variants = (
+                ["Automation", "Automation & Robotics", "Automation and Robotics"]
+                if category == "Automation & Robotics"
+                else [category]
+            )
+            result[category] = {
+                status.lower(): self.article_queue.count_documents(
+                    {
+                        "category": {"$in": variants},
+                        "processing_status": status,
+                    }
+                )
+                for status in (
+                    "PENDING",
+                    "PROCESSING",
+                    "PROCESSED",
+                    "FAILED",
+                    "RETRY",
+                )
+            }
+        return result
 
     def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
         enqueued = duplicates = suppressed = updated = escalations = 0
@@ -1376,7 +1423,10 @@ class MongoDBService:
 
         articles = list(
             self.articles.find(query)
-            .sort("created_at", ASCENDING)
+            .sort([
+                ("priority_rank", DESCENDING),
+                ("created_at", ASCENDING),
+            ])
             .limit(limit)
         )
 
@@ -1409,7 +1459,7 @@ class MongoDBService:
                         },
                         {
                             "importance": {
-                                "$in": ["HIGH", "CRITICAL", "MEDIUM"],
+                                "$in": ["HIGH", "CRITICAL"],
                             },
                         },
                     ],

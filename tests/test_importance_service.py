@@ -86,6 +86,8 @@ def test_security_alert_keeps_its_separate_immediate_route():
         "decision": "IMMEDIATE",
         "reason": "security_alert_uses_dedicated_delivery",
         "category": "Cybersecurity",
+        "priority": "P1",
+        "priority_rank": 30,
     }
 
 
