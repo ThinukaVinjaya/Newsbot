@@ -19,6 +19,7 @@ class FakeDatabase:
         self.articles = []
         self.queued_articles = []
         self.execution_lock_releases = []
+        self.execution_lock_acquisitions = []
 
     def initialize(self):
         pass
@@ -65,11 +66,12 @@ class FakeDatabase:
             "retry": 0,
         }
 
-    def acquire_execution_lock(self, _key):
+    def acquire_execution_lock(self, _key, owner_id=None):
+        self.execution_lock_acquisitions.append((_key, owner_id))
         return "test-lock"
 
-    def release_execution_lock(self, _key, _token):
-        self.execution_lock_releases.append((_key, _token))
+    def release_execution_lock(self, _key, _token, owner_id=None):
+        self.execution_lock_releases.append((_key, _token, owner_id))
 
     def reserve_digest(self, _digest_type, _period_key):
         return True
@@ -138,6 +140,9 @@ def configure_task_fakes(monkeypatch):
         system_log_retention_days=30,
         mongodb_storage_limit_mb=500,
         github_token="",
+        monitor_lock_max_wait_seconds=0,
+        monitor_lock_retry_initial_delay_seconds=5,
+        monitor_lock_retry_max_delay_seconds=20,
     )
     monkeypatch.setattr(Settings, "from_env", lambda **_kwargs: settings)
     monkeypatch.setattr(
@@ -261,7 +266,9 @@ def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
 ):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     database, _telegram = configure_task_fakes(monkeypatch)
-    database.acquire_execution_lock = lambda _key: "recovered-lock-token"
+    database.acquire_execution_lock = (
+        lambda _key, owner_id=None: "recovered-lock-token"
+    )
     deliveries = []
     monkeypatch.setattr(main, "collect_news", lambda *_args: ([], []))
     monkeypatch.setattr(
@@ -277,17 +284,18 @@ def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
     )
 
     assert status == 200
-    assert body == {
-        "status": "no_new_articles",
-        "candidate_count": 0,
-        "processed_count": 0,
-        "alert_count": 0,
-        "ok": True,
-        "task": "monitor",
-    }
+    assert body["status"] == "no_new_articles"
+    assert body["candidate_count"] == 0
+    assert body["processed_count"] == 0
+    assert body["alert_count"] == 0
+    assert body["execution_id"]
+    assert body["duration_seconds"] >= 0
+    assert body["lock_wait_seconds"] >= 0
+    assert body["ok"] is True
+    assert body["task"] == "monitor"
     assert database.state["last_execution_completed"]
     assert database.execution_lock_releases == [
-        ("monitor", "recovered-lock-token")
+        ("monitor", "recovered-lock-token", body["execution_id"])
     ]
     assert deliveries == ["called"]
 
@@ -344,13 +352,21 @@ def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
     with pytest.raises(RuntimeError, match="security source stage failed"):
         main.run_monitor(Settings.from_env())
 
-    assert database.execution_lock_releases == [("monitor", "test-lock")]
+    assert database.execution_lock_releases == [
+        (
+            "monitor",
+            "test-lock",
+            database.execution_lock_acquisitions[-1][1],
+        )
+    ]
 
 
 def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     database, _telegram = configure_task_fakes(monkeypatch)
-    database.acquire_execution_lock = lambda _key: None
+    database.acquire_execution_lock = (
+        lambda _key, owner_id=None: None
+    )
 
     status, body, _ = api_runtime.dispatch_request(
         "monitor",
@@ -363,7 +379,20 @@ def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
     assert body["error"] == "task_already_running"
 
 
-def test_monitor_cli_exits_nonzero_when_lock_skips_monitor(monkeypatch):
+def test_monitor_skips_explicitly_when_lock_remains_held(monkeypatch):
+    database, _telegram = configure_task_fakes(monkeypatch)
+    database.acquire_execution_lock = lambda _key, owner_id=None: None
+    result = main.run_monitor(Settings.from_env())
+
+    assert result["status"] == "skipped"
+    assert result["reason"] == "lock_unavailable"
+    assert result["lock_attempts"] == 1
+    assert "execution_id" in result
+    assert database.execution_lock_releases == []
+
+
+def test_monitor_cli_reports_lock_skip_without_failure(monkeypatch, tmp_path):
+    output = tmp_path / "github-output.txt"
     monkeypatch.setattr(
         main.Settings,
         "from_env",
@@ -371,11 +400,10 @@ def test_monitor_cli_exits_nonzero_when_lock_skips_monitor(monkeypatch):
     )
     monkeypatch.setattr(main, "run_monitor", lambda _settings: None)
     monkeypatch.setattr(sys, "argv", ["main.py", "monitor"])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
 
-    with pytest.raises(SystemExit) as exc_info:
-        main.main()
-
-    assert exc_info.value.code == 2
+    main.main()
+    assert output.read_text(encoding="utf-8") == "status=skipped\n"
 
 
 @pytest.mark.parametrize("task", ["daily", "weekly"])

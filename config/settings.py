@@ -32,6 +32,9 @@ class Settings:
     source_health_retention_days: int
     system_log_retention_days: int
     mongodb_storage_limit_mb: int
+    monitor_lock_max_wait_seconds: int = 180
+    monitor_lock_retry_initial_delay_seconds: float = 5
+    monitor_lock_retry_max_delay_seconds: float = 20
 
     @classmethod
     def from_env(
@@ -81,10 +84,19 @@ class Settings:
             mongodb_storage_limit_mb = int(
                 os.getenv("MONGODB_STORAGE_LIMIT_MB", "500")
             )
+            monitor_lock_max_wait_seconds = int(
+                os.getenv("MONITOR_LOCK_MAX_WAIT_SECONDS", "180")
+            )
+            monitor_lock_retry_initial_delay = float(
+                os.getenv("MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS", "5")
+            )
+            monitor_lock_retry_max_delay = float(
+                os.getenv("MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS", "20")
+            )
         except ValueError as exc:
             raise RuntimeError(
                 "TELEGRAM_ALLOWED_USER_ID, article limits, Gemini retry "
-                "settings, retention periods, and storage limit must be "
+                "settings, lock retry settings, retention periods, and storage limit must be "
                 "valid numbers"
             ) from exc
         if max_articles < 1:
@@ -101,6 +113,18 @@ class Settings:
         ):
             raise RuntimeError(
                 "Gemini retry delays must be positive and the maximum must be at least the base delay"
+            )
+        if monitor_lock_max_wait_seconds < 0:
+            raise RuntimeError("MONITOR_LOCK_MAX_WAIT_SECONDS cannot be negative")
+        if (
+            not math.isfinite(monitor_lock_retry_initial_delay)
+            or not math.isfinite(monitor_lock_retry_max_delay)
+            or monitor_lock_retry_initial_delay <= 0
+            or monitor_lock_retry_max_delay < monitor_lock_retry_initial_delay
+        ):
+            raise RuntimeError(
+                "Monitor lock retry delays must be positive and the maximum "
+                "must be at least the initial delay"
             )
         if require_secrets and require_telegram and allowed_user_id < 1:
             raise RuntimeError("TELEGRAM_ALLOWED_USER_ID must be a positive numeric ID")
@@ -138,5 +162,8 @@ class Settings:
             source_health_retention_days=source_health_retention_days,
             system_log_retention_days=system_log_retention_days,
             mongodb_storage_limit_mb=mongodb_storage_limit_mb,
+            monitor_lock_max_wait_seconds=monitor_lock_max_wait_seconds,
+            monitor_lock_retry_initial_delay_seconds=monitor_lock_retry_initial_delay,
+            monitor_lock_retry_max_delay_seconds=monitor_lock_retry_max_delay,
         )
 

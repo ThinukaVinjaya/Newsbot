@@ -293,10 +293,18 @@ Set these GitHub Repository Variables:
 | `GEMINI_MAX_ATTEMPTS` | `3` total attempts, including the first request (maximum `10`) |
 | `GEMINI_RETRY_BASE_DELAY_SECONDS` | `1` |
 | `GEMINI_RETRY_MAX_DELAY_SECONDS` | `8` |
+| `MONITOR_LOCK_MAX_WAIT_SECONDS` | `180` (maximum time to wait for another monitor run) |
+| `MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS` | `5` |
+| `MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS` | `20` |
 
 The monitor, daily-digest, and weekly-digest workflows prefer Telegram identifiers from Repository Variables and accept the existing `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_ID` secrets as a migration fallback.
 `NEWSBOT_GITHUB_TOKEN` is not needed as a GitHub Actions secret; configure it
 only in Vercel for webhook workflow dispatch.
+
+Monitor lock contention is retried with bounded exponential backoff and jitter.
+If the lock remains held after `MONITOR_LOCK_MAX_WAIT_SECONDS`, that run is
+reported as skipped rather than as a successful monitoring cycle or a software
+failure. The owner-scoped MongoDB lease remains authoritative.
 
 ### Integration checks
 
@@ -318,7 +326,7 @@ FINAL RESULT: ALL INTEGRATION TESTS PASSED
 
 Then open **Actions**, enable workflows if prompted, and manually run **News monitor**. Inspect the log for source health and API failures. Manually run **Daily digest** or **Weekly digest** to test those paths. GitHub scheduled workflows are defined in UTC; they can be delayed during high load and are not an exact-time or uptime guarantee. In a fork, scheduled workflows may be disabled until enabled by a maintainer.
 
-The monitor schedule is every 15 minutes. Daily digest is scheduled for 21:00 Asia/Colombo (15:30 UTC); weekly digest is Sunday 22:00 Asia/Colombo (16:30 UTC). The monitor, daily digest, and weekly digest use separate concurrency groups, so a pending monitor run cannot replace a scheduled digest. GitHub cron does not promise exact start times.
+The monitor schedule is every 15 minutes. Daily digest is scheduled for 21:00 Asia/Colombo (15:30 UTC); weekly digest is Sunday 22:00 Asia/Colombo (16:30 UTC). The monitor, daily digest, and weekly digest use separate concurrency groups, so a pending monitor run cannot replace a scheduled digest. Within the monitor group, GitHub keeps one run active and one pending; a newer pending monitor run can replace an older pending run instead of building a backlog. GitHub cron does not promise exact start times.
 
 Actions usage is subject to GitHub's current plan, repository visibility, runner, storage, and concurrency limits. A 15-minute schedule can mean up to 96 monitor starts per day before digest runs, and public/private repository billing rules differ. Check the current GitHub Actions billing documentation; free execution is not unlimited or guaranteed.
 

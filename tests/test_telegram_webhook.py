@@ -335,6 +335,7 @@ def test_workflow_completion_messages_cover_success_empty_and_failure():
         "News articles successfully collected and delivered."
     )
     assert result_message("no_new_articles", "success") == "No new articles found."
+    assert "was skipped" in result_message("skipped", "success")
     assert result_message("failed", "failure") == (
         "Monitoring failed. Please try again later."
     )

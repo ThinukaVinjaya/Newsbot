@@ -9,6 +9,11 @@ from utils.telegram_utils import format_command_message
 def result_message(monitor_status: str, monitor_outcome: str) -> str:
     if monitor_outcome != "success":
         return "Monitoring failed. Please try again later."
+    if monitor_status == "skipped":
+        return (
+            "This monitoring request was skipped because another run held "
+            "the execution lock. No monitoring cycle was completed."
+        )
     if monitor_status == "no_new_articles":
         return "No new articles found."
     if monitor_status == "succeeded":

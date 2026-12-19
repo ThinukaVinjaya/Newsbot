@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import yaml
 
@@ -71,6 +74,86 @@ def _record_health(
         "source_type": source_id,
         "processed": processed,
     })
+
+
+def _acquire_monitor_lock(
+    db: MongoDBService,
+    execution_id: str,
+    settings: Settings,
+) -> tuple[str | None, float, int]:
+    max_wait = int(getattr(settings, "monitor_lock_max_wait_seconds", 180))
+    initial_delay = float(
+        getattr(settings, "monitor_lock_retry_initial_delay_seconds", 5)
+    )
+    max_delay = float(
+        getattr(settings, "monitor_lock_retry_max_delay_seconds", 20)
+    )
+    if (
+        max_wait < 0
+        or not math.isfinite(initial_delay)
+        or not math.isfinite(max_delay)
+        or initial_delay <= 0
+        or max_delay < initial_delay
+    ):
+        raise ValueError("Monitor lock retry settings are invalid")
+
+    started = time.monotonic()
+    deadline = started + max_wait
+    delay = initial_delay
+    attempts = 0
+    while True:
+        attempts += 1
+        token = db.acquire_execution_lock(
+            "monitor",
+            owner_id=execution_id,
+        )
+        elapsed = time.monotonic() - started
+        if token:
+            LOG.info(
+                "Monitor lock acquired execution_id=%s attempts=%d "
+                "wait_seconds=%.2f",
+                execution_id,
+                attempts,
+                elapsed,
+            )
+            return token, elapsed, attempts
+
+        remaining_wait = max(0.0, deadline - time.monotonic())
+        lock_status_reader = getattr(db, "get_execution_lock_status", None)
+        lock_status = (
+            lock_status_reader("monitor")
+            if lock_status_reader
+            else {}
+        )
+        remaining_lease = float(
+            lock_status.get("remaining_lease_seconds", 0.0)
+        )
+        if remaining_wait <= 0:
+            LOG.warning(
+                "Monitor skipped execution_id=%s reason=lock_unavailable "
+                "attempts=%d wait_seconds=%.2f remaining_lease_seconds=%.1f",
+                execution_id,
+                attempts,
+                elapsed,
+                remaining_lease,
+            )
+            return None, elapsed, attempts
+
+        jitter = random.uniform(0.0, min(1.0, delay * 0.1))
+        sleep_seconds = min(delay + jitter, max_delay, remaining_wait)
+        LOG.warning(
+            "Monitor lock retry execution_id=%s attempt=%d "
+            "retry_in_seconds=%.2f remaining_wait_seconds=%.2f "
+            "remaining_lease_seconds=%.1f owner_id=%s",
+            execution_id,
+            attempts,
+            sleep_seconds,
+            remaining_wait,
+            remaining_lease,
+            lock_status.get("owner_id"),
+        )
+        time.sleep(sleep_seconds)
+        delay = min(delay * 2, max_delay)
 
 
 def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
@@ -1101,10 +1184,11 @@ def deliver_pending_notifications(
 # MONITOR
 # --------------------------------------------------
 
-def run_monitor(settings: Settings) -> dict[str, str | int] | None:
+def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
+    execution_id = uuid4().hex
     run_started = time.perf_counter()
-
+    LOG.info("Monitor execution requested execution_id=%s", execution_id)
     config = load_source_config()
 
     db = MongoDBService(
@@ -1119,14 +1203,22 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
 
         db.initialize()
 
-        lock_token = db.acquire_execution_lock("monitor")
+        lock_token, lock_wait_seconds, lock_attempts = _acquire_monitor_lock(
+            db,
+            execution_id,
+            settings,
+        )
 
         if lock_token is None:
-            LOG.info(
-                "Skipping monitor: execution lock was not acquired; "
-                "lock service logged the lease state"
-            )
-            return None
+            return {
+                "status": "skipped",
+                "reason": "lock_unavailable",
+                "execution_id": execution_id,
+                "lock_wait_seconds": round(lock_wait_seconds, 2),
+                "lock_attempts": lock_attempts,
+            }
+
+        LOG.info("Monitor started execution_id=%s", execution_id)
 
         _record_health(
             db,
@@ -1463,8 +1555,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
         LOG.info("Reliability metrics: %s", metrics)
 
         LOG.info(
-            "Processed %d of %d candidate articles "
-            "and delivered %d immediate alerts in %.2fs",
+            "Monitor completed execution_id=%s processed=%d candidates=%d "
+            "immediate_alerts=%d duration_seconds=%.2f",
+            execution_id,
             successful,
             len(collected),
             delivered,
@@ -1480,13 +1573,28 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             "candidate_count": len(collected),
             "processed_count": successful,
             "alert_count": delivered,
+            "execution_id": execution_id,
+            "duration_seconds": duration,
+            "lock_wait_seconds": round(lock_wait_seconds, 2),
         }
+
+    except Exception:
+        LOG.exception(
+            "Monitor execution failed execution_id=%s duration_seconds=%.2f",
+            execution_id,
+            time.perf_counter() - run_started,
+        )
+        raise
 
     finally:
 
         try:
             if lock_token is not None:
-                db.release_execution_lock("monitor", lock_token)
+                db.release_execution_lock(
+                    "monitor",
+                    lock_token,
+                    owner_id=execution_id,
+                )
         finally:
             db.close()
 
@@ -1822,15 +1930,11 @@ def main() -> None:
 
         result = run_monitor(settings)
         if result is None:
-            LOG.error(
-                "Monitor did not run because another execution holds the lock; "
-                "exiting with a non-zero status"
-            )
-            raise SystemExit(2)
+            result = {"status": "skipped"}
         output_path = os.getenv("GITHUB_OUTPUT")
-        if output_path:
+        if output_path and result:
             status = result.get("status", "failed")
-            if status not in {"succeeded", "no_new_articles"}:
+            if status not in {"succeeded", "no_new_articles", "skipped"}:
                 status = "failed"
             with open(output_path, "a", encoding="utf-8") as output:
                 output.write(f"status={status}\n")

@@ -23,6 +23,8 @@ permissions:
   contents: read
 
 concurrency:
+  # GitHub keeps one running and one pending run per group; newer pending
+  # schedules can replace older pending schedules rather than building a backlog.
   group: personal-news-assistant-news-monitor
   cancel-in-progress: false
 
@@ -65,6 +67,9 @@ jobs:
 
           MAX_ARTICLES_PER_RUN: "8"
           MAX_ARTICLE_AGE_HOURS: ${{ vars.MAX_ARTICLE_AGE_HOURS || '48' }}
+          MONITOR_LOCK_MAX_WAIT_SECONDS: ${{ vars.MONITOR_LOCK_MAX_WAIT_SECONDS || '180' }}
+          MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS: ${{ vars.MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS || '5' }}
+          MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS: ${{ vars.MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS || '20' }}
 
         run: python main.py monitor
 

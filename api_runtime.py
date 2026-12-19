@@ -87,9 +87,15 @@ def dispatch_request(
             "error": "task_failed",
         }, allowed_methods
 
-    if task == "monitor" and result is None:
+    if task == "monitor" and (
+        result is None
+        or (
+            isinstance(result, dict)
+            and result.get("status") == "skipped"
+        )
+    ):
         LOG.info(
-            "newsbot_api task=%s status=skipped reason=already_running",
+            "newsbot_api task=%s status=skipped reason=lock_unavailable",
             task,
         )
         return 409, {

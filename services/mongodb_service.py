@@ -1411,6 +1411,7 @@ class MongoDBService:
         self,
         key: str,
         lease_seconds: int = EXECUTION_LOCK_LEASE_SECONDS,
+        owner_id: str | None = None,
     ) -> str | None:
         if not key:
             raise ValueError("Execution lock key is required")
@@ -1426,6 +1427,8 @@ class MongoDBService:
             "lease_until": lease_until,
             "updated_at": now,
         }
+        if owner_id:
+            lock_fields["owner_id"] = owner_id
         previous_lock = self.bot_state.find_one({"_id": lock_id}) or {}
 
         # Reclaim only a lock whose lease is already expired (or a legacy
@@ -1447,13 +1450,17 @@ class MongoDBService:
 
         if expired_lock and expired_lock.get("lease_token") == token:
             LOG.warning(
-                "Expired execution lock detected key=%s expired_lease_until=%s",
+                "Expired execution lock detected key=%s owner_id=%s "
+                "expired_lease_until=%s",
                 key,
+                owner_id,
                 previous_lock.get("lease_until"),
             )
             LOG.warning(
-                "Recovered expired execution lock key=%s new_lease_until=%s",
+                "Recovered expired execution lock key=%s owner_id=%s "
+                "new_lease_until=%s",
                 key,
+                owner_id,
                 lease_until,
             )
             return token
@@ -1477,8 +1484,9 @@ class MongoDBService:
 
         if lock and lock.get("lease_token") == token:
             LOG.info(
-                "Acquired execution lock key=%s lease_until=%s",
+                "Acquired execution lock key=%s owner_id=%s lease_until=%s",
                 key,
+                owner_id,
                 lease_until,
             )
             return token
@@ -1501,13 +1509,17 @@ class MongoDBService:
             recovered_lock = None
         if recovered_lock and recovered_lock.get("lease_token") == token:
             LOG.warning(
-                "Expired execution lock detected key=%s expired_lease_until=%s",
+                "Expired execution lock detected key=%s owner_id=%s "
+                "expired_lease_until=%s",
                 key,
+                owner_id,
                 previous_lock.get("lease_until"),
             )
             LOG.warning(
-                "Recovered expired execution lock key=%s new_lease_until=%s",
+                "Recovered expired execution lock key=%s owner_id=%s "
+                "new_lease_until=%s",
                 key,
+                owner_id,
                 lease_until,
             )
             return token
@@ -1516,34 +1528,127 @@ class MongoDBService:
         current_lease = lock.get("lease_until")
         if isinstance(current_lease, datetime) and current_lease.tzinfo is None:
             current_lease = current_lease.replace(tzinfo=timezone.utc)
+        remaining_lease_seconds = (
+            max(0, (current_lease - now).total_seconds())
+            if isinstance(current_lease, datetime)
+            else 0
+        )
         LOG.info(
-            "Execution lock not acquired key=%s reason=%s lease_until=%s",
+            "Execution lock not acquired key=%s owner_id=%s reason=%s "
+            "lease_until=%s remaining_lease_seconds=%.1f",
             key,
+            lock.get("owner_id"),
             (
                 "another run holds an unexpired lease"
-                if current_lease and current_lease > now
+                if remaining_lease_seconds > 0
                 else "lock state changed during acquisition"
             ),
             current_lease,
+            remaining_lease_seconds,
         )
         return None
 
-    def release_execution_lock(self, key: str, token: str) -> None:
+    def get_execution_lock_status(self, key: str) -> dict:
+        if not key:
+            raise ValueError("Execution lock key is required")
+        now = utc_now()
+        lock = self.bot_state.find_one({"_id": f"execution_lock:{key}"})
+        if not lock:
+            return {
+                "exists": False,
+                "active": False,
+                "lease_until": None,
+                "remaining_lease_seconds": 0.0,
+                "owner_id": None,
+            }
+        lease_until = lock.get("lease_until")
+        if isinstance(lease_until, datetime):
+            if lease_until.tzinfo is None:
+                lease_until = lease_until.replace(tzinfo=timezone.utc)
+            else:
+                lease_until = lease_until.astimezone(timezone.utc)
+        remaining = (
+            max(0.0, (lease_until - now).total_seconds())
+            if isinstance(lease_until, datetime)
+            else 0.0
+        )
+        return {
+            "exists": True,
+            "active": remaining > 0,
+            "lease_until": lease_until,
+            "remaining_lease_seconds": remaining,
+            "owner_id": lock.get("owner_id"),
+        }
+
+    def renew_execution_lock(
+        self,
+        key: str,
+        token: str,
+        lease_seconds: int = EXECUTION_LOCK_LEASE_SECONDS,
+    ) -> bool:
         if not key or not token:
             raise ValueError("Execution lock key and token are required")
-
-        result = self.bot_state.delete_one(
+        if lease_seconds < 1:
+            raise ValueError("Execution lock lease must be positive")
+        now = utc_now()
+        renewed = self.bot_state.find_one_and_update(
             {
                 "_id": f"execution_lock:{key}",
                 "lease_token": token,
-            }
+                "lease_until": {"$gt": now},
+            },
+            {
+                "$max": {
+                    "lease_until": now + timedelta(seconds=lease_seconds),
+                },
+                "$set": {
+                    "updated_at": now,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
         )
+        if renewed and renewed.get("lease_token") == token:
+            LOG.info(
+                "Renewed execution lock key=%s owner_id=%s lease_until=%s",
+                key,
+                renewed.get("owner_id"),
+                renewed.get("lease_until"),
+            )
+            return True
+        LOG.warning(
+            "Execution lock renewal rejected key=%s reason=owner_mismatch_or_expired",
+            key,
+        )
+        return False
+
+    def release_execution_lock(
+        self,
+        key: str,
+        token: str,
+        owner_id: str | None = None,
+    ) -> None:
+        if not key or not token:
+            raise ValueError("Execution lock key and token are required")
+
+        query = {
+            "_id": f"execution_lock:{key}",
+            "lease_token": token,
+        }
+        if owner_id:
+            query["owner_id"] = owner_id
+        result = self.bot_state.delete_one(query)
         if getattr(result, "deleted_count", 0):
-            LOG.info("Released execution lock key=%s", key)
+            LOG.info(
+                "Released execution lock key=%s owner_id=%s",
+                key,
+                owner_id,
+            )
         else:
             LOG.warning(
-                "Execution lock release skipped key=%s reason=owner_mismatch_or_expired",
+                "Execution lock release skipped key=%s owner_id=%s "
+                "reason=owner_mismatch_or_expired",
                 key,
+                owner_id,
             )
 
     # --------------------------------------------------

@@ -50,6 +50,9 @@ def test_news_monitor_limits_gemini_work_per_scheduled_run():
     assert EXECUTION_LOCK_LEASE_SECONDS > 12 * 60
     assert "group: personal-news-assistant-news-monitor\n" in workflow
     assert "cancel-in-progress: false" in workflow
+    assert "MONITOR_LOCK_MAX_WAIT_SECONDS:" in workflow
+    assert "MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS:" in workflow
+    assert "MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS:" in workflow
 
 
 def test_news_monitor_dispatch_input_and_completion_reporting():

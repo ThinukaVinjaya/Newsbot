@@ -75,6 +75,27 @@ def test_settings_default_monitoring_batch_is_bounded(monkeypatch):
     assert Settings.from_env().max_articles_per_run == 8
 
 
+def test_monitor_lock_retry_settings_have_safe_defaults_and_validate(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.delenv("MONITOR_LOCK_MAX_WAIT_SECONDS", raising=False)
+    monkeypatch.delenv("MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS", raising=False)
+    monkeypatch.delenv("MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS", raising=False)
+    settings = Settings.from_env()
+    assert settings.monitor_lock_max_wait_seconds == 180
+    assert settings.monitor_lock_retry_initial_delay_seconds == 5
+    assert settings.monitor_lock_retry_max_delay_seconds == 20
+
+    monkeypatch.setenv("MONITOR_LOCK_MAX_WAIT_SECONDS", "-1")
+    with pytest.raises(RuntimeError, match="MONITOR_LOCK_MAX_WAIT_SECONDS"):
+        Settings.from_env()
+
+    monkeypatch.setenv("MONITOR_LOCK_MAX_WAIT_SECONDS", "30")
+    monkeypatch.setenv("MONITOR_LOCK_RETRY_INITIAL_DELAY_SECONDS", "10")
+    monkeypatch.setenv("MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS", "5")
+    with pytest.raises(RuntimeError, match="Monitor lock retry delays"):
+        Settings.from_env()
+
+
 def test_cleanup_settings_need_only_mongodb_credentials(monkeypatch):
     monkeypatch.setenv("MONGODB_URI", "mongodb://example.invalid")
     for key in (

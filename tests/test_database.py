@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from threading import Barrier, Lock, Thread
 from types import SimpleNamespace
 
 from services.deduplication_service import url_fingerprint
@@ -726,7 +727,7 @@ def test_execution_lock_is_atomic_and_released_only_by_its_owner():
     service = MongoDBService("", "test", client=Client())
     service.bot_state = Locks()
 
-    token = service.acquire_execution_lock("monitor")
+    token = service.acquire_execution_lock("monitor", owner_id="run-A")
 
     assert token
     assert service.bot_state.queries[0]["_id"] == "execution_lock:monitor"
@@ -735,6 +736,7 @@ def test_execution_lock_is_atomic_and_released_only_by_its_owner():
         {"lease_until": {"$exists": False}},
     ]
     lease_until = service.bot_state.document["lease_until"]
+    assert service.bot_state.document["owner_id"] == "run-A"
     assert lease_until > datetime.now(timezone.utc)
     assert lease_until.tzinfo == timezone.utc
 
@@ -765,10 +767,15 @@ def test_execution_lock_reports_an_existing_active_lock():
         def find_one(self, _query):
             return dict(self.document)
 
+        def delete_one(self, _query):
+            return SimpleNamespace(deleted_count=0)
+
     service = MongoDBService("", "test", client=Client())
     service.bot_state = Locks()
 
     assert service.acquire_execution_lock("monitor") is None
+    assert service.bot_state.document["lease_token"] == "active-owner"
+    service.release_execution_lock("monitor", "not-the-owner")
     assert service.bot_state.document["lease_token"] == "active-owner"
 
 
@@ -811,4 +818,98 @@ def test_execution_lock_recovers_expired_lease_and_old_owner_cannot_release_it()
     assert service.bot_state.document["lease_token"] == new_token
     service.release_execution_lock("monitor", new_token)
     assert service.bot_state.document is None
+
+
+def test_execution_lock_renewal_requires_current_owner_and_unexpired_lease():
+    class Locks:
+        def __init__(self):
+            self.document = {
+                "_id": "execution_lock:monitor",
+                "lease_token": "owner-token",
+                "owner_id": "run-1",
+                "lease_until": datetime.now(timezone.utc) + timedelta(minutes=1),
+            }
+            self.queries = []
+
+        def find_one_and_update(self, query, update, **_kwargs):
+            self.queries.append(query)
+            if (
+                self.document["lease_token"] != query["lease_token"]
+                or self.document["lease_until"]
+                <= query["lease_until"]["$gt"]
+            ):
+                return None
+            self.document["lease_until"] = max(
+                self.document["lease_until"],
+                update["$max"]["lease_until"],
+            )
+            self.document.update(update["$set"])
+            return dict(self.document)
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = Locks()
+    before = service.bot_state.document["lease_until"]
+
+    assert service.renew_execution_lock(
+        "monitor",
+        "owner-token",
+        lease_seconds=120,
+    )
+    assert service.bot_state.document["lease_until"] > before
+    assert service.bot_state.document["owner_id"] == "run-1"
+    assert not service.renew_execution_lock(
+        "monitor",
+        "stale-owner",
+        lease_seconds=120,
+    )
+    assert service.bot_state.document["lease_token"] == "owner-token"
+
+
+def test_concurrent_execution_lock_acquisitions_have_one_winner():
+    class AtomicLocks:
+        def __init__(self):
+            self.document = None
+            self.guard = Lock()
+
+        def find_one(self, _query):
+            with self.guard:
+                return dict(self.document) if self.document else None
+
+        def find_one_and_update(self, query, update, upsert=False, **_kwargs):
+            with self.guard:
+                if "$or" in query:
+                    if not self.document:
+                        return None
+                    lease_until = self.document.get("lease_until")
+                    now = query["$or"][0]["lease_until"]["$lte"]
+                    if lease_until is None or lease_until <= now:
+                        self.document.update(update["$set"])
+                        return dict(self.document)
+                    return None
+                if upsert and self.document is None:
+                    self.document = dict(update["$setOnInsert"])
+                return dict(self.document) if self.document else None
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = AtomicLocks()
+    start = Barrier(3)
+    acquired = []
+
+    def attempt(owner_id):
+        start.wait()
+        acquired.append(
+            service.acquire_execution_lock("monitor", owner_id=owner_id)
+        )
+
+    workers = [
+        Thread(target=attempt, args=("run-A",)),
+        Thread(target=attempt, args=("run-B",)),
+    ]
+    for worker in workers:
+        worker.start()
+    start.wait()
+    for worker in workers:
+        worker.join()
+
+    assert sum(token is not None for token in acquired) == 1
 
