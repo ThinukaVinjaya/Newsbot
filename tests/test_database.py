@@ -641,6 +641,18 @@ def test_pending_notification_count_uses_same_eligibility_filter():
     assert service.get_pending_notification_count() == 7
     assert "$and" in service.articles.query
     assert "$or" in service.articles.query
+    assert {
+        "notification_decision": {"$ne": "SKIP"}
+    } in service.articles.query["$and"]
+    assert any(
+        {"notification_decision": "IMMEDIATE"} in branch.get("$and", [])
+        and any(
+            item.get("importance", {}).get("$in")
+            == ["HIGH", "CRITICAL", "MEDIUM"]
+            for item in branch.get("$and", [])
+        )
+        for branch in service.articles.query["$or"]
+    )
 
 
 def test_source_registration_upserts_metadata_without_touching_health_fields():
@@ -767,6 +779,41 @@ def test_notification_reservation_is_an_atomic_lease_claim():
     lease_until = service.notifications.claim_update["$set"]["lease_until"]
     assert filters[1]["delivery_status"] == "sending"
     assert filters[1]["lease_until"]["$lt"] + timedelta(minutes=10) == lease_until
+    assert service.notifications.claim_update["$inc"] == {"attempts": 1}
+
+
+def test_notification_delivery_status_records_errors_without_conflicting_updates():
+    class Notifications:
+        update = None
+
+        def update_one(self, query, update):
+            self.update = update
+
+    class Articles:
+        def update_one(self, _query, _update):
+            pass
+
+    service = MongoDBService("", "test", client=Client())
+    service.notifications = Notifications()
+    service.articles = Articles()
+
+    service.update_notification(
+        "article-1",
+        "immediate",
+        "failed",
+        error="TelegramError",
+    )
+    assert service.notifications.update["$set"]["last_error"] == "TelegramError"
+    assert "last_error" not in service.notifications.update["$unset"]
+
+    service.update_notification(
+        "article-1",
+        "immediate",
+        "sent",
+        [123],
+    )
+    assert "last_error" not in service.notifications.update["$set"]
+    assert service.notifications.update["$unset"]["last_error"] == ""
 
 
 def test_execution_lock_is_atomic_and_released_only_by_its_owner():

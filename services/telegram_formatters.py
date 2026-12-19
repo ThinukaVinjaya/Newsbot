@@ -22,6 +22,10 @@ def format_breaking_news(article: dict) -> list[str]:
     escaped_url = validated_telegram_url(source_url)
     title = escape_telegram_html(article.get("title") or "Headline unavailable", 250)
     category = escape_telegram_html(article.get("category") or "Not available", 100)
+    importance = escape_telegram_html(
+        article.get("importance") or "Not available",
+        40,
+    )
     source = escape_telegram_html(article.get("publisher") or "Not available", 120)
     published = escape_telegram_html(article.get("published_at") or "Not available", 100)
     link_label = (
@@ -37,6 +41,11 @@ def format_breaking_news(article: dict) -> list[str]:
         article.get("why_it_matters_en") or "No impact explanation is available.",
         700,
     )
+    impact_si = escape_telegram_html(
+        article.get("why_it_matters_si")
+        or "මෙම පුවතේ ප්‍රායෝගික බලපෑම සඳහන් කර නැත.",
+        700,
+    )
     sinhala = escape_telegram_html(
         article.get("sinhala_summary")
         or "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.",
@@ -47,11 +56,12 @@ def format_breaking_news(article: dict) -> list[str]:
         (
             "<b>📰 NEWSBOT — IMPORTANT NEWS ALERT</b>\n\n"
             f"<b>{title}</b>\n"
-            f"<i>Category: {category} · Source: {source}</i>\n"
+            f"<i>Category: {category} · Importance: {importance} · "
+            f"Source: {source}</i>\n"
             f"Published: {published}"
         ),
         f"<b>What happened</b>\n{summary}",
-        f"<b>Why it matters</b>\n{impact}",
+        f"<b>Why it matters / practical implications</b>\n{impact}\n\n{impact_si}",
     ]
     if details:
         sections.append(

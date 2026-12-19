@@ -31,7 +31,8 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Duplicate checks by normalized URL, content hash, and conservative title similarity.
 - Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
 - Gemini bilingual analysis with detailed explanations, optional bilingual technical-term definitions, local schema validation, and explicit content/verification status. The validator verifies required Sinhala script but cannot prove translation equivalence or factual accuracy.
-- Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
+- Deterministic notification decisions separate IMMEDIATE, DIGEST, and SKIP. Category-specific major-release/discovery/deployment signals can qualify a substantive, fresh, tier-1/2 news article for immediate delivery; routine relevant stories remain in daily/weekly digests, and mismatched or unsupported content is skipped. Immediate articles remain eligible for digests as before.
+- Immediate Telegram delivery uses the same durable article notification state and atomic delivery reservation as retries; successfully sent messages are not re-sent, and failed attempts remain retryable.
 - A MongoDB-backed article queue persists discoveries before extraction or Gemini processing, retries temporary failures with capped backoff, and recovers expired processing leases.
 - Gemini retries transient HTTP and timeout failures with exponential jitter. A MongoDB-persisted circuit breaker pauses article processing during sustained outages while leaving queued work available for later runs.
 - Official-source cybersecurity alerts are fetched independently of Gemini, deduplicated and queued in MongoDB, and retried after Telegram delivery failures. CISA KEV findings are ORANGE; CVSS alone never produces RED. RED requires explicit active-exploitation evidence from a verified CISA or CERT/CC source.
@@ -41,6 +42,8 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Unit tests that mock external services; real API credentials are not required for tests.
 
 Gemini output is model-generated and can still be wrong. The bot preserves source links, labels primary/preliminary/single-source items, avoids claiming corroboration it did not perform, and does not send articles with no usable source URL. A source's tier is a routing hint, not a guarantee of accuracy. Security alerts use fixed English and Sinhala defensive guidance and do not call Gemini.
+
+Article alerts include the English headline, category, importance, publication date when known, English summary, source-grounded impact/practical-implications text, Sinhala summary and explanation, and the original source link. Security incidents continue through their independent severity-based alert pipeline.
 
 ## Requirements
 

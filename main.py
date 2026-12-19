@@ -31,8 +31,8 @@ from reports.weekly_digest_formatter import format_weekly_digest
 from services.deduplication_service import find_duplicate
 from services.gemini_service import GeminiService
 from services.importance_service import (
+    classify_notification,
     score_importance,
-    should_notify_immediately,
 )
 from services.mongodb_service import MongoDBService, QUEUE_CATEGORY_ORDER
 from services.mongodb_cleanup_service import MongoDBCleanupService
@@ -74,6 +74,22 @@ def _record_health(
         "source_type": source_id,
         "processed": processed,
     })
+
+
+def _metric_category(category: object) -> str:
+    normalized = str(category or "").strip().casefold()
+    return {
+        "ai": "AI",
+        "artificial intelligence": "AI",
+        "technology": "Technology",
+        "automation": "Automation & Robotics",
+        "automation & robotics": "Automation & Robotics",
+        "automation and robotics": "Automation & Robotics",
+        "astronomy": "Astronomy & Space",
+        "astronomy & space": "Astronomy & Space",
+        "astronomy and space": "Astronomy & Space",
+        "cybersecurity": "Cybersecurity",
+    }.get(normalized, str(category or "unknown"))
 
 
 def _acquire_monitor_lock(
@@ -812,17 +828,18 @@ def collect_news(
     db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
     db.set_state("last_global_collection_duplicates_rejected", duplicates_rejected)
     category_counts = {
-        category: sum(
-            article.get("category") == category
-            for article in articles
-        )
+        category: 0
         for category in (
-            "Artificial Intelligence",
+            "AI",
             "Technology",
-            "Automation",
-            "Astronomy and Space",
+            "Automation & Robotics",
+            "Astronomy & Space",
+            "Cybersecurity",
         )
     }
+    for article in articles:
+        category = _metric_category(article.get("category"))
+        category_counts[category] = category_counts.get(category, 0) + 1
     db.set_state(
         "last_collection_articles_discovered_by_category",
         category_counts,
@@ -904,6 +921,8 @@ def process_article(
         article["analysis_status"] = "failed"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
+        article["notification_decision"] = "SKIP"
+        article["notification_decision_reason"] = "insufficient_content"
 
         article.pop("_extraction_attempted", None)
 
@@ -960,6 +979,10 @@ def process_article(
         article["analysis_status"] = "excluded"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
+        article["notification_decision"] = "SKIP"
+        article["notification_decision_reason"] = (
+            f"article_{article['freshness_status']}"
+        )
 
         article.pop("_extraction_attempted", None)
 
@@ -1033,19 +1056,24 @@ def process_article(
 
     article["source_url"] = article.get("url")
 
-    # Decide notification eligibility using the new policy.
-    immediate = should_notify_immediately(article)
+    classification = classify_notification(article)
+    decision = classification["decision"]
+    immediate = decision == "IMMEDIATE"
 
     article["notification_status"] = (
         "pending"
         if immediate
-        else "digest_eligible"
+        else "digest_eligible" if decision == "DIGEST" else "skipped"
     )
     article["analysis_status"] = "analyzed"
     article["immediate_notification_status"] = (
         "pending" if immediate else "skipped"
     )
-    article["daily_digest_status"] = "eligible"
+    article["daily_digest_status"] = (
+        "eligible" if decision in {"IMMEDIATE", "DIGEST"} else "excluded"
+    )
+    article["notification_decision"] = decision
+    article["notification_decision_reason"] = classification["reason"]
 
     article.pop("_extraction_attempted", None)
 
@@ -1070,7 +1098,7 @@ def process_article(
         article.get("title", "untitled")[:100],
         article.get("importance_score", 0),
         article.get("importance", "UNKNOWN"),
-        "IMMEDIATE" if immediate else "DIGEST",
+        decision,
     )
 
     return True
@@ -1088,6 +1116,10 @@ def deliver_pending_notifications(
 
     delivered = 0
     failed = 0
+    attempts = 0
+    retried = 0
+    messages_sent = 0
+    by_category: dict[str, dict[str, int]] = {}
 
     pending = db.get_pending_notifications(limit)
 
@@ -1099,6 +1131,17 @@ def deliver_pending_notifications(
     for article in pending:
 
         article_id_value = article["article_id"]
+        category = _metric_category(article.get("category"))
+        category_metrics = by_category.setdefault(
+            category,
+            {"attempted": 0, "sent": 0, "failed": 0, "messages_sent": 0},
+        )
+        attempt_reader = getattr(db, "get_notification_attempt_count", None)
+        previous_attempts = (
+            attempt_reader(article_id_value, "immediate")
+            if attempt_reader
+            else 0
+        )
 
         if not db.reserve_notification(
             article_id_value,
@@ -1111,6 +1154,11 @@ def deliver_pending_notifications(
             )
 
             continue
+
+        attempts += 1
+        category_metrics["attempted"] += 1
+        if previous_attempts:
+            retried += 1
 
         try:
 
@@ -1138,6 +1186,9 @@ def deliver_pending_notifications(
             )
 
             delivered += 1
+            messages_sent += len(message_ids)
+            category_metrics["sent"] += 1
+            category_metrics["messages_sent"] += len(message_ids)
 
             LOG.info(
                 "[TELEGRAM] Successfully sent %s alert: %s",
@@ -1153,7 +1204,9 @@ def deliver_pending_notifications(
                 article_id_value,
                 "immediate",
                 "failed",
+                error=type(exc).__name__,
             )
+            category_metrics["failed"] += 1
 
             _record_health(
                 db,
@@ -1170,13 +1223,29 @@ def deliver_pending_notifications(
             )
 
     LOG.info(
-        "[TELEGRAM] Delivery summary: %d sent, %d failed",
+        "[TELEGRAM] Article delivery summary: attempted=%d sent=%d "
+        "messages_sent=%d failed=%d retried=%d categories=%s",
+        attempts,
         delivered,
+        messages_sent,
         failed,
+        retried,
+        by_category,
     )
 
     db.set_state("last_notification_delivery_sent", delivered)
     db.set_state("last_notification_delivery_failed", failed)
+    db.set_state("last_notification_delivery_attempts", attempts)
+    db.set_state("last_notification_delivery_retried", retried)
+    db.set_state("last_notification_delivery_messages_sent", messages_sent)
+    db.set_state("last_notification_delivery_by_category", by_category)
+    pending_count_reader = getattr(db, "get_pending_notification_count", None)
+    pending_count = (
+        pending_count_reader()
+        if pending_count_reader
+        else max(0, len(pending) - delivered)
+    )
+    db.set_state("last_notification_delivery_pending", pending_count)
     return delivered
 
 
@@ -1382,6 +1451,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         successful = 0
         stale_rejected = 0
+        classification_counts = {
+            "IMMEDIATE": 0,
+            "DIGEST": 0,
+            "SKIP": 0,
+        }
+        classification_by_category: dict[str, dict[str, int]] = {}
 
         stage_started = time.perf_counter()
 
@@ -1405,6 +1480,20 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 )
                 continue
 
+            category = _metric_category(article.get("category"))
+            category_counts = classification_by_category.setdefault(
+                category,
+                {
+                    "processing_attempted": 0,
+                    "processing_succeeded": 0,
+                    "processing_failed": 0,
+                    "IMMEDIATE": 0,
+                    "DIGEST": 0,
+                    "SKIP": 0,
+                },
+            )
+            category_counts["processing_attempted"] += 1
+
             try:
                 processed = process_article(
                     article,
@@ -1414,6 +1503,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 )
 
             except Exception as exc:
+                category_counts["processing_failed"] += 1
                 status = db.finish_queued_article(
                     article_id_value,
                     succeeded=False,
@@ -1428,6 +1518,11 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 )
             else:
                 successful += int(processed)
+                category_counts["processing_succeeded"] += int(processed)
+                decision = article.get("notification_decision")
+                if decision in classification_counts:
+                    classification_counts[decision] += 1
+                    category_counts[decision] += 1
                 is_stale = article.get("freshness_status") in {
                     "stale",
                     "undated",
@@ -1448,6 +1543,21 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         LOG.info(
             "[TIMING] Gemini analysis and database saves: %.2fs",
             time.perf_counter() - stage_started,
+        )
+        db.set_state(
+            "last_notification_classification_counts",
+            classification_counts,
+        )
+        db.set_state(
+            "last_notification_classification_by_category",
+            classification_by_category,
+        )
+        LOG.info(
+            "Article notification classification execution_id=%s counts=%s "
+            "by_category=%s",
+            execution_id,
+            classification_counts,
+            classification_by_category,
         )
 
         stage_started = time.perf_counter()
@@ -1528,16 +1638,34 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 for source in registered_sources
             ),
         }
+        discovered_by_category = db.get_state(
+            "last_collection_articles_discovered_by_category",
+            {},
+        )
+        delivery_by_category = db.get_state(
+            "last_notification_delivery_by_category",
+            {},
+        )
+        category_names = (
+            set(discovered_by_category)
+            | set(classification_by_category)
+            | set(delivery_by_category)
+        )
+        article_notification_by_category = {
+            category: {
+                "discovered": discovered_by_category.get(category, 0),
+                **classification_by_category.get(category, {}),
+                **delivery_by_category.get(category, {}),
+            }
+            for category in sorted(category_names)
+        }
         metrics = {
             **source_metrics,
             "articles_discovered": db.get_state(
                 "last_collection_articles_discovered",
                 0,
             ),
-            "articles_discovered_by_category": db.get_state(
-                "last_collection_articles_discovered_by_category",
-                {},
-            ),
+            "articles_discovered_by_category": discovered_by_category,
             "articles_rejected_duplicates": db.get_state(
                 "last_collection_duplicates_rejected",
                 0,
@@ -1555,6 +1683,37 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 delivered + security_metrics["security_alerts_delivered"]
             ),
             "article_telegram_notifications_sent": delivered,
+            "article_notification_classified_immediate": classification_counts[
+                "IMMEDIATE"
+            ],
+            "article_notification_classified_digest": classification_counts[
+                "DIGEST"
+            ],
+            "article_notification_classified_skip": classification_counts[
+                "SKIP"
+            ],
+            "article_notifications_queued": classification_counts["IMMEDIATE"],
+            "article_notifications_attempted": db.get_state(
+                "last_notification_delivery_attempts",
+                0,
+            ),
+            "article_notifications_retried": db.get_state(
+                "last_notification_delivery_retried",
+                0,
+            ),
+            "article_notifications_pending": db.get_state(
+                "last_notification_delivery_pending",
+                0,
+            ),
+            "article_notifications_failed": db.get_state(
+                "last_notification_delivery_failed",
+                0,
+            ),
+            "article_telegram_messages_sent": db.get_state(
+                "last_notification_delivery_messages_sent",
+                0,
+            ),
+            "article_notifications_by_category": article_notification_by_category,
             "telegram_notifications_failed": db.get_state(
                 "last_notification_delivery_failed",
                 0,

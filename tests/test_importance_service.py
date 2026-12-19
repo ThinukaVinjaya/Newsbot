@@ -1,4 +1,111 @@
-from services.importance_service import score_importance
+from services.importance_service import (
+    classify_notification,
+    score_importance,
+)
+
+
+def important_article(category, title, source_tier=1):
+    return {
+        "title": title,
+        "description": (
+            "The announcement describes a substantial, verified development "
+            "with concrete technical details, available capabilities, and "
+            "relevant implications for users and researchers. "
+        ) * 3,
+        "category": category,
+        "source_tier": source_tier,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "importance": "HIGH",
+        "importance_score": 7,
+        "freshness_status": "fresh",
+    }
+
+
+def test_major_ai_model_release_is_immediate():
+    article = important_article(
+        "Artificial Intelligence",
+        "OpenAI launches its new frontier model",
+    )
+    assert classify_notification(article)["decision"] == "IMMEDIATE"
+
+
+def test_major_technology_release_is_immediate():
+    article = important_article(
+        "Technology",
+        "Chipmaker releases its new processor",
+    )
+    assert classify_notification(article)["decision"] == "IMMEDIATE"
+
+
+def test_major_automation_deployment_is_immediate():
+    article = important_article(
+        "Automation",
+        "Company announces first commercial deployment of humanoid robots",
+    )
+    assert classify_notification(article)["decision"] == "IMMEDIATE"
+
+
+def test_important_astronomy_discovery_is_immediate():
+    article = important_article(
+        "Astronomy and Space",
+        "NASA confirms a new exoplanet discovery",
+    )
+    assert classify_notification(article)["decision"] == "IMMEDIATE"
+
+
+def test_ordinary_relevant_story_is_digest():
+    article = important_article(
+        "Artificial Intelligence",
+        "AI research group publishes its weekly progress update",
+    )
+    article.update(
+        importance="MEDIUM",
+        importance_score=4,
+        description="A routine status update about the team's ongoing work.",
+    )
+    assert classify_notification(article)["decision"] == "DIGEST"
+
+
+def test_irrelevant_story_is_skipped():
+    article = important_article(
+        "Artificial Intelligence",
+        "Local football club wins the weekend match",
+    )
+    assert classify_notification(article)["decision"] == "SKIP"
+
+
+def test_security_alert_keeps_its_separate_immediate_route():
+    decision = classify_notification({
+        "category": "Cybersecurity",
+        "alert_id": "incident-1",
+        "severity": "ORANGE",
+    })
+    assert decision == {
+        "decision": "IMMEDIATE",
+        "reason": "security_alert_uses_dedicated_delivery",
+        "category": "Cybersecurity",
+    }
+
+
+def test_major_cybersecurity_article_is_immediate_without_changing_alert_route():
+    article = important_article(
+        "Cybersecurity",
+        "Researchers confirm an actively exploited zero-day vulnerability",
+    )
+    decision = classify_notification(article)
+    assert decision["decision"] == "IMMEDIATE"
+
+
+def test_major_development_scores_high_for_category_specific_evidence():
+    article = important_article(
+        "Technology",
+        "Chipmaker releases its new processor",
+        source_tier=2,
+    )
+    result = score_importance(article)
+    assert result["importance"] == "HIGH"
+    assert result["major_development"] is True
 
 
 def test_important_official_development_can_rank_critical_with_body_evidence():

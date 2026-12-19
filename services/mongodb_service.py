@@ -519,6 +519,11 @@ class MongoDBService:
 
         normalized = normalize_url(article["url"])
         article_id_value = article_id(normalized)
+        immediate_decision = (
+            article.get("notification_decision") == "IMMEDIATE"
+            if "notification_decision" in article
+            else article.get("importance") in {"HIGH", "CRITICAL"}
+        )
 
         document = {
             **article,
@@ -540,7 +545,7 @@ class MongoDBService:
             "notification_status",
             (
                 "pending"
-                if article.get("importance") in {"HIGH", "CRITICAL"}
+                if immediate_decision
                 else "digest_eligible"
             ),
         )
@@ -552,7 +557,7 @@ class MongoDBService:
             "immediate_notification_status",
             (
                 "pending"
-                if article.get("importance") in {"HIGH", "CRITICAL"}
+                if immediate_decision
                 else "skipped"
             ),
         )
@@ -1165,12 +1170,38 @@ class MongoDBService:
                 {
                     "analysis_status": {"$ne": "failed"},
                 },
+                {
+                    "notification_decision": {
+                        "$ne": "SKIP",
+                    },
+                },
             ],
             "$or": [
                 {
-                    "importance": {
-                        "$in": ["HIGH", "CRITICAL"],
-                    }
+                    "$and": [
+                        {
+                            "notification_decision": "IMMEDIATE",
+                        },
+                        {
+                            "importance": {
+                                "$in": ["HIGH", "CRITICAL", "MEDIUM"],
+                            },
+                        },
+                    ],
+                },
+                {
+                    "$and": [
+                        {
+                            "notification_decision": {
+                                "$exists": False,
+                            },
+                        },
+                        {
+                            "importance": {
+                                "$in": ["HIGH", "CRITICAL"],
+                            },
+                        },
+                    ],
                 },
             ],
         }
@@ -1359,12 +1390,28 @@ class MongoDBService:
                 "$set": {
                     "delivery_status": "sending",
                     "lease_until": now + timedelta(minutes=10),
-                }
+                    "last_attempted_at": now,
+                },
+                "$inc": {"attempts": 1},
             },
             return_document=ReturnDocument.AFTER,
         )
 
         return claimed is not None
+
+    def get_notification_attempt_count(
+        self,
+        article_id_value: str,
+        notification_type: str = "immediate",
+    ) -> int:
+        notification = self.notifications.find_one(
+            {
+                "article_id": article_id_value,
+                "notification_type": notification_type,
+            },
+            {"attempts": 1},
+        )
+        return int((notification or {}).get("attempts", 0))
 
     def update_notification(
         self,
@@ -1372,13 +1419,15 @@ class MongoDBService:
         notification_type: str,
         status: str,
         message_ids=None,
+        error: str | None = None,
     ) -> None:
 
+        now = utc_now()
         update = {
             "$set": {
                 "delivery_status": status,
                 "sent_at": (
-                    utc_now()
+                    now
                     if status == "sent"
                     else None
                 ),
@@ -1388,12 +1437,17 @@ class MongoDBService:
                     if message_ids
                     else None
                 ),
-                "updated_at": utc_now(),
+                "updated_at": now,
             },
             "$unset": {
                 "lease_until": "",
             },
         }
+        if status == "failed":
+            update["$set"]["last_error"] = error
+            update["$set"]["last_failed_at"] = now
+        elif status == "sent":
+            update["$unset"]["last_error"] = ""
 
         self.notifications.update_one(
             {

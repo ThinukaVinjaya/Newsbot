@@ -2,11 +2,95 @@ from __future__ import annotations
 
 import re
 
-RELEVANT_CATEGORIES = {
-    "Artificial Intelligence",
-    "Technology",
-    "Automation",
-    "Astronomy and Space",
+CATEGORY_ALIASES = {
+    "ai": "Artificial Intelligence",
+    "artificial intelligence": "Artificial Intelligence",
+    "technology": "Technology",
+    "automation": "Automation",
+    "automation & robotics": "Automation",
+    "automation and robotics": "Automation",
+    "astronomy": "Astronomy and Space",
+    "astronomy & space": "Astronomy and Space",
+    "astronomy and space": "Astronomy and Space",
+    "cybersecurity": "Cybersecurity",
+}
+
+CATEGORY_RELEVANCE_PATTERNS = {
+    "Artificial Intelligence": re.compile(
+        r"\b(ai|artificial intelligence|machine learning|deep learning|"
+        r"neural network|language model|llm|foundation model|openai|"
+        r"deepmind|gemini|claude|gpt|hugging face)\b",
+        re.I,
+    ),
+    "Technology": re.compile(
+        r"\b(technology|software|hardware|semiconductor|chip|processor|"
+        r"operating system|cybersecurity|computer|smartphone|internet|"
+        r"quantum computing|data center|cloud platform)\b",
+        re.I,
+    ),
+    "Automation": re.compile(
+        r"\b(robot|robotics|automation|autonomous|industrial system|"
+        r"factory|ros 2|ros2|humanoid|robotic arm)\b",
+        re.I,
+    ),
+    "Astronomy and Space": re.compile(
+        r"\b(astronomy|astronomical|space|nasa|esa|jwst|telescope|"
+        r"exoplanet|planet|asteroid|lunar|moon|mars|orbit|spacecraft|"
+        r"rocket|satellite|cosmic|galaxy)\b",
+        re.I,
+    ),
+    "Cybersecurity": re.compile(
+        r"\b(cybersecurity|cyber security|vulnerability|zero[- ]day|"
+        r"ransomware|malware|security patch|data breach|"
+        r"actively exploited|security advisory|cve-\d{4}-\d+)\b",
+        re.I,
+    ),
+}
+
+CATEGORY_MAJOR_PATTERNS = {
+    "Artificial Intelligence": re.compile(
+        r"\b(frontier model|foundation model|reasoning breakthrough|"
+        r"state[- ]of[- ]the[- ]art|major model release|"
+        r"safety evaluation|ai safety|"
+        r"(?:releases?|launches?|unveils?|announces?)\s+"
+        r"(?:its\s+)?(?:new\s+)?(?:frontier\s+)?"
+        r"(?:model|gpt|gemini|claude)\b)\b",
+        re.I,
+    ),
+    "Technology": re.compile(
+        r"\b(critical vulnerability|zero[- ]day|"
+        r"quantum computing breakthrough|major software release|"
+        r"major hardware release|first commercial|"
+        r"regulatory approval|"
+        r"(?:launches?|unveils?|releases?)\s+"
+        r"(?:its\s+)?(?:new\s+)?(?:chip|processor|platform|operating system)\b)",
+        re.I,
+    ),
+    "Automation": re.compile(
+        r"\b(robotics breakthrough|autonomous system deployment|"
+        r"industrial deployment|commercial deployment|"
+        r"humanoid robot|factory deployment|"
+        r"(?:first|large[- ]scale)\s+(?:commercial\s+)?deployment)\b",
+        re.I,
+    ),
+    "Astronomy and Space": re.compile(
+        r"\b(confirmed discovery|first detection|mission success|"
+        r"mission failure|planetary defense|lunar landing|"
+        r"asteroid interception|"
+        r"(?:confirms?|discovers?|detects?)\s+"
+        r"(?:the\s+)?(?:first\s+)?(?:new\s+)?"
+        r"(?:exoplanet|planet|asteroid|galaxy|black hole)\b|"
+        r"(?:launches?|lands?)\s+(?:a\s+)?(?:major\s+)?"
+        r"(?:mission|spacecraft|lunar lander)\b)",
+        re.I,
+    ),
+    "Cybersecurity": re.compile(
+        r"\b(actively exploited|critical vulnerability|zero[- ]day|"
+        r"ransomware campaign|major data breach|"
+        r"emergency security update|security patch for|"
+        r"critical security advisory)\b",
+        re.I,
+    ),
 }
 
 NOVELTY_PATTERN = re.compile(
@@ -26,8 +110,12 @@ HIGH_IMPACT_TERMS = (
     "production availability",
 )
 
-# Immediate news is reserved for exceptional developments, not routine MEDIUM stories.
-MEDIUM_IMMEDIATE_ALERT_THRESHOLD = 9
+SUBSTANTIAL_CONTENT_MIN_LENGTH = 200
+IMMEDIATE_SCORE_THRESHOLD = 6
+
+
+def _category_name(value: object) -> str | None:
+    return CATEGORY_ALIASES.get(str(value or "").strip().casefold())
 
 
 def score_importance(article: dict) -> dict:
@@ -44,12 +132,6 @@ def score_importance(article: dict) -> dict:
         else 0
     )
 
-    impact = (
-        2
-        if any(term in text for term in HIGH_IMPACT_TERMS)
-        else 0
-    )
-
     try:
         source_tier = int(article.get("source_tier", 3))
     except (TypeError, ValueError):
@@ -58,9 +140,19 @@ def score_importance(article: dict) -> dict:
     source_tier = min(max(source_tier, 1), 4)
     source_score = max(0, 3 - source_tier)
 
-    relevance = (
+    category = _category_name(article.get("category"))
+    relevance = 2 if category in CATEGORY_MAJOR_PATTERNS else 0
+
+    major_development = bool(
+        category in CATEGORY_MAJOR_PATTERNS
+        and CATEGORY_MAJOR_PATTERNS[category].search(text)
+    )
+    impact = (
         2
-        if article.get("category") in RELEVANT_CATEGORIES
+        if (
+            major_development
+            or any(term in text for term in HIGH_IMPACT_TERMS)
+        )
         else 0
     )
 
@@ -81,7 +173,7 @@ def score_importance(article: dict) -> dict:
     substantial_content = (
         article.get("content_status")
         in {"full", "partial", "research_abstract"}
-        and len(evidence) >= 200
+        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
     )
 
     evidence_lower = evidence.lower()
@@ -111,7 +203,7 @@ def score_importance(article: dict) -> dict:
         if score >= 7 and critical_evidence
         else "HIGH"
         if (
-            score >= 7
+            score >= IMMEDIATE_SCORE_THRESHOLD
             and substantial_content
             and impact > 0
             and not research
@@ -128,6 +220,7 @@ def score_importance(article: dict) -> dict:
     return {
         "importance": level,
         "importance_score": score,
+        "major_development": major_development,
         "score_components": {
             "relevance": relevance,
             "novelty": novelty,
@@ -138,25 +231,95 @@ def score_importance(article: dict) -> dict:
     }
 
 
-def should_notify_immediately(article: dict) -> bool:
-    """
-    Decide whether an article should receive an immediate Telegram alert.
+def classify_notification(article: dict) -> dict[str, str]:
+    """Classify an analyzed article without conflating news and security alerts."""
+    category = _category_name(article.get("category"))
+    if category is None:
+        return {
+            "decision": "SKIP",
+            "reason": "unsupported_category",
+            "category": str(article.get("category") or "unknown"),
+        }
+    if category == "Cybersecurity":
+        if (
+            article.get("alert_id") or article.get("incident_id")
+        ) and str(article.get("severity") or "").upper() in {
+            "RED",
+            "ORANGE",
+            "BLUE",
+            "GREEN",
+        }:
+            return {
+                "decision": "IMMEDIATE",
+                "reason": "security_alert_uses_dedicated_delivery",
+                "category": category,
+            }
 
-    CRITICAL and HIGH always qualify.
-    MEDIUM and LOW never qualify as immediate ordinary news.
-    """
+    freshness = article.get("freshness_status")
+    if freshness and freshness != "fresh":
+        return {
+            "decision": "SKIP",
+            "reason": f"article_{freshness}",
+            "category": category,
+        }
 
-    importance = str(article.get("importance", "")).upper()
+    text = " ".join(
+        str(article.get(field) or "")
+        for field in ("title", "description", "content")
+    )
+    if not CATEGORY_RELEVANCE_PATTERNS[category].search(text):
+        return {
+            "decision": "SKIP",
+            "reason": "category_content_mismatch",
+            "category": category,
+        }
 
-    if importance in {"CRITICAL", "HIGH"}:
-        return True
-
-    if importance != "MEDIUM":
-        return False
+    try:
+        source_tier = int(article.get("source_tier", 4))
+    except (TypeError, ValueError):
+        source_tier = 4
+    content_status = article.get("content_status")
+    evidence = " ".join(
+        str(article.get(field) or "")
+        for field in ("description", "content")
+    ).strip()
+    has_sufficient_evidence = (
+        source_tier <= 2
+        and content_status in {"full", "partial", "research_abstract"}
+        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
+        and article.get("verification_status") != "INSUFFICIENT_CONTENT"
+        and article.get("source_type") != "arxiv"
+    )
 
     try:
         importance_score = int(article.get("importance_score", 0))
     except (TypeError, ValueError):
         importance_score = 0
 
-    return importance_score >= MEDIUM_IMMEDIATE_ALERT_THRESHOLD
+    importance = str(article.get("importance") or "").upper()
+    major_signal = bool(
+        CATEGORY_MAJOR_PATTERNS[category].search(text)
+        or article.get("major_development")
+    )
+    if (
+        has_sufficient_evidence
+        and major_signal
+        and importance_score >= IMMEDIATE_SCORE_THRESHOLD
+    ) or (
+        has_sufficient_evidence
+        and importance in {"HIGH", "CRITICAL"}
+    ):
+        return {
+            "decision": "IMMEDIATE",
+            "reason": "verified_high_impact_development",
+            "category": category,
+        }
+    return {
+        "decision": "DIGEST",
+        "reason": "relevant_routine_or_insufficient_impact",
+        "category": category,
+    }
+
+
+def should_notify_immediately(article: dict) -> bool:
+    return classify_notification(article)["decision"] == "IMMEDIATE"

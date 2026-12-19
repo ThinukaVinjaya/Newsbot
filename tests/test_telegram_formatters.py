@@ -11,19 +11,24 @@ def test_breaking_news_template_escapes_text_and_validates_original_link():
     messages = format_breaking_news({
         "title": "A <headline>",
         "category": "Technology",
+        "importance": "HIGH",
         "publisher": "Publisher & Co",
         "published_at": "2026-12-18T10:00:00Z",
         "english_summary": "An <important> update.",
         "why_it_matters_en": "It changes a capability.",
+        "why_it_matters_si": "එය පවතින හැකියාවක් වෙනස් කරයි.",
         "sinhala_summary": "සිංහල සාරාංශය",
         "url": "https://example.com/news?a=1&b=2",
     })
     rendered = "\n".join(messages)
     assert "NEWSBOT — IMPORTANT NEWS ALERT" in rendered
+    assert "Importance: HIGH" in rendered
+    assert "practical implications" in rendered
     assert "&lt;headline&gt;" in rendered
     assert "Publisher &amp; Co" in rendered
     assert 'href="https://example.com/news?a=1&amp;b=2"' in rendered
     assert "සිංහල සාරාංශය" in rendered
+    assert "පවතින හැකියාවක්" in rendered
     assert "<important>" not in rendered
 
 
