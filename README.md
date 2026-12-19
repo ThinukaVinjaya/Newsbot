@@ -30,7 +30,7 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Automation coverage includes Open Robotics Discourse and its robotics/ROS 2 topic feeds, The Robot Report, and Robohub. The Robot Report endpoint returned HTTP 403 during the reliability audit; it remains configured for scheduled recovery attempts, and no replacement endpoint was guessed.
 - Duplicate checks by normalized URL, content hash, and conservative title similarity.
 - Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
-- Gemini bilingual analysis with local JSON validation and explicit content/verification status.
+- Gemini bilingual analysis with detailed explanations, optional bilingual technical-term definitions, local schema validation, and explicit content/verification status. The validator verifies required Sinhala script but cannot prove translation equivalence or factual accuracy.
 - Immediate Telegram delivery for HIGH/CRITICAL stories; daily and weekly digests.
 - A MongoDB-backed article queue persists discoveries before extraction or Gemini processing, retries temporary failures with capped backoff, and recovers expired processing leases.
 - Gemini retries transient HTTP and timeout failures with exponential jitter. A MongoDB-persisted circuit breaker pauses article processing during sustained outages while leaving queued work available for later runs.
@@ -84,10 +84,6 @@ Run the unit suite without live API credentials:
 python -m pytest -q
 ```
 
-The workflow-configuration tests currently contain three assertions for older
-cron/integration-command text. The workflows are intentionally unchanged; do not
-change production schedules or commands to satisfy those stale expectations.
-
 To run a monitor through GitHub Actions without changing its schedule:
 
 ```powershell
@@ -121,11 +117,19 @@ Create an API key in Google AI Studio and set `GEMINI_API_KEY`. Configure `GEMIN
 3. Keep TLS enabled (the SRV URI does this by default), use a strong unique database password, and restrict network access where feasible.
 4. GitHub-hosted runner egress IPs can change and may require a maintained allowlist. If you choose Atlas's broad `0.0.0.0/0` network rule to make hosted runners connect, understand that it exposes the database endpoint to the internet; compensate with a dedicated least-privilege user, strong rotated credentials, and no public database permissions. Never commit the URI.
 
-MongoDB retention is enforced by the `cleanup` command and a daily GitHub Actions workflow at 03:00 UTC. Articles, queued article records, extracted content, and copied digest text are retained for 7 days; the exact retention boundary is eligible for cleanup. The `dedup_fingerprints` collection stores only URL hashes, the existing content hash, a bounded title, category, and expiry timestamp—not article bodies—and retains fingerprints for 90 days. Notifications retain the existing 30-day policy; webhook update records retain 7 days. RED/ORANGE security alerts are retained until explicitly resolved, then for 90 days; BLUE/GREEN alert history uses the 90-day alert-retention policy. The cleanup does not delete source-registry entries, bot state, or records with missing/invalid timestamps. Integration health records use the configured 30-day retention; there is no separate MongoDB system-error-log collection.
+MongoDB retention is enforced by the `cleanup` command and a daily GitHub Actions workflow at 03:00 UTC. Articles, processed queue records (from `processed_at`), permanently failed queue records (from `failed_at`), extracted content, and copied digest text are retained for 7 days; the exact retention boundary is eligible for cleanup. PENDING, RETRY, and PROCESSING queue records are never deleted based only on age; expired processing leases remain eligible for normal queue recovery. The legacy unconditional queue TTL index is removed during initialization, and surviving queue records are fingerprinted before migration completes. The `dedup_fingerprints` collection stores only URL hashes, the existing content hash, a bounded title, category, and expiry timestamp—not article bodies—and retains fingerprints for 90 days. Notifications retain the existing 30-day policy, except pending, sending, or retrying deliveries are preserved; webhook update records retain 7 days. RED/ORANGE security alerts are retained until explicitly resolved, then for 90 days; BLUE/GREEN alert history uses the 90-day alert-retention policy, with pending deliveries preserved. The cleanup does not delete source-registry entries, bot state, or records with missing/invalid timestamps. Integration health records use the configured 30-day retention; there is no separate MongoDB system-error-log collection.
 
 MongoDB TTL deletion is asynchronous. The cleanup command also deletes eligible records in small batches and reports actual deletion counts. Database statistics include logical data and allocated collection/index storage, plus per-collection document counts and largest collections. Usage warnings are emitted at 70%, 85%, and 95% of `MONGODB_STORAGE_LIMIT_MB` (default 500 MB). MongoDB providers may retain allocated storage after documents are deleted; deletion does not guarantee an immediate reduction in allocated storage or provider-reported usage.
 
 Retention settings can be overridden with `ARTICLE_RETENTION_DAYS` (7), `DEDUP_RETENTION_DAYS` (90), `RESOLVED_INCIDENT_RETENTION_DAYS` (90), `SECURITY_ALERT_RETENTION_DAYS` (90), `SOURCE_HEALTH_RETENTION_DAYS` (30), `SYSTEM_LOG_RETENTION_DAYS` (30), and `MONGODB_STORAGE_LIMIT_MB` (500). Values must be positive integers. Cleanup requires only `MONGODB_URI` and optional `MONGODB_DATABASE`; it does not require Telegram or Gemini credentials.
+
+Preview cleanup before applying it, and back up the database before any
+production cleanup. Dry-run reports eligible deletions and digest redactions
+without deleting/redacting documents or initializing indexes:
+
+```powershell
+python main.py cleanup --dry-run
+```
 
 Run cleanup locally against a test database first:
 
@@ -147,9 +151,10 @@ The workflow uses the existing `MONGODB_URI` secret and optional `MONGODB_DATABA
 
 Daily digests select articles published in the completed 24-hour window ending at 21:00 Asia/Colombo. Weekly digests select the completed seven-day window ending Sunday at 22:00 Asia/Colombo. The start is included and the end is excluded; selection uses `published_at`, not when an article happened to be collected. A manual run before its scheduled boundary sends the most recently completed window.
 
-The daily Telegram briefing includes the reporting period, counts by monitored topic,
-up to three top stories ranked by the existing importance score, remaining relevant
-stories, Sinhala summaries, and evidence-based takeaways. It links to each included
+The daily Telegram briefing includes the reporting period, counts for AI, Technology,
+Automation, Astronomy, and cybersecurity developments, up to three top stories
+ranked by the existing importance score, remaining relevant stories, bilingual
+summaries, and evidence-based takeaways. It links to each included
 article's original URL, escapes article-supplied text for Telegram HTML, and sends
 long briefings as clearly labeled messages without splitting an article section.
 Articles without usable source URLs are excluded. The `/daily` command continues to
@@ -181,7 +186,7 @@ certificate verification enabled and retries on later runs.
 The monitor persists newly discovered articles before extraction and Gemini
 processing. Failed work is retried on later scheduled runs with a five-attempt
 limit and capped exponential backoff; exhausted items remain visible as FAILED
-for 90 days. The Gemini circuit opens after two failed request operations and
+for 7 days. The Gemini circuit opens after two failed request operations and
 remains open for 15 minutes. No new environment variables are required.
 
 Cybersecurity alert policy is deliberately conservative: CISA KEV entries are
@@ -196,8 +201,9 @@ Telegram cannot guarantee exactly-once delivery if the network response is lost
 after a message was accepted.
 
 Weekly reports use the same safe, section-based Telegram delivery and ranking rules,
-with top-story context, remaining category-grouped coverage, Sinhala summaries, and
-key takeaways. Immediate article alerts use a concise "what happened / why it matters"
+with top-story context, remaining category-grouped bilingual coverage, cybersecurity
+developments, and key takeaways. Previously delivered security events are labeled in
+the weekly recap; the recap does not enqueue or redeliver alerts. Immediate article alerts use a concise "what happened / why it matters"
 layout. `/help`, `/status`, and `/latest` responses use escaped HTML templates; the
 latest-news acknowledgement is sent only after the existing GitHub workflow dispatch
 succeeds. These scheduled workflows do not provide continuous or real-time monitoring.

@@ -14,6 +14,12 @@ from utils.url_utils import article_id, normalize_url
 LOG = logging.getLogger(__name__)
 # The GitHub Actions monitor timeout is 12 minutes; retain an 8-minute crash margin.
 EXECUTION_LOCK_LEASE_SECONDS = 20 * 60
+QUEUE_CATEGORY_ORDER = (
+    "Artificial Intelligence",
+    "Technology",
+    "Automation",
+    "Astronomy and Space",
+)
 
 
 class MongoDBService:
@@ -143,30 +149,8 @@ class MongoDBService:
             )
 
     def _backfill_queue_fingerprints(self) -> None:
-        index_information = getattr(
-            self.article_queue,
-            "index_information",
-            None,
-        )
-        indexes = index_information() if index_information else {}
-        target_seconds = self.article_retention_days * 86400
-        queue_ttl = next(
-            (
-                details
-                for details in indexes.values()
-                if details.get("key") == [("queued_at", ASCENDING)]
-            ),
-            None,
-        )
-        if (
-            queue_ttl
-            and queue_ttl.get("expireAfterSeconds") == target_seconds
-        ):
-            return
-
-        cutoff = utc_now() - timedelta(days=self.dedup_retention_days)
         queued_articles = self.article_queue.find(
-            {"queued_at": {"$type": "date", "$gte": cutoff}},
+            {"queued_at": {"$type": "date"}},
             {
                 "article_id": 1,
                 "url": 1,
@@ -186,9 +170,105 @@ class MongoDBService:
             self.record_article_fingerprint(
                 article,
                 retained_from=article.get("queued_at"),
+                refresh_expiry=True,
+            )
+
+    def _remove_queue_age_ttl_index(self) -> bool:
+        index_information = getattr(
+            self.article_queue,
+            "index_information",
+            None,
+        )
+        indexes = index_information() if index_information else {}
+        removed_ttl = False
+
+        for name, details in list(indexes.items()):
+            if (
+                details.get("key") == [("queued_at", ASCENDING)]
+                and details.get("expireAfterSeconds") is not None
+            ):
+                self.article_queue.drop_index(name)
+                removed_ttl = True
+                LOG.warning(
+                    "Removed unsafe article queue TTL index name=%s; "
+                    "unfinished queue records are no longer expired by age",
+                    name,
+                )
+
+        remaining_indexes = (
+            index_information() if index_information else indexes
+        )
+        if not any(
+            details.get("key") == [("queued_at", ASCENDING)]
+            for details in remaining_indexes.values()
+        ):
+            self.article_queue.create_index(
+                [("queued_at", ASCENDING)],
+                name="queued_at_1",
+            )
+        return removed_ttl
+
+    def _ensure_partial_ttl_index(
+        self,
+        collection,
+        collection_name: str,
+        keys: list[tuple[str, int]],
+        expire_after_seconds: int,
+        partial_filter: dict,
+        name: str,
+    ) -> None:
+        index_information = getattr(collection, "index_information", None)
+        indexes = index_information() if index_information else {}
+        existing_name = name if name in indexes else None
+        if existing_name is None:
+            existing_name = next(
+                (
+                    index_name
+                    for index_name, details in indexes.items()
+                    if details.get("key") == keys
+                    and details.get("partialFilterExpression")
+                    == partial_filter
+                ),
+                None,
+            )
+
+        if existing_name is None:
+            collection.create_index(
+                keys,
+                expireAfterSeconds=expire_after_seconds,
+                partialFilterExpression=partial_filter,
+                name=name,
+            )
+            return
+
+        existing = indexes[existing_name]
+        if (
+            existing.get("key") != keys
+            or existing.get("partialFilterExpression") != partial_filter
+        ):
+            collection.drop_index(existing_name)
+            collection.create_index(
+                keys,
+                expireAfterSeconds=expire_after_seconds,
+                partialFilterExpression=partial_filter,
+                name=name,
+            )
+        elif existing.get("expireAfterSeconds") != expire_after_seconds:
+            self.db.command(
+                "collMod",
+                collection_name,
+                index={
+                    "name": existing_name,
+                    "expireAfterSeconds": expire_after_seconds,
+                },
             )
 
     def initialize(self) -> None:
+        # Remove the legacy age-based TTL before any other initialization work
+        # can leave the TTL monitor time to delete unfinished queue records.
+        queue_ttl_removed = self._remove_queue_age_ttl_index()
+        if queue_ttl_removed:
+            self._backfill_queue_fingerprints()
 
         index_information = getattr(
             self.articles,
@@ -222,7 +302,6 @@ class MongoDBService:
         )
 
         self._backfill_article_fingerprints()
-        self._backfill_queue_fingerprints()
         self._ensure_ttl_index(
             self.articles,
             "articles",
@@ -246,27 +325,25 @@ class MongoDBService:
                 ("queued_at", ASCENDING),
             ]
         )
-        self._ensure_ttl_index(
-            self.article_queue,
-            "article_queue",
-            [("queued_at", ASCENDING)],
-            self.article_retention_days * 86400,
-            "queued_at_1",
-        )
         self.article_queue.create_index(
             [("processing_lease_until", ASCENDING)]
         )
-        self.article_queue.create_index(
+        queue_retention_seconds = self.article_retention_days * 86400
+        self._ensure_partial_ttl_index(
+            self.article_queue,
+            "article_queue",
             [("processed_at", ASCENDING)],
-            expireAfterSeconds=30 * 86400,
-            partialFilterExpression={"processing_status": "PROCESSED"},
-            name="processed_queue_ttl",
+            queue_retention_seconds,
+            {"processing_status": "PROCESSED"},
+            "processed_queue_ttl",
         )
-        self.article_queue.create_index(
+        self._ensure_partial_ttl_index(
+            self.article_queue,
+            "article_queue",
             [("failed_at", ASCENDING)],
-            expireAfterSeconds=90 * 86400,
-            partialFilterExpression={"processing_status": "FAILED"},
-            name="failed_queue_ttl",
+            queue_retention_seconds,
+            {"processing_status": "FAILED"},
+            "failed_queue_ttl",
         )
 
         self.notifications.create_index(
@@ -587,6 +664,7 @@ class MongoDBService:
         now: datetime | None = None,
         lease_seconds: int = 900,
         max_attempts: int = 5,
+        category_start: int = 0,
     ) -> list[dict]:
         if limit < 1:
             return []
@@ -624,21 +702,52 @@ class MongoDBService:
                 },
             ]
         }
+        category_start %= len(QUEUE_CATEGORY_ORDER)
+        category_order = (
+            QUEUE_CATEGORY_ORDER[category_start:]
+            + QUEUE_CATEGORY_ORDER[:category_start]
+        )
+        claim_update = {
+            "$set": {
+                "processing_status": "PROCESSING",
+                "processing_lease_until": now
+                + timedelta(seconds=lease_seconds),
+                "processing_started_at": now,
+            },
+            "$inc": {"processing_attempts": 1},
+        }
         for _ in range(limit):
-            article = self.article_queue.find_one_and_update(
-                eligible,
-                {
-                    "$set": {
-                        "processing_status": "PROCESSING",
-                        "processing_lease_until": now
-                        + timedelta(seconds=lease_seconds),
-                        "processing_started_at": now,
+            article = None
+            for category in category_order:
+                article = self.article_queue.find_one_and_update(
+                    {**eligible, "category": category},
+                    claim_update,
+                    sort=[("queued_at", ASCENDING)],
+                    return_document=ReturnDocument.AFTER,
+                )
+                if article is not None:
+                    break
+            if article is None:
+                article = self.article_queue.find_one_and_update(
+                    {
+                        "$and": [
+                            eligible,
+                            {
+                                "$or": [
+                                    {"category": {"$exists": False}},
+                                    {
+                                        "category": {
+                                            "$nin": list(QUEUE_CATEGORY_ORDER)
+                                        }
+                                    },
+                                ]
+                            },
+                        ]
                     },
-                    "$inc": {"processing_attempts": 1},
-                },
-                sort=[("queued_at", ASCENDING)],
-                return_document=ReturnDocument.AFTER,
-            )
+                    claim_update,
+                    sort=[("queued_at", ASCENDING)],
+                    return_document=ReturnDocument.AFTER,
+                )
             if article is None:
                 break
             self.record_article_fingerprint(

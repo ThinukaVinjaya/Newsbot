@@ -152,6 +152,32 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         240,
         "The collected analysis does not state why this story matters.",
     )
+    detailed = _plain(
+        article.get("detailed_explanation_en"),
+        260,
+        "",
+    )
+    term_lines = []
+    term_html_lines = []
+    technical_terms = article.get("technical_terms")
+    if isinstance(technical_terms, list):
+        for item in technical_terms[:2]:
+            if not isinstance(item, dict):
+                continue
+            term = _plain(item.get("term"), 60, "")
+            definition_en = _plain(item.get("definition_en"), 100, "")
+            definition_si = _plain(item.get("definition_si"), 100, "")
+            if not term or not definition_en or not definition_si:
+                continue
+            term_lines.append(
+                f"• {term}: {definition_en} / {definition_si}"
+            )
+            term_html_lines.append(
+                "• "
+                f"{_escaped(item.get('term'), 60, 80, '')}: "
+                f"{_escaped(item.get('definition_en'), 100, 160, '')} / "
+                f"{_escaped(item.get('definition_si'), 100, 160, '')}"
+            )
     escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
     escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
@@ -168,6 +194,32 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         450,
         "The collected analysis does not state why this story matters.",
     )
+    escaped_detailed = _escaped(
+        article.get("detailed_explanation_en"),
+        260,
+        440,
+        "",
+    )
+    detailed_html = (
+        f"\n\n📖 <b>Details:</b>\n{escaped_detailed}"
+        if detailed
+        else ""
+    )
+    detailed_plain = (
+        f"\n\n📖 Details:\n{detailed}"
+        if detailed
+        else ""
+    )
+    terms_html = (
+        "\n\n🔎 <b>Technical terms:</b>\n" + "\n".join(term_html_lines)
+        if term_html_lines
+        else ""
+    )
+    terms_plain = (
+        "\n\n🔎 Technical terms:\n" + "\n".join(term_lines)
+        if term_lines
+        else ""
+    )
     previously_alerted = (
         article.get("immediate_notification_status") == "sent"
         or article.get("notification_status") == "sent"
@@ -180,6 +232,8 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         f"📰 <b>Source:</b> {escaped_source}{escape_telegram_html(alert_label)}\n\n"
         f"📝 <b>Summary:</b>\n{escaped_summary}\n\n"
         f"💡 <b>Why it matters:</b>\n{escaped_impact}\n\n"
+        f"{detailed_html}"
+        f"{terms_html}\n\n"
         f'🔗 <a href="{escaped_url}">Read original article</a>'
     )
     plain = (
@@ -188,6 +242,8 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         f"📰 Source: {source}{alert_label_plain}\n\n"
         f"📝 Summary:\n{summary}\n\n"
         f"💡 Why it matters:\n{impact}\n\n"
+        f"{detailed_plain}"
+        f"{terms_plain}\n\n"
         f"🔗 Read original article: {source_url}"
     )
     return html, plain
@@ -202,6 +258,11 @@ def _more_news_block(article: dict) -> tuple[str, str]:
         220,
         "A summary is not available in the collected analysis.",
     )
+    sinhala = _plain(
+        article.get("sinhala_summary"),
+        220,
+        "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.",
+    )
     escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
     escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
@@ -211,16 +272,24 @@ def _more_news_block(article: dict) -> tuple[str, str]:
         450,
         "A summary is not available in the collected analysis.",
     )
+    escaped_sinhala = _escaped(
+        article.get("sinhala_summary"),
+        220,
+        450,
+        "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.",
+    )
     html = (
         f"• <b>{escaped_title}</b>\n"
         f"<i>Category: {escaped_category}</i>\n"
         f"{escaped_summary}\n"
+        f"<i>සිංහල:</i> {escaped_sinhala}\n"
         f'<a href="{escaped_url}">🔗 Read article</a>'
     )
     plain = (
         f"• {title}\n"
         f"Category: {category}\n"
         f"{summary}\n"
+        f"සිංහල: {sinhala}\n"
         f"🔗 {source_url}"
     )
     return html, plain
@@ -262,6 +331,7 @@ def format_daily_digest(
         period_start = period_start.replace(tzinfo=timezone.utc)
     if period_end.tzinfo is None:
         period_end = period_end.replace(tzinfo=timezone.utc)
+    security_events = security_events or []
 
     selected = _select_articles(
         articles,
@@ -272,7 +342,6 @@ def format_daily_digest(
     if not selected:
         local_start = period_start.astimezone(COLOMBO)
         local_end = period_end.astimezone(COLOMBO)
-        security_events = security_events or []
         security_lines = [
             "🛡️ Important cybersecurity developments:",
         ]
@@ -290,7 +359,8 @@ def format_daily_digest(
             "Artificial Intelligence: 0\n"
             "Technology: 0\n"
             "Automation: 0\n"
-            "Astronomy and Space: 0\n\n"
+            "Astronomy and Space: 0\n"
+            f"Cybersecurity developments: {len(security_events)}\n\n"
             "No new relevant articles were found during this reporting period.\n\n"
             + "\n".join(security_lines)
             + "\n\n"
@@ -303,7 +373,8 @@ def format_daily_digest(
             "<b>📊 OVERVIEW</b>\n"
             "Total analysed news: 0\n"
             "Artificial Intelligence: 0\nTechnology: 0\n"
-            "Automation: 0\nAstronomy and Space: 0\n\n"
+            "Automation: 0\nAstronomy and Space: 0\n"
+            f"Cybersecurity developments: {len(security_events)}\n\n"
             "No new relevant articles were found during this reporting period.\n\n"
             "<b>🛡️ CYBERSECURITY</b>\n"
             + (
@@ -339,7 +410,8 @@ def format_daily_digest(
         f"Artificial Intelligence: {categories['Artificial Intelligence']}\n"
         f"Technology: {categories['Technology']}\n"
         f"Automation: {categories['Automation']}\n"
-        f"Astronomy and Space: {categories['Astronomy and Space']}\n\n"
+        f"Astronomy and Space: {categories['Astronomy and Space']}\n"
+        f"Cybersecurity developments: {len(security_events)}\n\n"
         "<b>🔥 TOP STORIES</b>"
     )
     header_text = (
@@ -353,7 +425,8 @@ def format_daily_digest(
         f"Artificial Intelligence: {categories['Artificial Intelligence']}\n"
         f"Technology: {categories['Technology']}\n"
         f"Automation: {categories['Automation']}\n"
-        f"Astronomy and Space: {categories['Astronomy and Space']}\n\n"
+        f"Astronomy and Space: {categories['Astronomy and Space']}\n"
+        f"Cybersecurity developments: {len(security_events)}\n\n"
         "🔥 TOP STORIES"
     )
     top_articles = selected[:TOP_STORY_LIMIT]
@@ -386,13 +459,30 @@ def format_daily_digest(
     html_blocks.append(
         "<b>🇱🇰 සිංහල සාරාංශය</b>\n\n"
         + "\n\n".join(
-            _escaped(article.get("sinhala_summary"), 360, 700, "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.")
+            (
+                _escaped(
+                    article.get("sinhala_summary"),
+                    360,
+                    700,
+                    "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.",
+                )
+                + (
+                    "\n\nවිස්තරය: "
+                    + _escaped(
+                        article.get("detailed_explanation_si"),
+                        360,
+                        700,
+                        "",
+                    )
+                    if article.get("detailed_explanation_si")
+                    else ""
+                )
+            )
             for article in top_articles
         )
     )
     text_blocks.append("🇱🇰 සිංහල සාරාංශය\n\n" + "\n\n".join(sinhala_lines))
 
-    security_events = security_events or []
     ranked_security = sorted(
         [
             event for event in security_events

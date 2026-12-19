@@ -36,7 +36,7 @@ class FakeDatabase:
     def get_state(self, key, default=None):
         return self.state.get(key, default)
 
-    def claim_queued_articles(self, _limit):
+    def claim_queued_articles(self, _limit, **_kwargs):
         queued, self.queued_articles = self.queued_articles, []
         return queued
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from utils.telegram_utils import (
@@ -64,27 +64,62 @@ def format_weekly_digest(
     articles: list[dict],
     period_start: datetime,
     period_end: datetime,
+    *,
+    security_events: list[dict] | None = None,
 ) -> WeeklyDigest:
     selected = _select(articles)
-    if not selected:
+    security_events = security_events or []
+    ranked_security = sorted(
+        security_events,
+        key=lambda event: (
+            {"GREEN": 1, "BLUE": 2, "ORANGE": 3, "RED": 4}.get(
+                str(event.get("severity") or "").upper(),
+                0,
+            ),
+            str(event.get("created_at") or ""),
+        ),
+        reverse=True,
+    )[:8]
+    if not selected and not ranked_security:
         text = "📰 WEEKLY NEWS DIGEST\n\nNo qualifying new stories in this period."
         return WeeklyDigest(text=text, messages=[escape_telegram_html(text)], articles=[])
 
+    if period_start.tzinfo is None:
+        period_start = period_start.replace(tzinfo=timezone.utc)
+    if period_end.tzinfo is None:
+        period_end = period_end.replace(tzinfo=timezone.utc)
     start = period_start.astimezone(COLOMBO)
     end = period_end.astimezone(COLOMBO)
+    category_counts = {
+        category: sum(article.get("category") == category for article in selected)
+        for category in CATEGORIES
+    }
     plain_blocks = [
         "📰 NEWSBOT — WEEKLY INTELLIGENCE REPORT\n\n"
         f"Reporting period: {start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}\n"
-        f"Relevant articles: {len(selected)}\n\n"
+        f"Relevant articles: {len(selected)}\n"
+        + "\n".join(
+            f"{category}: {category_counts[category]}"
+            for category in CATEGORIES
+        )
+        + f"\nCybersecurity developments: {len(ranked_security)}\n\n"
         "Overall highlights"
     ]
     html_blocks = [
         "<b>📰 NEWSBOT — WEEKLY INTELLIGENCE REPORT</b>\n\n"
         f"<i>Reporting period: {start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}</i>\n"
-        f"Relevant articles: {len(selected)}\n\n"
+        f"Relevant articles: {len(selected)}\n"
+        + "\n".join(
+            f"{escape_telegram_html(category)}: {category_counts[category]}"
+            for category in CATEGORIES
+        )
+        + f"\nCybersecurity developments: {len(ranked_security)}\n\n"
         "<b>Overall highlights</b>"
     ]
     top_stories = selected[:3]
+    if not top_stories:
+        plain_blocks.append("No qualifying news articles were found.")
+        html_blocks.append("No qualifying news articles were found.")
     for number, article in enumerate(top_stories, 1):
         title = _value(article, "title", 150, "Headline unavailable")
         category = _value(article, "category", 80, "Category unavailable")
@@ -107,18 +142,78 @@ def format_weekly_digest(
             300,
             "සිංහල සාරාංශයක් ලබාගත නොහැක.",
         )
+        detailed = _value(
+            article,
+            "detailed_explanation_en",
+            260,
+            "",
+        )
+        detailed_si = _value(
+            article,
+            "detailed_explanation_si",
+            260,
+            "",
+        )
+        term_lines = []
+        term_html_lines = []
+        technical_terms = article.get("technical_terms")
+        if isinstance(technical_terms, list):
+            for item in technical_terms[:2]:
+                if not isinstance(item, dict):
+                    continue
+                term = _value(item, "term", 60, "")
+                definition_en = _value(item, "definition_en", 100, "")
+                definition_si = _value(item, "definition_si", 100, "")
+                if not term or not definition_en or not definition_si:
+                    continue
+                term_lines.append(
+                    f"• {term}: {definition_en} / {definition_si}"
+                )
+                term_html_lines.append(
+                    f"• {escape_telegram_html(term)}: "
+                    f"{escape_telegram_html(definition_en)} / "
+                    f"{escape_telegram_html(definition_si)}"
+                )
         url = str(article.get("original_url") or article.get("url") or "").strip()
+        detailed_text = f"\nDetailed explanation: {detailed}" if detailed else ""
+        detailed_si_text = (
+            f"\nවිස්තරය: {detailed_si}" if detailed_si else ""
+        )
+        terms_text = (
+            "\nTechnical terms:\n" + "\n".join(term_lines)
+            if term_lines
+            else ""
+        )
+        detailed_html = (
+            f"\n<b>Detailed explanation:</b> "
+            f"{escape_telegram_html(detailed)}"
+            if detailed
+            else ""
+        )
+        detailed_si_html = (
+            f"\n<b>විස්තරය:</b> {escape_telegram_html(detailed_si)}"
+            if detailed_si
+            else ""
+        )
+        terms_html = (
+            "\n<b>Technical terms:</b>\n" + "\n".join(term_html_lines)
+            if term_html_lines
+            else ""
+        )
         plain_blocks.append(
             f"{number}. {title}\nCategory: {category} | Source: {publisher}\n"
-            f"{summary}\nWhy it matters: {why}\nOriginal article: {url}"
-            f"\nSinhala explanation: {sinhala}"
+            f"{summary}\nWhy it matters: {why}{detailed_text}"
+            f"{terms_text}\nOriginal article: {url}"
+            f"\nSinhala explanation: {sinhala}{detailed_si_text}"
         )
         html_blocks.append(
             f"<b>{number}. {escape_telegram_html(title)}</b>\n"
             f"<i>{escape_telegram_html(category)} · {escape_telegram_html(publisher)}</i>\n"
             f"{escape_telegram_html(summary)}\n"
             f"<b>Why it matters:</b> {escape_telegram_html(why)}\n"
-            f"<b>සිංහල සාරාංශය:</b> {escape_telegram_html(sinhala)}\n"
+            f"{detailed_html}{terms_html}\n"
+            f"<b>සිංහල සාරාංශය:</b> {escape_telegram_html(sinhala)}"
+            f"{detailed_si_html}\n"
             f'<a href="{validated_telegram_url(url)}">Read original article</a>'
         )
 
@@ -140,12 +235,91 @@ def format_weekly_digest(
                 200,
                 "A summary is not available in the collected analysis.",
             )
+            sinhala = _value(
+                article,
+                "sinhala_summary",
+                200,
+                "සිංහල සාරාංශයක් ලබාගත නොහැක.",
+            )
             url = str(article.get("original_url") or article.get("url") or "").strip()
-            plain_blocks[-1] += f"\n• {title} — {summary} ({url})"
+            plain_blocks[-1] += (
+                f"\n• {title} — {summary}\n"
+                f"සිංහල: {sinhala} ({url})"
+            )
             html_blocks.append(
                 f"• <b>{escape_telegram_html(title)}</b>\n"
                 f"{escape_telegram_html(summary)}\n"
+                f"<i>සිංහල: {escape_telegram_html(sinhala)}</i>\n"
                 f'<a href="{validated_telegram_url(url)}">Read article</a>'
+            )
+
+    if ranked_security:
+        plain_blocks.append("CYBERSECURITY DEVELOPMENTS")
+        html_blocks.append("<b>CYBERSECURITY DEVELOPMENTS</b>")
+        for event in ranked_security:
+            severity = str(event.get("severity") or "BLUE").upper()
+            threat = _value(event, "threat", 180, "Security development")
+            explanation_en = _value(
+                event,
+                "english_explanation",
+                240,
+                _value(event, "why_it_matters", 240, ""),
+            )
+            explanation_si = _value(
+                event,
+                "sinhala_explanation",
+                240,
+                "සිංහල ආරක්ෂක පැහැදිලි කිරීමක් ලබාගත නොහැක.",
+            )
+            actions_en = _value(
+                event,
+                "english_actions",
+                200,
+                "Check the linked official advisory for defensive guidance.",
+            )
+            actions_si = _value(
+                event,
+                "sinhala_actions",
+                200,
+                "නිල ආරක්ෂක උපදේශනය පරීක්ෂා කරන්න.",
+            )
+            previously_alerted = event.get("delivery_status") == "SENT"
+            alerted_label = " · Previously alerted" if previously_alerted else ""
+            sources = event.get("sources")
+            source_url = ""
+            if isinstance(sources, list):
+                source_url = next(
+                    (
+                        str(source.get("url") or "")
+                        for source in sources
+                        if isinstance(source, dict)
+                        and is_usable_source_url(source.get("url"))
+                    ),
+                    "",
+                )
+            source_line = f"\nOfficial source: {source_url}" if source_url else ""
+            source_link = (
+                f'\n<a href="{validated_telegram_url(source_url)}">'
+                "Open official advisory</a>"
+                if source_url
+                else ""
+            )
+            plain_blocks.append(
+                f"{severity} — {threat}{alerted_label}\n"
+                f"{explanation_en}\nDefensive action: {actions_en}\n"
+                f"සිංහල: {explanation_si}\n"
+                f"ආරක්ෂක ක්‍රියාමාර්ග: {actions_si}{source_line}"
+            )
+            html_blocks.append(
+                f"<b>{escape_telegram_html(severity)} — "
+                f"{escape_telegram_html(threat)}"
+                f"{escape_telegram_html(alerted_label)}</b>\n"
+                f"{escape_telegram_html(explanation_en)}\n"
+                f"<b>Defensive action:</b> {escape_telegram_html(actions_en)}\n"
+                f"<i>සිංහල: {escape_telegram_html(explanation_si)}\n"
+                f"ආරක්ෂක ක්‍රියාමාර්ග: "
+                f"{escape_telegram_html(actions_si)}</i>"
+                f"{source_link}"
             )
 
     takeaways = []

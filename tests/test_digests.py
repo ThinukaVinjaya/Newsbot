@@ -56,7 +56,7 @@ def test_weekly_digest_formats_html_and_splits_without_duplicate_stories():
             "importance_score": index,
             "publisher": "Source",
             "english_summary": "A verified summary. " * 20,
-            "sinhala_summary": "සිංහල සාරාංශය",
+            "sinhala_summary": f"සිංහල සාරාංශය {index}",
             "why_it_matters_en": "A supported impact.",
             "url": f"https://example.com/story-{index}",
         }
@@ -70,6 +70,37 @@ def test_weekly_digest_formats_html_and_splits_without_duplicate_stories():
     assert "සිංහල සාරාංශය" in "\n".join(digest.messages)
     assert len(digest.articles) == 20
     assert all(f"Weekly story {index}" in digest.text for index in range(20))
+    assert "සිංහල සාරාංශය 16" in digest.text
+
+
+def test_weekly_digest_includes_cybersecurity_developments_and_bilingual_actions():
+    from reports.weekly_digest_formatter import format_weekly_digest
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = start + timedelta(days=7)
+    digest = format_weekly_digest(
+        [],
+        start,
+        end,
+        security_events=[{
+            "severity": "RED",
+            "threat": "Verified security development",
+            "english_explanation": "An official source reported an active issue.",
+            "sinhala_explanation": "නිල මූලාශ්‍රයක් සක්‍රීය ගැටලුවක් වාර්තා කළේය.",
+            "english_actions": "Check the vendor advisory and apply its patch.",
+            "sinhala_actions": "වෙළෙන්දාගේ උපදේශනය පරීක්ෂා කර patch එක යොදන්න.",
+            "delivery_status": "SENT",
+            "sources": [{
+                "url": "https://security.example.com/advisory",
+            }],
+        }],
+    )
+
+    assert "Cybersecurity developments: 1" in digest.text
+    assert "CYBERSECURITY DEVELOPMENTS" in digest.text
+    assert "Previously alerted" in digest.text
+    assert "නිල මූලාශ්‍රයක් සක්‍රීය ගැටලුවක් වාර්තා කළේය." in digest.text
+    assert "https://security.example.com/advisory" in digest.text
 
 
 def test_digest_rejects_unknown_period():

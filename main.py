@@ -34,7 +34,7 @@ from services.importance_service import (
     score_importance,
     should_notify_immediately,
 )
-from services.mongodb_service import MongoDBService
+from services.mongodb_service import MongoDBService, QUEUE_CATEGORY_ORDER
 from services.mongodb_cleanup_service import MongoDBCleanupService
 from services.source_health_service import collect_all, source_health_status
 from services.security_monitor_service import SecurityMonitorService
@@ -1276,11 +1276,31 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         circuit_checker = getattr(db, "is_gemini_circuit_open", None)
         circuit_open = bool(circuit_checker and circuit_checker())
+        try:
+            category_start = int(
+                db.get_state("article_queue_category_cursor", 0)
+            ) % len(QUEUE_CATEGORY_ORDER)
+        except (TypeError, ValueError):
+            category_start = 0
         queue_items = (
             []
             if circuit_open
-            else db.claim_queued_articles(settings.max_articles_per_run)
+            else db.claim_queued_articles(
+                settings.max_articles_per_run,
+                category_start=category_start,
+            )
         )
+        if queue_items:
+            last_category = queue_items[-1].get("category")
+            next_category_start = (
+                (QUEUE_CATEGORY_ORDER.index(last_category) + 1)
+                if last_category in QUEUE_CATEGORY_ORDER
+                else (category_start + 1) % len(QUEUE_CATEGORY_ORDER)
+            )
+            db.set_state(
+                "article_queue_category_cursor",
+                next_category_start,
+            )
         if circuit_open:
             LOG.warning("Gemini circuit is open; queued articles remain pending")
         processing_info = {
@@ -1743,6 +1763,15 @@ def run_digest(
                 eligible,
                 window_start,
                 window_end,
+                security_events=(
+                    db.get_security_alerts_for_period(
+                        window_start,
+                        window_end,
+                        limit=100,
+                    )
+                    if hasattr(db, "get_security_alerts_for_period")
+                    else []
+                ),
             )
             text = weekly_digest.text
             digest_articles = weekly_digest.articles
@@ -1826,7 +1855,11 @@ def run_digest(
 # APPLICATION ENTRY POINT
 # --------------------------------------------------
 
-def run_cleanup(settings: Settings) -> dict:
+def run_cleanup(
+    settings: Settings,
+    *,
+    dry_run: bool = False,
+) -> dict:
     db = MongoDBService(
         settings.mongodb_uri,
         settings.mongodb_database,
@@ -1834,8 +1867,9 @@ def run_cleanup(settings: Settings) -> dict:
         dedup_retention_days=settings.dedup_retention_days,
     )
     try:
-        db.initialize()
-        return MongoDBCleanupService(db, settings).run()
+        if not dry_run:
+            db.initialize()
+        return MongoDBCleanupService(db, settings).run(dry_run=dry_run)
     finally:
         db.close()
 
@@ -1859,6 +1893,11 @@ def main() -> None:
         nargs="?",
         default="monitor",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report cleanup candidates without deleting or redacting data",
+    )
 
     args = parser.parse_args()
 
@@ -1868,7 +1907,7 @@ def main() -> None:
     )
 
     if args.task == "cleanup":
-        report = run_cleanup(settings)
+        report = run_cleanup(settings, dry_run=args.dry_run)
         LOG.info(
             "MongoDB cleanup report: %s",
             json.dumps(report, sort_keys=True),
@@ -1879,10 +1918,24 @@ def main() -> None:
                 summary.write(
                     "# MongoDB retention cleanup\n\n"
                     f"- Status: {'success' if report['success'] else 'failed'}\n"
+                    f"- Mode: {'dry run' if report.get('dry_run') else 'apply'}\n"
                     f"- Deleted documents: {report['deleted_documents']}\n"
                     f"- Expired articles found: {report['expired_articles']}\n"
                     f"- Execution time: {report['execution_seconds']:.2f}s\n"
                 )
+                if report.get("dry_run"):
+                    summary.write(
+                        f"- Documents that would be deleted: "
+                        f"{report.get('would_delete_documents', 0)}\n"
+                        f"- Digest copies that would be redacted: "
+                        f"{report.get('would_scrub_digests', 0)}\n"
+                    )
+                else:
+                    summary.write(
+                        f"- Digest copies redacted: "
+                        f"{report.get('digest_documents_scrubbed', 0)}\n"
+                    )
+                summary.write("\n")
                 storage = report.get("storage_after", {})
                 if storage.get("available"):
                     summary.write(

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import random
+import re
 import time
 from typing import Any
 
@@ -28,9 +29,12 @@ REQUIRED_FIELDS = {
     "importance",
     "english_summary",
     "sinhala_summary",
+    "detailed_explanation_en",
+    "detailed_explanation_si",
     "why_it_matters_en",
     "why_it_matters_si",
     "key_details",
+    "technical_terms",
     "limitations_en",
     "limitations_si",
     "verification_status",
@@ -48,6 +52,8 @@ VALID_VERIFICATION = {
     "INSUFFICIENT_CONTENT",
 }
 
+SINHALA_SCRIPT = re.compile(r"[\u0D80-\u0DFF]")
+
 RESPONSE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -59,11 +65,25 @@ RESPONSE_SCHEMA = {
         },
         "english_summary": {"type": "STRING"},
         "sinhala_summary": {"type": "STRING"},
+        "detailed_explanation_en": {"type": "STRING"},
+        "detailed_explanation_si": {"type": "STRING"},
         "why_it_matters_en": {"type": "STRING"},
         "why_it_matters_si": {"type": "STRING"},
         "key_details": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
+        },
+        "technical_terms": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "term": {"type": "STRING"},
+                    "definition_en": {"type": "STRING"},
+                    "definition_si": {"type": "STRING"},
+                },
+                "required": ["term", "definition_en", "definition_si"],
+            },
         },
         "limitations_en": {"type": "STRING"},
         "limitations_si": {"type": "STRING"},
@@ -99,9 +119,22 @@ def validate_analysis(data: Any) -> dict:
         )
 
     for field in REQUIRED_FIELDS - {"key_details", "claims"}:
+        if field == "technical_terms":
+            continue
         if not isinstance(data[field], str) or not data[field].strip():
             raise ValueError(
                 f"Gemini field {field} must be a non-empty string"
+            )
+
+    for field in (
+        "sinhala_summary",
+        "detailed_explanation_si",
+        "why_it_matters_si",
+        "limitations_si",
+    ):
+        if not SINHALA_SCRIPT.search(data[field]):
+            raise ValueError(
+                f"Gemini field {field} must contain Sinhala script"
             )
 
     if data["importance"] not in VALID_IMPORTANCE:
@@ -115,6 +148,23 @@ def validate_analysis(data: Any) -> dict:
         or not all(isinstance(item, str) for item in data["key_details"])
     ):
         raise ValueError("key_details must be a list of strings")
+
+    if not isinstance(data["technical_terms"], list):
+        raise ValueError("technical_terms must be a list")
+    if not all(
+        isinstance(term, dict)
+        and isinstance(term.get("term"), str)
+        and term["term"].strip()
+        and isinstance(term.get("definition_en"), str)
+        and term["definition_en"].strip()
+        and isinstance(term.get("definition_si"), str)
+        and term["definition_si"].strip()
+        and SINHALA_SCRIPT.search(term["definition_si"])
+        for term in data["technical_terms"]
+    ):
+        raise ValueError(
+            "each technical term needs English and Sinhala definitions"
+        )
 
     if not isinstance(data["claims"], list):
         raise ValueError("claims must be a list")
@@ -414,12 +464,18 @@ imply you read the full article. Make the English and Sinhala summaries, explana
 limitations factually equivalent. Do not invent dates, figures, quotations, capabilities, or URLs.
 Keep each English summary to 1–2 concise, informative sentences and do not repeat the headline.
 Write the Sinhala summary naturally in Sinhala, with English technical terms only where appropriate,
-and keep it factually equivalent to the English summary. Keep each "why it matters" explanation to
-one short sentence in simple language. Include only facts supported by the supplied source material;
+and keep it factually equivalent to the English summary. Provide a clear, detailed explanation in
+both languages that explains the reported development, its supported context, and relevant
+uncertainty without adding claims. Keep each "why it matters" explanation to one short sentence in
+simple language. Include up to five technical terms only when needed; give concise general
+definitions in both languages and do not present those definitions as claims from the source.
+Return an empty technical_terms array when no definitions are useful. Include only facts supported by the supplied source material;
 do not speculate or add citations, statistics, sources, or links that are not present in it.
 Return ONLY a JSON object with these exact fields:
-title, category, importance, english_summary, sinhala_summary, why_it_matters_en,
-why_it_matters_si, key_details (array of strings), limitations_en, limitations_si,
+title, category, importance, english_summary, sinhala_summary,
+detailed_explanation_en, detailed_explanation_si, why_it_matters_en,
+why_it_matters_si, key_details (array of strings), technical_terms (array of
+objects with term, definition_en, definition_si), limitations_en, limitations_si,
 verification_status, claims (array of objects with claim and evidence strings).
 English and Sinhala must convey equivalent facts. Keep technical terms in English where natural.
 Do not include or change the source URL.

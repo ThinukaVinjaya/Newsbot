@@ -54,7 +54,12 @@ class MongoDBCleanupService:
             if not identifiers:
                 break
             result = collection.delete_many(
-                {"_id": {"$in": identifiers}}
+                {
+                    "$and": [
+                        query,
+                        {"_id": {"$in": identifiers}},
+                    ]
+                }
             )
             deleted_in_batch = result.deleted_count
             deleted += deleted_in_batch
@@ -72,13 +77,21 @@ class MongoDBCleanupService:
         projection: dict | None = None,
         before_delete=None,
         count_expired_articles: bool = False,
+        dry_run: bool = False,
     ) -> tuple[int, int]:
         try:
-            expired_count = (
+            eligible_count = (
                 collection.count_documents(query)
-                if count_expired_articles
+                if dry_run or count_expired_articles
                 else 0
             )
+            if dry_run:
+                LOG.info(
+                    "MongoDB cleanup %s dry run: would delete %d",
+                    name,
+                    eligible_count,
+                )
+                return 0, eligible_count
             deleted = self._delete_in_batches(
                 collection,
                 query,
@@ -86,7 +99,7 @@ class MongoDBCleanupService:
                 before_delete=before_delete,
             )
             LOG.info("MongoDB cleanup %s: deleted %d", name, deleted)
-            return deleted, expired_count
+            return deleted, eligible_count
         except Exception as exc:
             self._record_error(errors, name, exc)
             return 0, 0
@@ -95,6 +108,8 @@ class MongoDBCleanupService:
         self,
         cutoff: datetime,
         errors: list[str],
+        *,
+        dry_run: bool = False,
     ) -> int:
         scrubbed = 0
         for digest_type in ("daily", "weekly"):
@@ -107,6 +122,16 @@ class MongoDBCleanupService:
                 ],
             }
             try:
+                if dry_run:
+                    count = self.db["digests"].count_documents(query)
+                    LOG.info(
+                        "MongoDB cleanup %s digest dry run: "
+                        "would redact %d",
+                        digest_type,
+                        count,
+                    )
+                    scrubbed += count
+                    continue
                 while True:
                     cursor = self.db["digests"].find(
                         query,
@@ -206,7 +231,12 @@ class MongoDBCleanupService:
                 LOG.warning(message)
         return warnings
 
-    def run(self, now: datetime | None = None) -> dict:
+    def run(
+        self,
+        now: datetime | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> dict:
         started = time.perf_counter()
         now = now or utc_now()
         if now.tzinfo is None:
@@ -221,6 +251,9 @@ class MongoDBCleanupService:
             "security_alerts": 0,
             "sources_integration_health": 0,
             "telegram_webhook_updates": 0,
+        }
+        would_delete_by_collection = {
+            name: 0 for name in deleted_by_collection
         }
         expired_articles = 0
         digest_documents_scrubbed = 0
@@ -239,6 +272,8 @@ class MongoDBCleanupService:
                 {},
                 {},
                 [],
+                dry_run=dry_run,
+                would_delete_by_collection=would_delete_by_collection,
             )
 
         storage_before = self._storage_snapshot()
@@ -256,7 +291,7 @@ class MongoDBCleanupService:
                 retained_from=timestamp,
             )
 
-        articles_deleted, expired_articles = self._run_delete(
+        articles_deleted, article_count = self._run_delete(
             "articles",
             self.db["articles"],
             {
@@ -280,17 +315,32 @@ class MongoDBCleanupService:
             },
             before_delete=persist_article_fingerprint,
             count_expired_articles=True,
+            dry_run=dry_run,
         )
+        expired_articles = article_count
         deleted_by_collection["articles"] = articles_deleted
+        would_delete_by_collection["articles"] = article_count
 
-        queue_deleted, _ = self._run_delete(
+        queue_deleted, queue_count = self._run_delete(
             "article queue",
             self.db["article_queue"],
             {
-                "queued_at": {
-                    "$type": "date",
-                    "$lte": article_cutoff,
-                }
+                "$or": [
+                    {
+                        "processing_status": "PROCESSED",
+                        "processed_at": {
+                            "$type": "date",
+                            "$lte": article_cutoff,
+                        },
+                    },
+                    {
+                        "processing_status": "FAILED",
+                        "failed_at": {
+                            "$type": "date",
+                            "$lte": article_cutoff,
+                        },
+                    },
+                ],
             },
             errors,
             projection={
@@ -304,12 +354,17 @@ class MongoDBCleanupService:
                 "title": 1,
                 "category": 1,
                 "queued_at": 1,
+                "processing_status": 1,
+                "processed_at": 1,
+                "failed_at": 1,
             },
             before_delete=persist_article_fingerprint,
+            dry_run=dry_run,
         )
         deleted_by_collection["article_queue"] = queue_deleted
+        would_delete_by_collection["article_queue"] = queue_count
 
-        fingerprints_deleted, _ = self._run_delete(
+        fingerprints_deleted, fingerprint_count = self._run_delete(
             "deduplication fingerprints",
             self.db["dedup_fingerprints"],
             {
@@ -319,21 +374,35 @@ class MongoDBCleanupService:
                 }
             },
             errors,
+            dry_run=dry_run,
         )
         deleted_by_collection["dedup_fingerprints"] = fingerprints_deleted
+        would_delete_by_collection["dedup_fingerprints"] = fingerprint_count
 
-        notifications_deleted, _ = self._run_delete(
+        notifications_deleted, notification_count = self._run_delete(
             "notifications",
             self.db["notifications"],
             {
                 "created_at": {
                     "$type": "date",
                     "$lte": now - timedelta(days=30),
-                }
+                },
+                "delivery_status": {
+                    "$nin": [
+                        "pending",
+                        "sending",
+                        "retry",
+                        "PENDING",
+                        "SENDING",
+                        "RETRY",
+                    ]
+                },
             },
             errors,
+            dry_run=dry_run,
         )
         deleted_by_collection["notifications"] = notifications_deleted
+        would_delete_by_collection["notifications"] = notification_count
 
         alert_retention_cutoff = now - timedelta(
             days=self.settings.security_alert_retention_days
@@ -341,10 +410,13 @@ class MongoDBCleanupService:
         resolved_cutoff = now - timedelta(
             days=self.settings.resolved_incident_retention_days
         )
-        alerts_deleted, _ = self._run_delete(
+        alerts_deleted, alert_count = self._run_delete(
             "security alerts",
             self.db["security_alerts"],
             {
+                "delivery_status": {
+                    "$nin": ["PENDING", "SENDING", "RETRY"]
+                },
                 "$or": [
                     {
                         "severity": {"$in": ["RED", "ORANGE"]},
@@ -374,10 +446,12 @@ class MongoDBCleanupService:
                 ]
             },
             errors,
+            dry_run=dry_run,
         )
         deleted_by_collection["security_alerts"] = alerts_deleted
+        would_delete_by_collection["security_alerts"] = alert_count
 
-        source_health_deleted, _ = self._run_delete(
+        source_health_deleted, source_health_count = self._run_delete(
             "source health",
             self.db["sources"],
             {
@@ -389,12 +463,16 @@ class MongoDBCleanupService:
                 },
             },
             errors,
+            dry_run=dry_run,
         )
         deleted_by_collection["sources_integration_health"] = (
             source_health_deleted
         )
+        would_delete_by_collection["sources_integration_health"] = (
+            source_health_count
+        )
 
-        webhook_updates_deleted, _ = self._run_delete(
+        webhook_updates_deleted, webhook_update_count = self._run_delete(
             "Telegram webhook updates",
             self.db["telegram_webhook_updates"],
             {
@@ -404,15 +482,21 @@ class MongoDBCleanupService:
                 }
             },
             errors,
+            dry_run=dry_run,
         )
         deleted_by_collection["telegram_webhook_updates"] = (
             webhook_updates_deleted
         )
+        would_delete_by_collection["telegram_webhook_updates"] = (
+            webhook_update_count
+        )
 
-        digest_documents_scrubbed = self._scrub_digests(
+        digest_count = self._scrub_digests(
             article_cutoff,
             errors,
+            dry_run=dry_run,
         )
+        digest_documents_scrubbed = 0 if dry_run else digest_count
         storage_after = self._storage_snapshot()
         available_snapshots = [
             snapshot
@@ -446,6 +530,9 @@ class MongoDBCleanupService:
             storage_before,
             storage_after,
             warnings,
+            dry_run=dry_run,
+            would_delete_by_collection=would_delete_by_collection,
+            would_scrub_digests=digest_count if dry_run else 0,
         )
 
     @staticmethod
@@ -459,15 +546,28 @@ class MongoDBCleanupService:
         storage_before: dict,
         storage_after: dict,
         warnings: list[str],
+        *,
+        dry_run: bool = False,
+        would_delete_by_collection: dict | None = None,
+        would_scrub_digests: int = 0,
     ) -> dict:
+        would_delete_by_collection = (
+            would_delete_by_collection or {}
+        )
         return {
             "success": not errors,
+            "dry_run": dry_run,
             "started_at": now.isoformat(),
             "execution_seconds": round(time.perf_counter() - started, 3),
             "expired_articles": expired_articles,
             "deleted_documents": sum(deleted_by_collection.values()),
             "deleted_by_collection": deleted_by_collection,
+            "would_delete_documents": sum(
+                would_delete_by_collection.values()
+            ),
+            "would_delete_by_collection": would_delete_by_collection,
             "digest_documents_scrubbed": digest_documents_scrubbed,
+            "would_scrub_digests": would_scrub_digests,
             "system_logs_deleted": 0,
             "system_logs_note": "No MongoDB system-error-log collection exists.",
             "storage_before": storage_before,

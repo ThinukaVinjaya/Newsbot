@@ -39,7 +39,18 @@ def format_articles(articles):
 
 def test_daily_digest_has_required_sections_and_real_category_counts():
     digest = format_articles([
-        article("AI story", "Artificial Intelligence", score=8),
+        article(
+            "AI story",
+            "Artificial Intelligence",
+            score=8,
+            detailed_explanation_en="This explains the broader reported context.",
+            detailed_explanation_si="මෙය වාර්තා කළ පුළුල් පසුබිම පැහැදිලි කරයි.",
+            technical_terms=[{
+                "term": "model",
+                "definition_en": "A simplified representation.",
+                "definition_si": "සරල කළ නිරූපණයකි.",
+            }],
+        ),
         article("Tech story", "Technology", score=7),
         article("Automation story", "Automation", score=6),
         article("Space story", "Astronomy and Space", score=5),
@@ -63,6 +74,8 @@ def test_daily_digest_has_required_sections_and_real_category_counts():
         "Astronomy and Space: 1",
     ):
         assert category in text
+    assert "Cybersecurity developments: 0" in text
+    assert "සරල කළ නිරූපණයකි." in text
     assert digest.articles[0]["title"] == "AI story"
 
 
@@ -140,6 +153,22 @@ def test_empty_daily_digest_uses_clean_no_articles_message():
     assert "Artificial Intelligence: 0" in digest.text
     assert "No important security developments" in digest.text
     assert len(digest.messages) == 1
+
+
+def test_daily_digest_includes_security_developments_without_news():
+    digest = format_daily_digest(
+        [],
+        START,
+        END,
+        security_events=[{
+            "severity": "RED",
+            "threat": "Verified security development",
+        }],
+    )
+
+    assert "Cybersecurity developments: 1" in digest.text
+    assert "RED: Verified security development" in digest.text
+    assert "Verified security development" in digest.messages[0]
 
 
 def test_long_digest_splits_between_article_sections_with_continuation_labels():

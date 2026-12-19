@@ -20,6 +20,10 @@ def _matches(document, query):
             if not any(_matches(document, clause) for clause in condition):
                 return False
             continue
+        if key == "$and":
+            if not all(_matches(document, clause) for clause in condition):
+                return False
+            continue
         value = document.get(key)
         if isinstance(condition, dict):
             for operator, expected in condition.items():
@@ -40,6 +44,9 @@ def _matches(document, query):
                         return False
                 elif operator == "$in":
                     if value not in expected:
+                        return False
+                elif operator == "$nin":
+                    if value in expected:
                         return False
                 elif operator == "$exists":
                     if (key in document) is not expected:
@@ -213,16 +220,31 @@ def test_cleanup_respects_seven_day_boundary_and_preserves_deduplication():
     ]
 
 
-def test_cleanup_removes_old_queue_content_and_keeps_recent_work():
+def test_cleanup_removes_only_old_terminal_queue_records():
     now = datetime(2026, 12, 18, 3, tzinfo=timezone.utc)
     database = MemoryDatabaseService({
         "article_queue": [
-            {"_id": "expired", "url": "https://example.com/expired",
-             "queued_at": _date(now, days=8)},
-            {"_id": "boundary", "url": "https://example.com/boundary",
-             "queued_at": _date(now, days=7)},
+            {"_id": "processed", "url": "https://example.com/processed",
+             "queued_at": _date(now, days=8),
+             "processing_status": "PROCESSED",
+             "processed_at": _date(now, days=8)},
+            {"_id": "failed", "url": "https://example.com/failed",
+             "queued_at": _date(now, days=8),
+             "processing_status": "FAILED",
+             "failed_at": _date(now, days=8)},
+            {"_id": "pending", "url": "https://example.com/pending",
+             "queued_at": _date(now, days=30),
+             "processing_status": "PENDING"},
+            {"_id": "retry", "url": "https://example.com/retry",
+             "queued_at": _date(now, days=30),
+             "processing_status": "RETRY"},
+            {"_id": "processing", "url": "https://example.com/processing",
+             "queued_at": _date(now, days=30),
+             "processing_status": "PROCESSING"},
             {"_id": "recent", "url": "https://example.com/recent",
-             "queued_at": _date(now, days=6)},
+             "queued_at": _date(now, days=6),
+             "processing_status": "PROCESSED",
+             "processed_at": _date(now, days=6)},
             {"_id": "missing", "url": "https://example.com/missing"},
         ]
     })
@@ -231,12 +253,84 @@ def test_cleanup_removes_old_queue_content_and_keeps_recent_work():
 
     assert report["deleted_by_collection"]["article_queue"] == 2
     assert {doc["_id"] for doc in database.db["article_queue"].documents} == {
-        "recent", "missing"
+        "pending", "retry", "processing", "recent", "missing"
     }
     assert database.recorded_fingerprints == [
-        ("expired", _date(now, days=8)),
-        ("boundary", _date(now, days=7)),
+        ("processed", _date(now, days=8)),
+        ("failed", _date(now, days=8)),
     ]
+
+
+def test_cleanup_dry_run_reports_candidates_without_mutating_data():
+    now = datetime(2026, 12, 18, 3, tzinfo=timezone.utc)
+    original = {
+        "articles": [
+            {"_id": "old-article", "url": "https://example.com/old",
+             "created_at": _date(now, days=8)},
+        ],
+        "article_queue": [
+            {"_id": "old-pending", "url": "https://example.com/pending",
+             "queued_at": _date(now, days=30),
+             "processing_status": "PENDING"},
+            {"_id": "old-finished", "url": "https://example.com/finished",
+             "queued_at": _date(now, days=30),
+             "processing_status": "PROCESSED",
+             "processed_at": _date(now, days=8)},
+        ],
+        "notifications": [
+            {"_id": "pending", "created_at": _date(now, days=31),
+             "delivery_status": "pending"},
+            {"_id": "sent", "created_at": _date(now, days=31),
+             "delivery_status": "sent"},
+        ],
+        "digests": [
+            {"_id": "old-digest", "digest_type": "daily",
+             "created_at": _date(now, days=8), "text": "old summary"},
+        ],
+    }
+    database = MemoryDatabaseService(original)
+
+    report = MongoDBCleanupService(database, _settings()).run(
+        now=now,
+        dry_run=True,
+    )
+
+    assert report["success"] is True
+    assert report["dry_run"] is True
+    assert report["deleted_documents"] == 0
+    assert report["would_delete_by_collection"]["articles"] == 1
+    assert report["would_delete_by_collection"]["article_queue"] == 1
+    assert report["would_delete_by_collection"]["notifications"] == 1
+    assert report["would_delete_documents"] == 3
+    assert report["digest_documents_scrubbed"] == 0
+    assert report["would_scrub_digests"] == 1
+    assert database.recorded_fingerprints == []
+    assert database.db["articles"].documents == original["articles"]
+    assert database.db["article_queue"].documents == original["article_queue"]
+    assert database.db["notifications"].documents == original["notifications"]
+    assert database.db["digests"].documents == original["digests"]
+
+
+def test_cleanup_preserves_pending_notifications():
+    now = datetime(2026, 12, 18, 3, tzinfo=timezone.utc)
+    database = MemoryDatabaseService({
+        "notifications": [
+            {"_id": "pending", "created_at": _date(now, days=31),
+             "delivery_status": "pending"},
+            {"_id": "retry", "created_at": _date(now, days=31),
+             "delivery_status": "RETRY"},
+            {"_id": "sent", "created_at": _date(now, days=31),
+             "delivery_status": "sent"},
+        ]
+    })
+
+    report = MongoDBCleanupService(database, _settings()).run(now=now)
+
+    assert report["deleted_by_collection"]["notifications"] == 1
+    assert {item["_id"] for item in database.db["notifications"].documents} == {
+        "pending",
+        "retry",
+    }
 
 
 def test_cleanup_preserves_unresolved_critical_alerts_and_source_registry():
@@ -252,7 +346,11 @@ def test_cleanup_preserves_unresolved_critical_alerts_and_source_registry():
             {"_id": "red-resolved-boundary", "severity": "RED",
              "resolved_at": _date(now, days=90)},
             {"_id": "blue-expired", "severity": "BLUE",
-             "created_at": _date(now, days=91)},
+             "created_at": _date(now, days=91),
+             "delivery_status": "SENT"},
+            {"_id": "blue-pending", "severity": "BLUE",
+             "created_at": _date(now, days=91),
+             "delivery_status": "PENDING"},
         ],
         "sources": [
             {"_id": "registry", "record_kind": "news_source",
@@ -271,7 +369,7 @@ def test_cleanup_preserves_unresolved_critical_alerts_and_source_registry():
 
     assert report["deleted_by_collection"]["security_alerts"] == 3
     assert {doc["_id"] for doc in database.db["security_alerts"].documents} == {
-        "red-unresolved", "orange-unresolved"
+        "red-unresolved", "orange-unresolved", "blue-pending"
     }
     assert report["deleted_by_collection"]["sources_integration_health"] == 1
     assert {doc["_id"] for doc in database.db["sources"].documents} == {

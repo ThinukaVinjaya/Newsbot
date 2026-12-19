@@ -13,6 +13,7 @@ class Collection:
         self.existing = {}
         self.documents = []
         self.updates = []
+        self.dropped_indexes = []
 
     def create_index(self, *args, **kwargs):
         self.indexes.append((args, kwargs))
@@ -28,6 +29,7 @@ class Collection:
         return SimpleNamespace(upserted_id="fingerprint")
 
     def drop_index(self, name):
+        self.dropped_indexes.append(name)
         del self.existing[name]
 
 
@@ -85,12 +87,27 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
         for index in queue_indexes
     )
     assert any(
-        index[1].get("expireAfterSeconds") == 30 * 86400
+        index[1].get("expireAfterSeconds") == 7 * 86400
         and index[1].get("partialFilterExpression")
         == {"processing_status": "PROCESSED"}
         for index in queue_indexes
     )
-    assert any(index[1].get("expireAfterSeconds") == 7 * 86400 for index in queue_indexes)
+    assert any(
+        index[1].get("expireAfterSeconds") == 7 * 86400
+        and index[1].get("partialFilterExpression")
+        == {"processing_status": "FAILED"}
+        for index in queue_indexes
+    )
+    assert any(
+        index[0][0] == [("queued_at", 1)]
+        and index[1].get("expireAfterSeconds") is None
+        for index in queue_indexes
+    )
+    assert not any(
+        index[0][0] == [("queued_at", 1)]
+        and index[1].get("expireAfterSeconds") is not None
+        for index in queue_indexes
+    )
     assert any(
         index[1].get("expireAfterSeconds") == 0
         for index in client.database.collections["dedup_fingerprints"].indexes
@@ -99,6 +116,34 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
         index[1].get("expireAfterSeconds") is not None
         for index in client.database.collections["security_alerts"].indexes
     )
+
+
+def test_initialize_removes_legacy_queue_ttl_and_backfills_fingerprints():
+    client = Client()
+    queue = client.database["article_queue"]
+    queue.existing["queued_at_1"] = {
+        "key": [("queued_at", 1)],
+        "expireAfterSeconds": 7 * 86400,
+    }
+    queue.documents = [
+        {
+            "url": "https://example.com/old-pending",
+            "queued_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        }
+    ]
+
+    service = MongoDBService("", "test", client=client)
+    service.initialize()
+
+    fingerprints = client.database.collections["dedup_fingerprints"]
+    assert queue.dropped_indexes == ["queued_at_1"]
+    assert any(
+        index[0][0] == [("queued_at", 1)]
+        and index[1].get("expireAfterSeconds") is None
+        for index in queue.indexes
+    )
+    assert fingerprints.updates
+    assert "$max" in fingerprints.updates[0][0][1]
 
 
 def test_known_url_lookup_includes_publisher_and_discovery_urls():
@@ -251,6 +296,50 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [("queued_at", 1)]
+
+
+def test_queue_claims_round_robin_categories_with_rotating_start():
+    class Queue:
+        def __init__(self):
+            self.remaining = {
+                category: [{
+                    "article_id": category,
+                    "url": f"https://example.com/{category}",
+                    "category": category,
+                    "queued_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+                    "processing_attempts": 0,
+                }]
+                for category in (
+                    "Artificial Intelligence",
+                    "Technology",
+                    "Automation",
+                    "Astronomy and Space",
+                )
+            }
+            self.claimed = []
+
+        def update_many(self, *_args, **_kwargs):
+            return None
+
+        def find_one_and_update(self, query, _update, **_kwargs):
+            category = query.get("category")
+            if category and self.remaining[category]:
+                document = self.remaining[category].pop()
+                self.claimed.append(category)
+                return document
+            return None
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+
+    claimed = service.claim_queued_articles(4, category_start=2)
+
+    assert [article["category"] for article in claimed] == [
+        "Automation",
+        "Astronomy and Space",
+        "Artificial Intelligence",
+        "Technology",
+    ]
 
 
 def test_queue_failures_transition_to_retry_then_terminal_failed():

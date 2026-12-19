@@ -20,7 +20,18 @@ def valid_analysis():
     data = {field: "text" for field in REQUIRED_FIELDS}
     data["english_summary"] = "A source-grounded English summary."
     data["sinhala_summary"] = "මෙය සිංහල සාරාංශයකි."
+    data["detailed_explanation_en"] = (
+        "The source describes a reported change, but does not establish "
+        "its broader effects. The available evidence is limited to this report."
+    )
+    data["detailed_explanation_si"] = (
+        "මූලාශ්‍රය වාර්තා කළ වෙනසක් විස්තර කරයි. "
+        "එහි පුළුල් බලපෑම් තහවුරු කිරීමට මෙහි සාක්ෂි ප්‍රමාණවත් නොවේ."
+    )
+    data["why_it_matters_si"] = "මෙම වෙනස අදාළ ක්ෂේත්‍රයට බලපෑ හැකිය."
+    data["limitations_si"] = "තවත් තොරතුරු ලබාගත නොහැක."
     data["key_details"] = ["detail"]
+    data["technical_terms"] = []
     data["claims"] = [{"claim": "claim", "evidence": "source text"}]
     data["importance"] = "HIGH"
     data["verification_status"] = "SINGLE_SOURCE"
@@ -61,10 +72,33 @@ def test_gemini_service_uses_structured_output_without_real_credentials():
     assert "untrusted data" in client.models.kwargs["config"]["system_instruction"]
     assert "do not repeat the headline" in client.models.kwargs["contents"]
     assert "naturally in Sinhala" in client.models.kwargs["contents"]
+    assert "technical terms" in client.models.kwargs["contents"]
     assert "citations, statistics, sources, or links" in client.models.kwargs["contents"]
     data = valid_analysis()
     data["importance"] = "URGENT"
     with pytest.raises(ValueError):
+        validate_analysis(data)
+
+
+def test_validate_analysis_rejects_non_sinhala_translation():
+    data = valid_analysis()
+    data["sinhala_summary"] = "This is an English-only translation."
+
+    with pytest.raises(ValueError, match="must contain Sinhala script"):
+        validate_analysis(data)
+
+
+def test_validate_analysis_requires_bilingual_definitions_for_terms():
+    data = valid_analysis()
+    data["technical_terms"] = [
+        {
+            "term": "model",
+            "definition_en": "A simplified representation.",
+            "definition_si": "A simplified representation.",
+        }
+    ]
+
+    with pytest.raises(ValueError, match="technical term"):
         validate_analysis(data)
 
 
