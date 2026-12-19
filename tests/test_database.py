@@ -551,9 +551,8 @@ def test_pending_notification_count_uses_same_eligibility_filter():
     service.articles = Articles()
 
     assert service.get_pending_notification_count() == 7
-    assert service.articles.query["notification_status"] == {
-        "$in": ["pending", "failed"]
-    }
+    assert "$and" in service.articles.query
+    assert "$or" in service.articles.query
 
 
 def test_source_registration_upserts_metadata_without_touching_health_fields():

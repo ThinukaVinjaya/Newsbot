@@ -12,7 +12,10 @@ import requests
 from bs4 import BeautifulSoup
 
 from collectors.article_extractor import validate_public_http_url
-from services.telegram_formatters import format_security_alert
+from services.telegram_formatters import (
+    format_security_alert,
+    format_security_alerts,
+)
 from utils.date_utils import parse_date, utc_now
 from utils.telegram_utils import SAFE_MESSAGE_LIMIT, telegram_text_length
 
@@ -163,6 +166,36 @@ def classify_security_event(event: dict) -> str:
 def _event_id(source_id: str, identifier: str) -> str:
     value = f"{source_id}:{identifier}".encode("utf-8")
     return hashlib.sha256(value).hexdigest()
+
+
+def security_priority_rank(alert: dict) -> tuple:
+    severity_rank = {"GREEN": 1, "BLUE": 2, "ORANGE": 3, "RED": 4}
+    severity = str(alert.get("severity") or "BLUE").upper()
+    active = int(
+        alert.get("active_exploitation_verified") is True
+        or alert.get("cisa_known_exploited") is True
+    )
+    affected = len(alert.get("affected_systems") or [])
+    sources = alert.get("sources")
+    official = int(
+        isinstance(sources, list)
+        and any(
+            isinstance(source, dict)
+            and str(source.get("url") or "").startswith("https://")
+            for source in sources
+        )
+    )
+    mitigation = int(bool(alert.get("protective_actions")))
+    detected = _to_utc(alert.get("detection_time"))
+    freshness = detected.timestamp() if detected else 0
+    return (
+        severity_rank.get(severity, 0),
+        active,
+        min(affected, 10),
+        official,
+        mitigation,
+        freshness,
+    )
 
 
 def _to_utc(value) -> datetime | None:
@@ -601,6 +634,17 @@ class SecurityMonitorService:
             "cve" if CVE_PATTERN.fullmatch(identifier) else alert["source_id"],
             identifier,
         )
+        fingerprint_value = (
+            f"CVE:{identifier}"
+            if CVE_PATTERN.fullmatch(identifier)
+            else (
+                f"{alert.get('source_id')}:"
+                f"{str(alert.get('threat') or alert.get('identifier') or '').strip().lower()}"
+            )
+        )
+        alert["incident_fingerprint"] = hashlib.sha256(
+            fingerprint_value.encode("utf-8")
+        ).hexdigest()
         detected_at = (
             _to_utc(alert.get("published_at"))
             or _to_utc(alert.get("detection_time"))
@@ -670,6 +714,10 @@ class SecurityMonitorService:
         detected = 0
         red_detected = 0
         orange_detected = 0
+        blue_detected = 0
+        green_detected = 0
+        duplicates_removed = 0
+        unique_incidents = 0
         attempted = 0
         failed_sources = 0
         for source in SECURITY_SOURCES:
@@ -688,9 +736,16 @@ class SecurityMonitorService:
             failed_sources += int(not ok)
             if alerts:
                 persisted = self.database.enqueue_security_alerts(alerts)
-                detected += persisted["enqueued"]
+                detected += len(alerts)
                 red_detected += persisted.get("red", 0)
                 orange_detected += persisted.get("orange", 0)
+                blue_detected += persisted.get("blue", 0)
+                green_detected += persisted.get("green", 0)
+                duplicates_removed += persisted.get("duplicates", 0)
+                unique_incidents += (
+                    persisted.get("enqueued", 0)
+                    + persisted.get("duplicates", 0)
+                )
             if ok:
                 self.database.set_state(
                     f"security_source_cursor:{source['source_id']}",
@@ -703,52 +758,114 @@ class SecurityMonitorService:
             "security_sources_attempted": attempted,
             "security_sources_failed": failed_sources,
             "security_alerts_detected": detected,
+            "security_events_collected": detected,
             "security_alerts_delivered": delivery["sent"],
             "security_alert_delivery_failures": delivery["failed"],
             "red_alerts_detected": red_detected,
             "orange_alerts_detected": orange_detected,
+            "blue_alerts_detected": blue_detected,
+            "green_alerts_detected": green_detected,
+            "security_unique_incidents": unique_incidents,
+            "security_duplicate_events_removed": duplicates_removed,
             "red_alerts_delivered": delivery["red"],
             "orange_alerts_delivered": delivery["orange"],
+            "security_events_selected": delivery["selected"],
+            "security_events_retained": delivery["retained"],
         }
         self.database.set_state("last_security_run_metrics", metrics)
         return metrics
 
     def _deliver_pending(self) -> dict[str, int]:
-        delivered = failed = red = orange = 0
-        for alert in self.database.claim_pending_security_alerts(limit=20):
-            alert_id = alert["alert_id"]
-            try:
-                messages = format_security_alert(alert)
-                if any(
-                    telegram_text_length(message) > SAFE_MESSAGE_LIMIT
-                    for message in messages
-                ):
-                    raise ValueError("Security alert exceeds Telegram message limit")
-                self.telegram.send_html_messages(messages)
-            except Exception as exc:
+        pending = self.database.claim_pending_security_alerts(limit=40)
+        if not pending:
+            return {
+                "sent": 0,
+                "failed": 0,
+                "red": 0,
+                "orange": 0,
+                "blue": 0,
+                "green": 0,
+                "selected": 0,
+                "retained": 0,
+            }
+
+        ranked = sorted(
+            pending,
+            key=lambda alert: (
+                security_priority_rank(alert),
+                str(alert.get("alert_id") or ""),
+            ),
+            reverse=True,
+        )
+        selected = ranked[:2]
+        unselected = ranked[2:]
+        release = getattr(
+            self.database,
+            "release_pending_security_alerts",
+            None,
+        )
+        if release:
+            release([alert["alert_id"] for alert in unselected])
+
+        try:
+            messages = format_security_alerts(selected)
+            if any(
+                telegram_text_length(message) > SAFE_MESSAGE_LIMIT
+                for message in messages
+            ):
+                raise ValueError("Consolidated security alert exceeds Telegram message limit")
+            self.telegram.send_html_messages(messages)
+        except Exception as exc:
+            for alert in selected:
                 self.database.finish_security_alert(
-                    alert_id,
+                    alert["alert_id"],
                     succeeded=False,
                     attempts=alert.get("delivery_attempts", 1),
                     error=type(exc).__name__,
                 )
-                failed += 1
-                LOG.error(
-                    "Security alert delivery failed (error_type=%s)",
-                    type(exc).__name__,
-                )
-            else:
+            LOG.error(
+                "Consolidated security alert delivery failed (error_type=%s)",
+                type(exc).__name__,
+            )
+            failed = 1
+            delivered = 0
+        else:
+            delivered = 1
+            failed = 0
+            for alert in selected:
                 self.database.finish_security_alert(
-                    alert_id,
+                    alert["alert_id"],
                     succeeded=True,
                     attempts=alert.get("delivery_attempts", 1),
                 )
-                delivered += 1
-                red += int(alert.get("severity") == "RED")
-                orange += int(alert.get("severity") == "ORANGE")
+
         return {
             "sent": delivered,
             "failed": failed,
-            "red": red,
-            "orange": orange,
+            "red": sum(
+                delivered
+                if str(alert.get("severity") or "").upper() == "RED"
+                else 0
+                for alert in selected
+            ),
+            "orange": sum(
+                delivered
+                if str(alert.get("severity") or "").upper() == "ORANGE"
+                else 0
+                for alert in selected
+            ),
+            "blue": sum(
+                delivered
+                if str(alert.get("severity") or "").upper() == "BLUE"
+                else 0
+                for alert in selected
+            ),
+            "green": sum(
+                delivered
+                if str(alert.get("severity") or "").upper() == "GREEN"
+                else 0
+                for alert in selected
+            ),
+            "selected": len(selected),
+            "retained": len(unselected),
         }

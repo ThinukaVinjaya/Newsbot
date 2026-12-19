@@ -154,3 +154,113 @@ def format_security_alert(alert: dict) -> list[str]:
             f"<i>Detection time: {escape_telegram_html(detection_time, 120)}</i>"
         )
     return paginate_html_sections(sections)
+
+
+def format_security_alerts(alerts: list[dict]) -> list[str]:
+    """Format at most two independent incidents into one Telegram briefing."""
+    if not isinstance(alerts, list) or not 1 <= len(alerts) <= 2:
+        raise ValueError("A consolidated security notification requires 1 or 2 events")
+
+    severity_counts = {
+        severity: sum(
+            str(alert.get("severity") or "").upper() == severity
+            for alert in alerts
+        )
+        for severity in ("RED", "ORANGE", "BLUE", "GREEN")
+    }
+    overall = next(
+        (
+            severity
+            for severity in ("RED", "ORANGE", "BLUE", "GREEN")
+            if severity_counts[severity]
+        ),
+        "BLUE",
+    )
+    heading = {
+        "RED": "🚨 NEWSBOT — CRITICAL SECURITY BRIEFING",
+        "ORANGE": "🟠 NEWSBOT — IMPORTANT SECURITY BRIEFING",
+        "BLUE": "🔵 NEWSBOT — CYBERSECURITY BRIEFING",
+        "GREEN": "🟢 NEWSBOT — SECURITY RESOLUTION BRIEFING",
+    }[overall]
+    severity_summary = " · ".join(
+        f"{severity}: {count}"
+        for severity, count in severity_counts.items()
+        if count
+    )
+    sections = [
+        (
+            f"<b>{heading}</b>\n"
+            f"<b>{len(alerts)} important incident{'s' if len(alerts) != 1 else ''}</b>\n"
+            f"{escape_telegram_html(severity_summary, 200)}"
+        )
+    ]
+    for index, alert in enumerate(alerts, 1):
+        severity = str(alert.get("severity") or "BLUE").upper()
+        threat = escape_telegram_html(
+            alert.get("threat") or "Threat details unavailable",
+            400,
+        )
+        affected = _list(alert.get("affected_systems"), 8)
+        what_happened = escape_telegram_html(
+            alert.get("what_happened")
+            or "Details are not available in the verified evidence.",
+            900,
+        )
+        why = escape_telegram_html(
+            alert.get("why_it_matters")
+            or "Impact is not specified in the verified evidence.",
+            600,
+        )
+        actions = _list(alert.get("protective_actions"), 4)
+        confidence = escape_telegram_html(
+            alert.get("confidence") or "UNKNOWN",
+            100,
+        )
+        section = (
+            f"<b>{index}. {severity} — {threat}</b>\n"
+            f"<b>Verified impact:</b> {what_happened}\n"
+            f"<b>Why it matters:</b> {why}\n"
+            f"<b>Confidence:</b> {confidence}"
+        )
+        if affected:
+            section += "\n<b>Affected products/services:</b>\n" + "\n".join(
+                f"• {escape_telegram_html(item, 180)}"
+                for item in affected[:5]
+            )
+        if actions:
+            section += "\n<b>Immediate protective actions:</b>\n" + "\n".join(
+                f"{action_index}. {escape_telegram_html(action, 360)}"
+                for action_index, action in enumerate(actions, 1)
+            )
+        english = alert.get("english_explanation")
+        sinhala = alert.get("sinhala_explanation")
+        if english:
+            section += (
+                "\n<b>English explanation:</b>\n"
+                f"{escape_telegram_html(english, 900)}"
+            )
+        if sinhala:
+            section += (
+                "\n<b>සිංහල පැහැදිලි කිරීම:</b>\n"
+                f"{escape_telegram_html(sinhala, 900)}"
+            )
+        detection_time = alert.get("detection_time")
+        if detection_time:
+            section += (
+                "\n<i>Publication/detection time: "
+                f"{escape_telegram_html(detection_time, 120)}</i>"
+            )
+        sources = alert.get("sources")
+        if isinstance(sources, list) and sources:
+            section += "\n<b>Official sources:</b>"
+            for source in sources[:4]:
+                if not isinstance(source, dict):
+                    continue
+                url = validated_telegram_url(source.get("url"), max_length=1600)
+                name = escape_telegram_html(
+                    source.get("name") or source.get("source_id") or "Official source",
+                    150,
+                )
+                section += f'\n• <a href="{url}">{name}</a>'
+        sections.append(section)
+    return paginate_html_sections(sections)

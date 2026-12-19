@@ -462,6 +462,22 @@ class MongoDBService:
                 else "digest_eligible"
             ),
         )
+        document.setdefault(
+            "analysis_status",
+            "analyzed" if article.get("english_summary") else "pending",
+        )
+        document.setdefault(
+            "immediate_notification_status",
+            (
+                "pending"
+                if article.get("importance") in {"HIGH", "CRITICAL"}
+                else "skipped"
+            ),
+        )
+        document.setdefault(
+            "daily_digest_status",
+            "eligible",
+        )
 
         try:
             self.articles.insert_one(document)
@@ -687,7 +703,7 @@ class MongoDBService:
         }
 
     def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
-        enqueued = duplicates = red = orange = 0
+        enqueued = duplicates = red = orange = blue = green = 0
         now = utc_now()
         severity_rank = {"BLUE": 0, "GREEN": 0, "ORANGE": 1, "RED": 2}
         for alert in alerts:
@@ -713,11 +729,18 @@ class MongoDBService:
                 }
                 incoming_rank = severity_rank.get(alert.get("severity"), 0)
                 existing_rank = severity_rank.get(existing.get("severity"), 0)
+                meaningful_update = (
+                    bool(alert.get("what_changed"))
+                    and alert.get("what_changed") != existing.get("what_changed")
+                ) or (
+                    bool(alert.get("mitigation"))
+                    and alert.get("mitigation") != existing.get("mitigation")
+                )
                 cisa_evidence_upgrade = (
                     alert.get("cisa_known_exploited") is True
                     and existing.get("cisa_known_exploited") is not True
                 )
-                if incoming_rank > existing_rank or cisa_evidence_upgrade:
+                if incoming_rank > existing_rank or cisa_evidence_upgrade or meaningful_update:
                     for field in (
                         "severity",
                         "threat",
@@ -731,6 +754,9 @@ class MongoDBService:
                         "sinhala_actions",
                         "confidence",
                         "detection_time",
+                        "what_changed",
+                        "mitigation",
+                        "incident_fingerprint",
                         "cisa_known_exploited",
                         "active_exploitation_verified",
                         "active_exploitation_source_id",
@@ -750,9 +776,15 @@ class MongoDBService:
                     {"$set": update_fields},
                 )
                 duplicates += 1
-                if incoming_rank > existing_rank or cisa_evidence_upgrade:
+                if (
+                    incoming_rank > existing_rank
+                    or cisa_evidence_upgrade
+                    or meaningful_update
+                ):
                     red += int(alert.get("severity") == "RED")
                     orange += int(alert.get("severity") == "ORANGE")
+                    blue += int(alert.get("severity") == "BLUE")
+                    green += int(alert.get("severity") == "GREEN")
                 continue
 
             document = {
@@ -778,6 +810,8 @@ class MongoDBService:
             enqueued += 1
             red += int(alert.get("severity") == "RED")
             orange += int(alert.get("severity") == "ORANGE")
+            blue += int(alert.get("severity") == "BLUE")
+            green += int(alert.get("severity") == "GREEN")
         return {
             "enqueued": enqueued,
             "duplicates": duplicates,
@@ -846,6 +880,30 @@ class MongoDBService:
                 break
             claimed.append(alert)
         return claimed
+
+    def release_pending_security_alerts(
+        self,
+        alert_ids: list[str],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        if not alert_ids:
+            return 0
+        now = now or utc_now()
+        result = self.security_alerts.update_many(
+            {
+                "alert_id": {"$in": alert_ids},
+                "delivery_status": "SENDING",
+            },
+            {
+                "$set": {
+                    "delivery_status": "PENDING",
+                    "next_retry_at": now,
+                },
+                "$unset": {"delivery_lease_until": ""},
+            },
+        )
+        return int(getattr(result, "modified_count", 0))
 
     def finish_security_alert(
         self,
@@ -929,6 +987,38 @@ class MongoDBService:
             .limit(limit)
         )
 
+    def update_article_analysis(
+        self,
+        article_id_value: str,
+        updates: dict,
+    ) -> bool:
+        result = self.articles.update_one(
+            {"article_id": article_id_value},
+            {"$set": updates},
+        )
+        return int(getattr(result, "modified_count", 0)) > 0
+
+    def get_security_alerts_for_period(
+        self,
+        period_start: datetime,
+        period_end: datetime,
+        limit: int = 100,
+    ) -> list[dict]:
+        if period_start >= period_end:
+            raise ValueError("period_start must be earlier than period_end")
+        query = {
+            "$or": [
+                {"published_at": {"$gte": period_start, "$lt": period_end}},
+                {"created_at": {"$gte": period_start, "$lt": period_end}},
+            ]
+        }
+        alerts = list(
+            self.security_alerts.find(query)
+            .sort("created_at", DESCENDING)
+            .limit(limit)
+        )
+        return alerts
+
     # --------------------------------------------------
     # IMMEDIATE NOTIFICATIONS
     # --------------------------------------------------
@@ -951,20 +1041,22 @@ class MongoDBService:
     @staticmethod
     def _pending_notification_query() -> dict:
         return {
-            "notification_status": {
-                "$in": ["pending", "failed"],
-            },
+            "$and": [
+                {
+                    "$or": [
+                        {"immediate_notification_status": {"$in": ["pending", "failed"]}},
+                        {"notification_status": {"$in": ["pending", "failed"]}},
+                    ]
+                },
+                {
+                    "analysis_status": {"$ne": "failed"},
+                },
+            ],
             "$or": [
                 {
                     "importance": {
                         "$in": ["HIGH", "CRITICAL"],
                     }
-                },
-                {
-                    "importance": "MEDIUM",
-                    "importance_score": {
-                        "$gte": 5,
-                    },
                 },
             ],
         }
@@ -1204,6 +1296,7 @@ class MongoDBService:
             {
                 "$set": {
                     "notification_status": status,
+                    "immediate_notification_status": status,
                 }
             },
         )
@@ -1490,12 +1583,11 @@ class MongoDBService:
                 {
                     "article_id": {
                         "$in": article_ids,
-                    },
-                    "notification_status": "digest_eligible",
+                    }
                 },
                 {
                     "$set": {
-                        "notification_status": "digest_sent",
+                        "daily_digest_status": "sent",
                     }
                 },
             )

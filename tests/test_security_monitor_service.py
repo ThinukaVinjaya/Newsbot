@@ -249,6 +249,51 @@ def test_security_sources_record_outage_and_recover_on_next_run(monkeypatch):
     assert len(SECURITY_SOURCES) == 5
 
 
+def test_one_run_sends_one_consolidated_message_with_two_maximum_events():
+    class Database(FakeDatabase):
+        def claim_pending_security_alerts(self, limit):
+            assert limit == 40
+            alerts = []
+            for index in range(40):
+                alerts.append({
+                    "alert_id": f"alert-{index}",
+                    "severity": "RED" if index == 0 else "BLUE",
+                    "threat": f"Threat {index}",
+                    "what_happened": "Verified security development.",
+                    "why_it_matters": "Systems may require defensive review.",
+                    "confidence": "OFFICIAL",
+                    "detection_time": "2026-12-18 12:00 UTC",
+                    "sources": [{
+                        "name": "CISA",
+                        "source_id": "cisa",
+                        "url": "https://www.cisa.gov/advisories/example",
+                    }],
+                    "affected_systems": ["Example product"],
+                    "protective_actions": ["Review the official advisory."],
+                    "delivery_attempts": 1,
+                })
+            return alerts
+
+        def release_pending_security_alerts(self, alert_ids):
+            assert len(alert_ids) == 38
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            assert kwargs["succeeded"] is True
+
+    sent = []
+
+    class Telegram:
+        def send_html_messages(self, messages):
+            sent.extend(messages)
+
+    result = SecurityMonitorService(Database(), Telegram())._deliver_pending()
+
+    assert len(sent) >= 1
+    assert result["sent"] == 1
+    assert result["selected"] == 2
+    assert result["retained"] == 38
+
+
 def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram():
     class Database(FakeDatabase):
         def __init__(self):
@@ -256,7 +301,7 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
             self.finished = []
 
         def claim_pending_security_alerts(self, limit):
-            assert limit == 20
+            assert limit == 40
             return [{
                 "alert_id": "alert-1",
                 "severity": "RED",
@@ -290,7 +335,16 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
 
     result = service._deliver_pending()
 
-    assert result == {"sent": 0, "failed": 1, "red": 0, "orange": 0}
+    assert result == {
+        "sent": 0,
+        "failed": 1,
+        "red": 0,
+        "orange": 0,
+        "blue": 0,
+        "green": 0,
+        "selected": 1,
+        "retained": 0,
+    }
     assert database.finished == [
         (
             "alert-1",

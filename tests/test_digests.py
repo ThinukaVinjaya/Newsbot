@@ -9,14 +9,20 @@ def test_daily_digest_includes_lower_importance_and_bilingual_text():
     text, start, end = build_digest(
         [
             {"importance": "LOW", "title": "Story", "english_summary": "English", "sinhala_summary": "සිංහල", "url": "https://example.com"},
-            {"importance": "HIGH", "title": "Immediate alert"},
+            {
+                "importance": "HIGH",
+                "title": "Immediate alert",
+                "english_summary": "A major verified development.",
+                "sinhala_summary": "ප්‍රධාන තහවුරු කළ සංවර්ධනය.",
+                "url": "https://example.com/immediate",
+            },
         ],
         "daily",
         datetime(2026, 12, 10, tzinfo=timezone.utc),
     )
     assert "Story" in text
     assert "සිංහල" in text
-    assert "Immediate alert" not in text
+    assert "Immediate alert" in text
     assert (end - start).days == 1
 
 

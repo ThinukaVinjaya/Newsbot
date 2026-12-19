@@ -26,8 +26,8 @@ HIGH_IMPACT_TERMS = (
     "production availability",
 )
 
-# MEDIUM articles scoring at least this value receive immediate alerts.
-MEDIUM_IMMEDIATE_ALERT_THRESHOLD = 5
+# Immediate news is reserved for exceptional developments, not routine MEDIUM stories.
+MEDIUM_IMMEDIATE_ALERT_THRESHOLD = 9
 
 
 def score_importance(article: dict) -> dict:
@@ -143,8 +143,7 @@ def should_notify_immediately(article: dict) -> bool:
     Decide whether an article should receive an immediate Telegram alert.
 
     CRITICAL and HIGH always qualify.
-    MEDIUM qualifies when its importance score reaches the threshold.
-    LOW never qualifies.
+    MEDIUM and LOW never qualify as immediate ordinary news.
     """
 
     importance = str(article.get("importance", "")).upper()

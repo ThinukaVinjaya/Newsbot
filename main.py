@@ -728,6 +728,22 @@ def collect_news(
     db.set_state("last_global_collection_completed", utc_now())
     db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
     db.set_state("last_global_collection_duplicates_rejected", duplicates_rejected)
+    category_counts = {
+        category: sum(
+            article.get("category") == category
+            for article in articles
+        )
+        for category in (
+            "Artificial Intelligence",
+            "Technology",
+            "Automation",
+            "Astronomy and Space",
+        )
+    }
+    db.set_state(
+        "last_collection_articles_discovered_by_category",
+        category_counts,
+    )
 
     return (
         _select_diverse_candidates(
@@ -802,6 +818,9 @@ def process_article(
         article["notification_status"] = (
             "insufficient_content"
         )
+        article["analysis_status"] = "failed"
+        article["immediate_notification_status"] = "skipped"
+        article["daily_digest_status"] = "excluded"
 
         article.pop("_extraction_attempted", None)
 
@@ -855,6 +874,9 @@ def process_article(
         article["notification_status"] = (
             article["freshness_status"]
         )
+        article["analysis_status"] = "excluded"
+        article["immediate_notification_status"] = "skipped"
+        article["daily_digest_status"] = "excluded"
 
         article.pop("_extraction_attempted", None)
 
@@ -936,6 +958,11 @@ def process_article(
         if immediate
         else "digest_eligible"
     )
+    article["analysis_status"] = "analyzed"
+    article["immediate_notification_status"] = (
+        "pending" if immediate else "skipped"
+    )
+    article["daily_digest_status"] = "eligible"
 
     article.pop("_extraction_attempted", None)
 
@@ -1392,6 +1419,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
                 "last_collection_articles_discovered",
                 0,
             ),
+            "articles_discovered_by_category": db.get_state(
+                "last_collection_articles_discovered_by_category",
+                {},
+            ),
             "articles_rejected_duplicates": db.get_state(
                 "last_collection_duplicates_rejected",
                 0,
@@ -1415,6 +1446,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
             ) + security_metrics["security_alert_delivery_failures"],
             "security_alerts_detected": security_metrics["security_alerts_detected"],
             "security_alerts_delivered": security_metrics["security_alerts_delivered"],
+            "security_events_selected": security_metrics.get("security_events_selected", 0),
+            "security_events_retained": security_metrics.get("security_events_retained", 0),
+            "security_duplicate_events_removed": security_metrics.get("security_duplicate_events_removed", 0),
             "security_sources_attempted": security_metrics["security_sources_attempted"],
             "security_sources_failed": security_metrics["security_sources_failed"],
             "red_alerts_detected": security_metrics["red_alerts_detected"],
@@ -1518,14 +1552,57 @@ def run_digest(
             limit=100,
         )
 
+        if digest_type == "daily":
+            gemini = None
+            if settings.gemini_api_key and settings.gemini_model:
+                gemini = GeminiService(
+                    settings.gemini_api_key,
+                    settings.gemini_model,
+                    settings.gemini_max_attempts,
+                    settings.gemini_retry_base_delay_seconds,
+                    settings.gemini_retry_max_delay_seconds,
+                    circuit_breaker=db,
+                )
+            if gemini:
+                for item in articles:
+                    if item.get("analysis_status") in {"analyzed", "excluded"}:
+                        continue
+                    if item.get("english_summary") and item.get("sinhala_summary"):
+                        continue
+                    try:
+                        process_article(
+                            item,
+                            db,
+                            gemini,
+                            settings.max_article_age_hours,
+                        )
+                    except Exception as exc:
+                        db.update_article_analysis(
+                            item["article_id"],
+                            {
+                                "analysis_status": "failed",
+                                "daily_digest_status": "retry",
+                                "analysis_error": type(exc).__name__,
+                            },
+                        )
+                        LOG.warning(
+                            "Daily digest analysis retry preserved for article %s",
+                            item.get("article_id"),
+                        )
+            articles = db.get_articles_for_period(
+                window_start,
+                window_end,
+                limit=100,
+            )
+
         eligible = [
             item
             for item in articles
             if item.get("english_summary")
             and item.get("sinhala_summary")
             and item.get("content_status") != "insufficient_content"
-            and item.get("importance") in {"MEDIUM", "LOW"}
-            and item.get("notification_status") == "digest_eligible"
+            and item.get("analysis_status") != "failed"
+            and item.get("importance") in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
             and is_usable_source_url(
                 item.get("original_url") or item.get("url")
             )
@@ -1536,6 +1613,15 @@ def run_digest(
                 eligible,
                 window_start,
                 window_end,
+                security_events=(
+                    db.get_security_alerts_for_period(
+                        window_start,
+                        window_end,
+                        limit=100,
+                    )
+                    if hasattr(db, "get_security_alerts_for_period")
+                    else []
+                ),
             )
             text = daily_digest.text
             digest_articles = daily_digest.articles

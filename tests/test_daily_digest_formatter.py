@@ -135,11 +135,10 @@ def test_duplicate_urls_are_only_included_once_and_higher_rank_wins():
 
 def test_empty_daily_digest_uses_clean_no_articles_message():
     digest = format_articles([])
-    assert digest.text == (
-        "📰 NEWSBOT — DAILY BRIEFING\n\n"
-        "No new relevant articles were found during this reporting period.\n\n"
-        "Your news monitor is still active."
-    )
+    assert "No new relevant articles were found" in digest.text
+    assert "Reporting period:" in digest.text
+    assert "Artificial Intelligence: 0" in digest.text
+    assert "No important security developments" in digest.text
     assert len(digest.messages) == 1
 
 

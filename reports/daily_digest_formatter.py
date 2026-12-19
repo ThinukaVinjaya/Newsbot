@@ -95,7 +95,7 @@ def _select_articles(
 ) -> list[dict]:
     candidates = []
     for index, article in enumerate(articles):
-        if article.get("importance") not in {"MEDIUM", "LOW"}:
+        if article.get("importance") not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
             continue
         url = _article_url(article)
         if url is None:
@@ -168,10 +168,16 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
         450,
         "The collected analysis does not state why this story matters.",
     )
+    previously_alerted = (
+        article.get("immediate_notification_status") == "sent"
+        or article.get("notification_status") == "sent"
+    )
+    alert_label = "  ·  Previously alerted" if previously_alerted else ""
+    alert_label_plain = "  ·  Previously alerted" if previously_alerted else ""
     html = (
         f"<b>{number}. {escaped_title}</b>\n"
         f"🏷 <b>Category:</b> {escaped_category}\n"
-        f"📰 <b>Source:</b> {escaped_source}\n\n"
+        f"📰 <b>Source:</b> {escaped_source}{escape_telegram_html(alert_label)}\n\n"
         f"📝 <b>Summary:</b>\n{escaped_summary}\n\n"
         f"💡 <b>Why it matters:</b>\n{escaped_impact}\n\n"
         f'🔗 <a href="{escaped_url}">Read original article</a>'
@@ -179,7 +185,7 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
     plain = (
         f"{number}. {title}\n"
         f"🏷 Category: {category}\n"
-        f"📰 Source: {source}\n\n"
+        f"📰 Source: {source}{alert_label_plain}\n\n"
         f"📝 Summary:\n{summary}\n\n"
         f"💡 Why it matters:\n{impact}\n\n"
         f"🔗 Read original article: {source_url}"
@@ -248,6 +254,7 @@ def format_daily_digest(
     period_end: datetime,
     *,
     filter_by_period: bool = True,
+    security_events: list[dict] | None = None,
 ) -> DailyDigest:
     if period_start >= period_end:
         raise ValueError("period_start must be earlier than period_end")
@@ -263,18 +270,55 @@ def format_daily_digest(
         filter_by_period,
     )
     if not selected:
+        local_start = period_start.astimezone(COLOMBO)
+        local_end = period_end.astimezone(COLOMBO)
+        security_events = security_events or []
+        security_lines = [
+            "🛡️ Important cybersecurity developments:",
+        ]
+        for event in security_events[:8]:
+            threat = _plain(event.get("threat"), 220, "Security development")
+            severity = str(event.get("severity") or "BLUE").upper()
+            security_lines.append(f"- {severity}: {threat}")
+        if not security_events:
+            security_lines.append("- No important security developments in this period.")
         empty_text = (
             "📰 NEWSBOT — DAILY BRIEFING\n\n"
+            f"Reporting period: {local_start.strftime('%d %b %Y, %H:%M')} – "
+            f"{local_end.strftime('%d %b %Y, %H:%M')} (Asia/Colombo)\n"
+            "Total analysed news: 0\n"
+            "Artificial Intelligence: 0\n"
+            "Technology: 0\n"
+            "Automation: 0\n"
+            "Astronomy and Space: 0\n\n"
             "No new relevant articles were found during this reporting period.\n\n"
+            + "\n".join(security_lines)
+            + "\n\n"
             "Your news monitor is still active."
+        )
+        empty_html = (
+            "<b>📰 NEWSBOT — DAILY BRIEFING</b>\n\n"
+            f"🕘 Reporting period: {local_start.strftime('%d %b %Y, %H:%M')} – "
+            f"{local_end.strftime('%d %b %Y, %H:%M')} (Asia/Colombo)\n"
+            "<b>📊 OVERVIEW</b>\n"
+            "Total analysed news: 0\n"
+            "Artificial Intelligence: 0\nTechnology: 0\n"
+            "Automation: 0\nAstronomy and Space: 0\n\n"
+            "No new relevant articles were found during this reporting period.\n\n"
+            "<b>🛡️ CYBERSECURITY</b>\n"
+            + (
+                "\n".join(
+                    f"• {_escaped(event.get('threat'), 220, 300, 'Security development')}"
+                    for event in security_events[:8]
+                )
+                if security_events
+                else "• No important security developments in this period."
+            )
+            + "\n\nYour news monitor is still active."
         )
         return DailyDigest(
             text=empty_text,
-            messages=[
-                "<b>📰 NEWSBOT — DAILY BRIEFING</b>\n\n"
-                "No new relevant articles were found during this reporting period.\n\n"
-                "Your news monitor is still active."
-            ],
+            messages=[empty_html],
             articles=[],
         )
 
@@ -347,6 +391,57 @@ def format_daily_digest(
         )
     )
     text_blocks.append("🇱🇰 සිංහල සාරාංශය\n\n" + "\n\n".join(sinhala_lines))
+
+    security_events = security_events or []
+    ranked_security = sorted(
+        [
+            event for event in security_events
+            if str(event.get("severity") or "").upper()
+            in {"RED", "ORANGE", "BLUE", "GREEN"}
+        ],
+        key=lambda event: (
+            {"GREEN": 0, "BLUE": 1, "ORANGE": 2, "RED": 3}.get(
+                str(event.get("severity") or "").upper(),
+                0,
+            ),
+            str(event.get("created_at") or ""),
+        ),
+        reverse=True,
+    )[:8]
+    if ranked_security:
+        security_html = ["<b>🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS</b>"]
+        security_text = ["🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS"]
+        for event in ranked_security:
+            severity = str(event.get("severity") or "BLUE").upper()
+            threat = _plain(event.get("threat"), 220, "Security development")
+            affected = event.get("affected_systems")
+            affected_text = (
+                ", ".join(str(item) for item in affected[:4])
+                if isinstance(affected, list)
+                else ""
+            )
+            why = _plain(
+                event.get("why_it_matters"),
+                300,
+                "Verified defensive context is available in the official source.",
+            )
+            security_html.append(
+                f"<b>{escape_telegram_html(severity)} — "
+                f"{_escaped(event.get('threat'), 220, 300, 'Security development')}</b>\n"
+                f"{_escaped(event.get('why_it_matters'), 300, 500, why)}"
+                + (
+                    f"\nAffected: {_escaped(affected_text, 300, 400, '')}"
+                    if affected_text
+                    else ""
+                )
+            )
+            security_text.append(
+                f"{severity} — {threat}"
+                + (f"\nAffected: {affected_text}" if affected_text else "")
+                + f"\n{why}"
+            )
+        html_blocks.append("\n\n".join(security_html))
+        text_blocks.append("\n\n".join(security_text))
 
     takeaways = _takeaways(top_articles)
     if takeaways:
