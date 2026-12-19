@@ -1,8 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from pymongo.errors import DuplicateKeyError
-
 from services.deduplication_service import url_fingerprint
 from services.mongodb_service import MongoDBService
 from utils.url_utils import article_id
@@ -683,24 +681,47 @@ def test_notification_reservation_is_an_atomic_lease_claim():
 
 def test_execution_lock_is_atomic_and_released_only_by_its_owner():
     class Locks:
-        query = None
-        update = None
-        deleted = None
+        def __init__(self):
+            self.document = None
+            self.queries = []
+            self.updates = []
+            self.deleted = None
 
         def find_one_and_update(
             self,
             query,
             update,
-            upsert,
-            return_document,
+            upsert=False,
+            return_document=None,
         ):
-            self.query = query
-            self.update = update
+            self.queries.append(query)
+            self.updates.append(update)
+            if "$or" in query:
+                if self.document is None:
+                    return None
+                lease_until = self.document.get("lease_until")
+                if lease_until is None or lease_until <= query["$or"][0]["lease_until"]["$lte"]:
+                    self.document.update(update["$set"])
+                    return dict(self.document)
+                return None
             assert upsert is True
-            return {"lease_token": update["$set"]["lease_token"]}
+            if self.document is None:
+                self.document = dict(update["$setOnInsert"])
+            return dict(self.document)
+
+        def find_one(self, _query):
+            return dict(self.document) if self.document else None
 
         def delete_one(self, query):
             self.deleted = query
+            if (
+                self.document
+                and self.document["_id"] == query["_id"]
+                and self.document["lease_token"] == query["lease_token"]
+            ):
+                self.document = None
+                return SimpleNamespace(deleted_count=1)
+            return SimpleNamespace(deleted_count=0)
 
     service = MongoDBService("", "test", client=Client())
     service.bot_state = Locks()
@@ -708,12 +729,17 @@ def test_execution_lock_is_atomic_and_released_only_by_its_owner():
     token = service.acquire_execution_lock("monitor")
 
     assert token
-    assert service.bot_state.query["_id"] == "execution_lock:monitor"
-    assert service.bot_state.query["$or"] == [
-        {"lease_until": {"$lte": service.bot_state.update["$set"]["updated_at"]}},
+    assert service.bot_state.queries[0]["_id"] == "execution_lock:monitor"
+    assert service.bot_state.queries[0]["$or"] == [
+        {"lease_until": {"$lte": service.bot_state.updates[0]["$set"]["updated_at"]}},
         {"lease_until": {"$exists": False}},
     ]
-    assert service.bot_state.update["$set"]["lease_until"] > datetime.now(timezone.utc)
+    lease_until = service.bot_state.document["lease_until"]
+    assert lease_until > datetime.now(timezone.utc)
+    assert lease_until.tzinfo == timezone.utc
+
+    assert service.acquire_execution_lock("monitor") is None
+    assert service.bot_state.document["lease_token"] == token
 
     service.release_execution_lock("monitor", token)
     assert service.bot_state.deleted == {
@@ -724,11 +750,65 @@ def test_execution_lock_is_atomic_and_released_only_by_its_owner():
 
 def test_execution_lock_reports_an_existing_active_lock():
     class Locks:
-        def find_one_and_update(self, *args, **kwargs):
-            raise DuplicateKeyError("an unexpired lock already exists")
+        def __init__(self):
+            self.document = {
+                "_id": "execution_lock:monitor",
+                "lease_token": "active-owner",
+                "lease_until": datetime.now(timezone.utc) + timedelta(minutes=5),
+            }
+
+        def find_one_and_update(self, query, update, **kwargs):
+            if "$or" in query:
+                return None
+            return dict(self.document)
+
+        def find_one(self, _query):
+            return dict(self.document)
 
     service = MongoDBService("", "test", client=Client())
     service.bot_state = Locks()
 
     assert service.acquire_execution_lock("monitor") is None
+    assert service.bot_state.document["lease_token"] == "active-owner"
+
+
+def test_execution_lock_recovers_expired_lease_and_old_owner_cannot_release_it():
+    class Locks:
+        def __init__(self):
+            self.document = {
+                "_id": "execution_lock:monitor",
+                "lease_token": "old-owner",
+                "lease_until": datetime.now(timezone.utc) - timedelta(seconds=1),
+            }
+
+        def find_one_and_update(self, query, update, **kwargs):
+            if "$or" in query:
+                now = query["$or"][0]["lease_until"]["$lte"]
+                if self.document["lease_until"] <= now:
+                    self.document.update(update["$set"])
+                    return dict(self.document)
+                return None
+            return dict(self.document)
+
+        def find_one(self, _query):
+            return dict(self.document)
+
+        def delete_one(self, query):
+            if self.document["lease_token"] == query["lease_token"]:
+                self.document = None
+                return SimpleNamespace(deleted_count=1)
+            return SimpleNamespace(deleted_count=0)
+
+    service = MongoDBService("", "test", client=Client())
+    service.bot_state = Locks()
+
+    new_token = service.acquire_execution_lock("monitor")
+
+    assert new_token
+    assert new_token != "old-owner"
+    assert service.bot_state.document["lease_until"].tzinfo == timezone.utc
+    service.release_execution_lock("monitor", "old-owner")
+    assert service.bot_state.document["lease_token"] == new_token
+    service.release_execution_lock("monitor", new_token)
+    assert service.bot_state.document is None
 

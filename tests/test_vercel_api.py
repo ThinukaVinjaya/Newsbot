@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ class FakeDatabase:
         self.digest_updates = []
         self.articles = []
         self.queued_articles = []
+        self.execution_lock_releases = []
 
     def initialize(self):
         pass
@@ -67,7 +69,7 @@ class FakeDatabase:
         return "test-lock"
 
     def release_execution_lock(self, _key, _token):
-        pass
+        self.execution_lock_releases.append((_key, _token))
 
     def reserve_digest(self, _digest_type, _period_key):
         return True
@@ -259,8 +261,14 @@ def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
 ):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     database, _telegram = configure_task_fakes(monkeypatch)
+    database.acquire_execution_lock = lambda _key: "recovered-lock-token"
+    deliveries = []
     monkeypatch.setattr(main, "collect_news", lambda *_args: ([], []))
-    monkeypatch.setattr(main, "deliver_pending_notifications", lambda *_args: 0)
+    monkeypatch.setattr(
+        main,
+        "deliver_pending_notifications",
+        lambda *_args: deliveries.append("called") or 0,
+    )
 
     status, body, _ = api_runtime.dispatch_request(
         "monitor",
@@ -278,6 +286,10 @@ def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
         "task": "monitor",
     }
     assert database.state["last_execution_completed"]
+    assert database.execution_lock_releases == [
+        ("monitor", "recovered-lock-token")
+    ]
+    assert deliveries == ["called"]
 
 
 def test_monitor_route_reports_candidates_processed_by_existing_monitor(
@@ -317,6 +329,24 @@ def test_monitor_route_reports_candidates_processed_by_existing_monitor(
     assert body["alert_count"] == 0
 
 
+def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
+    database, _telegram = configure_task_fakes(monkeypatch)
+
+    class FailedSecurityMonitor:
+        def __init__(self, *_args):
+            pass
+
+        def run(self):
+            raise RuntimeError("security source stage failed")
+
+    monkeypatch.setattr(main, "SecurityMonitorService", FailedSecurityMonitor)
+
+    with pytest.raises(RuntimeError, match="security source stage failed"):
+        main.run_monitor(Settings.from_env())
+
+    assert database.execution_lock_releases == [("monitor", "test-lock")]
+
+
 def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
     monkeypatch.setenv("NEWSBOT_CRON_SECRET", "test-secret")
     database, _telegram = configure_task_fakes(monkeypatch)
@@ -331,6 +361,21 @@ def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
     assert status == 409
     assert body["status"] == "skipped"
     assert body["error"] == "task_already_running"
+
+
+def test_monitor_cli_exits_nonzero_when_lock_skips_monitor(monkeypatch):
+    monkeypatch.setattr(
+        main.Settings,
+        "from_env",
+        lambda **_kwargs: SimpleNamespace(),
+    )
+    monkeypatch.setattr(main, "run_monitor", lambda _settings: None)
+    monkeypatch.setattr(sys, "argv", ["main.py", "monitor"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        main.main()
+
+    assert exc_info.value.code == 2
 
 
 @pytest.mark.parametrize("task", ["daily", "weekly"])

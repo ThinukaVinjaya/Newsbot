@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from services.mongodb_service import EXECUTION_LOCK_LEASE_SECONDS
+
 
 WORKFLOWS = Path(__file__).parents[1] / ".github" / "workflows"
 
@@ -45,6 +47,9 @@ def test_news_monitor_limits_gemini_work_per_scheduled_run():
     assert 'MAX_ARTICLES_PER_RUN: "8"' in workflow
     assert 'cron: "7,22,37,52 * * * *"' in workflow
     assert "timeout-minutes: 12" in workflow
+    assert EXECUTION_LOCK_LEASE_SECONDS > 12 * 60
+    assert "group: personal-news-assistant-news-monitor\n" in workflow
+    assert "cancel-in-progress: false" in workflow
 
 
 def test_news_monitor_dispatch_input_and_completion_reporting():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import logging
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
@@ -9,6 +10,10 @@ from pymongo.errors import DuplicateKeyError
 from services.deduplication_service import content_hash, url_fingerprint
 from utils.date_utils import parse_date, utc_now
 from utils.url_utils import article_id, normalize_url
+
+LOG = logging.getLogger(__name__)
+# The GitHub Actions monitor timeout is 12 minutes; retain an 8-minute crash margin.
+EXECUTION_LOCK_LEASE_SECONDS = 20 * 60
 
 
 class MongoDBService:
@@ -1405,7 +1410,7 @@ class MongoDBService:
     def acquire_execution_lock(
         self,
         key: str,
-        lease_seconds: int = 1200,
+        lease_seconds: int = EXECUTION_LOCK_LEASE_SECONDS,
     ) -> str | None:
         if not key:
             raise ValueError("Execution lock key is required")
@@ -1414,45 +1419,132 @@ class MongoDBService:
 
         now = utc_now()
         token = uuid4().hex
+        lock_id = f"execution_lock:{key}"
+        lease_until = now + timedelta(seconds=lease_seconds)
+        lock_fields = {
+            "lease_token": token,
+            "lease_until": lease_until,
+            "updated_at": now,
+        }
+        previous_lock = self.bot_state.find_one({"_id": lock_id}) or {}
 
+        # Reclaim only a lock whose lease is already expired (or a legacy
+        # lock without a lease). The conditional update is the ownership gate.
         try:
-            lock = self.bot_state.find_one_and_update(
+            expired_lock = self.bot_state.find_one_and_update(
                 {
-                    "_id": f"execution_lock:{key}",
+                    "_id": lock_id,
                     "$or": [
                         {"lease_until": {"$lte": now}},
                         {"lease_until": {"$exists": False}},
                     ],
                 },
+                {"$set": lock_fields},
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            expired_lock = None
+
+        if expired_lock and expired_lock.get("lease_token") == token:
+            LOG.warning(
+                "Expired execution lock detected key=%s expired_lease_until=%s",
+                key,
+                previous_lock.get("lease_until"),
+            )
+            LOG.warning(
+                "Recovered expired execution lock key=%s new_lease_until=%s",
+                key,
+                lease_until,
+            )
+            return token
+
+        # Create a new lock atomically. Using only _id in this upsert avoids
+        # turning a concurrent active lock into a successful upsert attempt.
+        try:
+            lock = self.bot_state.find_one_and_update(
+                {"_id": lock_id},
                 {
-                    "$set": {
-                        "lease_token": token,
-                        "lease_until": now + timedelta(seconds=lease_seconds),
-                        "updated_at": now,
+                    "$setOnInsert": {
+                        "_id": lock_id,
+                        **lock_fields,
                     }
                 },
                 upsert=True,
                 return_document=ReturnDocument.AFTER,
             )
         except DuplicateKeyError:
-            return None
+            lock = self.bot_state.find_one({"_id": lock_id})
 
-        return (
-            token
-            if lock and lock.get("lease_token") == token
-            else None
+        if lock and lock.get("lease_token") == token:
+            LOG.info(
+                "Acquired execution lock key=%s lease_until=%s",
+                key,
+                lease_until,
+            )
+            return token
+
+        # A conflicting insert can race with expiration. Make one final
+        # conditional claim attempt; active owners still cannot be displaced.
+        try:
+            recovered_lock = self.bot_state.find_one_and_update(
+                {
+                    "_id": lock_id,
+                    "$or": [
+                        {"lease_until": {"$lte": now}},
+                        {"lease_until": {"$exists": False}},
+                    ],
+                },
+                {"$set": lock_fields},
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            recovered_lock = None
+        if recovered_lock and recovered_lock.get("lease_token") == token:
+            LOG.warning(
+                "Expired execution lock detected key=%s expired_lease_until=%s",
+                key,
+                previous_lock.get("lease_until"),
+            )
+            LOG.warning(
+                "Recovered expired execution lock key=%s new_lease_until=%s",
+                key,
+                lease_until,
+            )
+            return token
+
+        lock = self.bot_state.find_one({"_id": lock_id}) or lock or {}
+        current_lease = lock.get("lease_until")
+        if isinstance(current_lease, datetime) and current_lease.tzinfo is None:
+            current_lease = current_lease.replace(tzinfo=timezone.utc)
+        LOG.info(
+            "Execution lock not acquired key=%s reason=%s lease_until=%s",
+            key,
+            (
+                "another run holds an unexpired lease"
+                if current_lease and current_lease > now
+                else "lock state changed during acquisition"
+            ),
+            current_lease,
         )
+        return None
 
     def release_execution_lock(self, key: str, token: str) -> None:
         if not key or not token:
             raise ValueError("Execution lock key and token are required")
 
-        self.bot_state.delete_one(
+        result = self.bot_state.delete_one(
             {
                 "_id": f"execution_lock:{key}",
                 "lease_token": token,
             }
         )
+        if getattr(result, "deleted_count", 0):
+            LOG.info("Released execution lock key=%s", key)
+        else:
+            LOG.warning(
+                "Execution lock release skipped key=%s reason=owner_mismatch_or_expired",
+                key,
+            )
 
     # --------------------------------------------------
     # DIGESTS

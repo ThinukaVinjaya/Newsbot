@@ -1122,7 +1122,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int] | None:
         lock_token = db.acquire_execution_lock("monitor")
 
         if lock_token is None:
-            LOG.info("Skipping monitor: another monitor run is active")
+            LOG.info(
+                "Skipping monitor: execution lock was not acquired; "
+                "lock service logged the lease state"
+            )
             return None
 
         _record_health(
@@ -1818,8 +1821,14 @@ def main() -> None:
     elif args.task == "monitor":
 
         result = run_monitor(settings)
+        if result is None:
+            LOG.error(
+                "Monitor did not run because another execution holds the lock; "
+                "exiting with a non-zero status"
+            )
+            raise SystemExit(2)
         output_path = os.getenv("GITHUB_OUTPUT")
-        if output_path and result:
+        if output_path:
             status = result.get("status", "failed")
             if status not in {"succeeded", "no_new_articles"}:
                 status = "failed"

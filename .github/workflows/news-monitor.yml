@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: personal-news-assistant-news-monitor-${{ github.ref }}
+  group: personal-news-assistant-news-monitor
   cancel-in-progress: false
 
 jobs:
