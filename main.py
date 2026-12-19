@@ -1713,6 +1713,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "last_notification_delivery_messages_sent",
                 0,
             ),
+            "telegram_message_parts_sent": (
+                db.get_state("last_notification_delivery_messages_sent", 0)
+                + security_metrics.get("security_telegram_message_parts_sent", 0)
+            ),
             "article_notifications_by_category": article_notification_by_category,
             "telegram_notifications_failed": db.get_state(
                 "last_notification_delivery_failed",
@@ -1720,15 +1724,78 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             ) + security_metrics["security_alert_delivery_failures"],
             "security_alerts_detected": security_metrics["security_alerts_detected"],
             "security_alerts_delivered": security_metrics["security_alerts_delivered"],
+            "security_alert_delivery_failures": security_metrics[
+                "security_alert_delivery_failures"
+            ],
+            "security_notification_batches_sent": security_metrics.get(
+                "security_notification_batches_sent",
+                0,
+            ),
+            "security_incidents_delivered": security_metrics.get(
+                "security_incidents_delivered",
+                0,
+            ),
+            "security_incidents_failed": security_metrics.get(
+                "security_incidents_failed",
+                0,
+            ),
+            "security_alert_updates_sent": security_metrics.get(
+                "security_alert_updates_sent",
+                0,
+            ),
+            "security_alerts_queued": security_metrics.get(
+                "security_alerts_queued",
+                0,
+            ),
+            "security_alert_updates_queued": security_metrics.get(
+                "security_alert_updates_queued",
+                0,
+            ),
+            "security_severity_escalations": security_metrics.get(
+                "security_severity_escalations",
+                0,
+            ),
+            "security_telegram_message_parts_sent": security_metrics.get(
+                "security_telegram_message_parts_sent",
+                0,
+            ),
+            "security_alert_retries": security_metrics.get(
+                "security_alert_retries",
+                0,
+            ),
+            "security_alerts_pending": security_metrics.get(
+                "security_alerts_pending",
+                0,
+            ),
+            "security_alerts_failed": security_metrics.get(
+                "security_alerts_failed",
+                0,
+            ),
+            "security_sinhala_validation_failures": security_metrics.get(
+                "security_sinhala_validation_failures",
+                0,
+            ),
+            "security_incomplete_bilingual_alerts": security_metrics.get(
+                "security_incomplete_bilingual_alerts",
+                0,
+            ),
             "security_events_selected": security_metrics.get("security_events_selected", 0),
             "security_events_retained": security_metrics.get("security_events_retained", 0),
             "security_duplicate_events_removed": security_metrics.get("security_duplicate_events_removed", 0),
+            "security_duplicate_alerts_suppressed": security_metrics.get(
+                "security_duplicate_alerts_suppressed",
+                0,
+            ),
             "security_sources_attempted": security_metrics["security_sources_attempted"],
             "security_sources_failed": security_metrics["security_sources_failed"],
             "red_alerts_detected": security_metrics["red_alerts_detected"],
             "red_alerts_delivered": security_metrics["red_alerts_delivered"],
             "orange_alerts_detected": security_metrics["orange_alerts_detected"],
             "orange_alerts_delivered": security_metrics["orange_alerts_delivered"],
+            "blue_alerts_detected": security_metrics.get("blue_alerts_detected", 0),
+            "blue_alerts_delivered": security_metrics.get("blue_alerts_delivered", 0),
+            "green_alerts_detected": security_metrics.get("green_alerts_detected", 0),
+            "green_alerts_delivered": security_metrics.get("green_alerts_delivered", 0),
         }
         db.set_state("last_run_metrics", metrics)
         LOG.info("Reliability metrics: %s", metrics)

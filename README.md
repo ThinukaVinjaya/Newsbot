@@ -35,7 +35,8 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Immediate Telegram delivery uses the same durable article notification state and atomic delivery reservation as retries; successfully sent messages are not re-sent, and failed attempts remain retryable.
 - A MongoDB-backed article queue persists discoveries before extraction or Gemini processing, retries temporary failures with capped backoff, and recovers expired processing leases.
 - Gemini retries transient HTTP and timeout failures with exponential jitter. A MongoDB-persisted circuit breaker pauses article processing during sustained outages while leaving queued work available for later runs.
-- Official-source cybersecurity alerts are fetched independently of Gemini, deduplicated and queued in MongoDB, and retried after Telegram delivery failures. CISA KEV findings are ORANGE; CVSS alone never produces RED. RED requires explicit active-exploitation evidence from a verified CISA or CERT/CC source.
+- Official-source cybersecurity alerts are fetched independently of Gemini, deduplicated and queued in MongoDB, and retried after Telegram delivery failures. Reusable severity templates include incident IDs, confidence basis, affected systems, exploitation status, verified sources, defensive actions, explicit unknowns, available dates, and English/Sinhala explanations. BLUE alerts use a concise English summary; higher-priority and resolved alerts include the detailed structured explanation. Telegram HTML is escaped, links are restricted to trusted source domains, and multipart delivery records per-part progress for retry.
+- CISA KEV findings are ORANGE; CVSS alone never produces RED. RED requires explicit active-exploitation evidence from a verified CISA or CERT/CC source. Delivery metrics distinguish incidents, notification batches, message parts, retries, and pending or failed alerts.
 - MongoDB indexes, notification and monitor reservations, duplicate Telegram webhook update protection, and TTL cleanup indexes.
 - A daily MongoDB retention cleanup at 03:00 UTC, with a manual `workflow_dispatch` option and storage-usage reporting.
 - `/start`, `/help`, `/latest`, `/daily`, `/weekly`, `/sources`, and `/status` commands, restricted to the configured Telegram user ID.
@@ -198,10 +199,11 @@ is ongoing. NVD CVSS scores can make an alert ORANGE but cannot alone make it
 RED. RED requires explicit active-exploitation wording in verified CISA or
 CERT/CC evidence. GREEN requires explicit verified resolution evidence; the
 current adapters do not infer resolution merely from an advisory becoming old.
-Alerts retain official references, affected products when provided, and fixed
-English/Sinhala defensive instructions. Telegram delivery failures are retried;
-Telegram cannot guarantee exactly-once delivery if the network response is lost
-after a message was accepted.
+Alerts retain official references, affected products when provided, and
+incident-aware English/Sinhala defensive guidance. Multipart Telegram delivery
+persists sent message IDs and resumes at the first unconfirmed part after a
+retry. Telegram cannot guarantee exactly-once delivery if a message was
+accepted but the connection failed before its message ID or progress was stored.
 
 Weekly reports use the same safe, section-based Telegram delivery and ranking rules,
 with top-story context, remaining category-grouped bilingual coverage, cybersecurity

@@ -48,6 +48,13 @@ class FakeDatabase:
         assert limit > 0
         return []
 
+    def get_security_alert_metrics(self):
+        return {"pending": 0, "sending": 0, "retry": 0, "failed": 0}
+
+    def record_security_alert_progress(self, alert_ids, **kwargs):
+        assert alert_ids
+        return len(alert_ids)
+
 
 def test_cvss_alone_never_produces_red_and_cisa_kev_is_orange():
     assert classify_security_event(
@@ -195,7 +202,34 @@ def test_cisa_kev_event_contains_verified_scope_and_bilingual_guidance(monkeypat
     assert alert["protective_actions"] == ["Apply the vendor patch."]
     assert any(ord(character) > 127 for character in alert["sinhala_explanation"])
     assert any(ord(character) > 127 for character in alert["sinhala_actions"])
+    assert alert["confidence_status"] == "CORROBORATED"
+    assert "NIST" in alert["confidence_basis"]
+    assert alert["published_at"].tzinfo == timezone.utc
     assert alert["sources"][0]["url"].startswith("https://")
+
+
+def test_persist_keeps_source_dates_utc_aware():
+    service = SecurityMonitorService(FakeDatabase(), object())
+    published = datetime(2026, 12, 18, 8, tzinfo=timezone.utc)
+    updated = datetime(2026, 12, 18, 11, tzinfo=timezone.utc)
+
+    alert = service._persist({
+        "source_id": "nvd_cve",
+        "identifier": "CVE-2026-12345",
+        "threat": "CVE-2026-12345",
+        "sources": [{
+            "source_id": "nvd_cve",
+            "name": "NIST NVD",
+            "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-12345",
+        }],
+        "published_at": published,
+        "source_updated_at": updated,
+    })
+
+    assert alert["published_at"] == published
+    assert alert["source_updated_at"] == updated
+    assert alert["confidence_status"] == "VERIFIED"
+    assert alert["resolution_status"] == "NOT_CONFIRMED_RESOLVED"
 
 
 def test_security_sources_record_outage_and_recover_on_next_run(monkeypatch):
@@ -262,7 +296,11 @@ def test_one_run_sends_one_consolidated_message_with_two_maximum_events():
                     "what_happened": "Verified security development.",
                     "why_it_matters": "Systems may require defensive review.",
                     "confidence": "OFFICIAL",
+                    "active_exploitation_verified": index == 0,
+                    "active_exploitation_source_id": "cisa" if index == 0 else None,
                     "detection_time": "2026-12-18 12:00 UTC",
+                    "sinhala_explanation": "නිල මූලාශ්‍රයේ ආරක්ෂක තොරතුරු.",
+                    "sinhala_actions": "නිල උපදෙස් අනුගමනය කරන්න.",
                     "sources": [{
                         "name": "CISA",
                         "source_id": "cisa",
@@ -285,6 +323,7 @@ def test_one_run_sends_one_consolidated_message_with_two_maximum_events():
     class Telegram:
         def send_html_messages(self, messages):
             sent.extend(messages)
+            return [100 + len(sent)]
 
     result = SecurityMonitorService(Database(), Telegram())._deliver_pending()
 
@@ -309,6 +348,8 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
                 "what_happened": "Official source confirms active exploitation.",
                 "why_it_matters": "Affected services need mitigation.",
                 "confidence": "OFFICIAL",
+                "active_exploitation_verified": True,
+                "active_exploitation_source_id": "cisa",
                 "detection_time": "2026-12-18 12:00 UTC",
                 "protective_actions": ["Apply the official mitigation."],
                 "english_actions": "Apply the official mitigation.",
@@ -335,16 +376,12 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
 
     result = service._deliver_pending()
 
-    assert result == {
-        "sent": 0,
-        "failed": 1,
-        "red": 0,
-        "orange": 0,
-        "blue": 0,
-        "green": 0,
-        "selected": 1,
-        "retained": 0,
-    }
+    assert result["sent"] == 0
+    assert result["failed"] == 1
+    assert result["incidents_failed"] == 1
+    assert result["parts_sent"] == 0
+    assert result["selected"] == 1
+    assert result["retained"] == 0
     assert database.finished == [
         (
             "alert-1",
@@ -355,3 +392,130 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
             },
         )
     ]
+
+
+def test_partial_multipart_delivery_resumes_without_resending_sent_parts():
+    alert = {
+        "alert_id": "alert-long",
+        "incident_fingerprint": "incident-long-12345678",
+        "identifier": "CVE-2026-12345",
+        "severity": "BLUE",
+        "threat": "Long advisory",
+        "what_happened": "Verified source details. " * 1200,
+        "why_it_matters": "Review affected systems.",
+        "confidence_status": "VERIFIED",
+        "confidence_basis": "Official advisory.",
+        "sinhala_explanation": "නිල උපදේශනයේ තොරතුරු පරීක්ෂා කරන්න.",
+        "sinhala_actions": "නිල උපදෙස් අනුගමනය කරන්න.",
+        "sources": [{
+            "name": "Official source",
+            "source_id": "cisa",
+            "url": "https://www.cisa.gov/advisories/example",
+        }],
+        "delivery_attempts": 0,
+        "delivery_status": "PENDING",
+    }
+
+    class Database(FakeDatabase):
+        def __init__(self):
+            super().__init__()
+            self.alert = dict(alert)
+
+        def claim_pending_security_alerts(self, limit):
+            assert limit == 40
+            self.alert["delivery_status"] = "SENDING"
+            self.alert["delivery_attempts"] += 1
+            return [dict(self.alert)]
+
+        def record_security_alert_progress(
+            self,
+            alert_ids,
+            *,
+            batch_id,
+            next_part_index,
+            total_parts,
+            message_ids,
+        ):
+            assert alert_ids == [self.alert["alert_id"]]
+            self.alert.update({
+                "delivery_batch_id": batch_id,
+                "delivery_part_index": next_part_index,
+                "delivery_parts_total": total_parts,
+                "delivery_message_ids": list(message_ids),
+            })
+            return 1
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            assert alert_id == self.alert["alert_id"]
+            self.alert["delivery_status"] = (
+                "SENT" if kwargs["succeeded"] else "RETRY"
+            )
+
+        def get_security_alert_metrics(self):
+            status = self.alert["delivery_status"].lower()
+            return {status: 1}
+
+    class Telegram:
+        def __init__(self):
+            self.calls = 0
+            self.sent = []
+
+        def send_html_messages(self, messages):
+            assert len(messages) == 1
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("temporary Telegram error")
+            self.sent.append(messages[0])
+            return [700 + len(self.sent)]
+
+    database = Database()
+    telegram = Telegram()
+    service = SecurityMonitorService(database, telegram)
+
+    first = service._deliver_pending()
+    first_part = telegram.sent[0]
+    assert first["failed"] == 1
+    assert first["parts_sent"] == 1
+    assert database.alert["delivery_part_index"] == 1
+    assert database.alert["delivery_message_ids"] == [701]
+
+    second = service._deliver_pending()
+
+    assert second["sent"] == 1
+    assert second["incidents_sent"] == 1
+    assert second["parts_sent"] > 0
+    assert telegram.sent[1] != first_part
+    assert database.alert["delivery_status"] == "SENT"
+
+
+def test_incomplete_sinhala_alert_is_recorded_and_not_sent():
+    class Database(FakeDatabase):
+        def claim_pending_security_alerts(self, limit):
+            return [{
+                "alert_id": "alert-no-sinhala",
+                "severity": "BLUE",
+                "threat": "Incomplete alert",
+                "what_happened": "The official source published an advisory.",
+                "sources": [{
+                    "source_id": "cisa",
+                    "name": "CISA",
+                    "url": "https://www.cisa.gov/advisories/example",
+                }],
+                "delivery_attempts": 1,
+            }]
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            self.finished = (alert_id, kwargs)
+
+    class Telegram:
+        def send_html_messages(self, _messages):
+            raise AssertionError("Invalid bilingual alert must not be sent")
+
+    database = Database()
+    result = SecurityMonitorService(database, Telegram())._deliver_pending()
+
+    assert result["failed"] == 1
+    assert result["sinhala_validation_failures"] == 1
+    assert result["incomplete_bilingual_alerts"] == 1
+    assert database.finished[0] == "alert-no-sinhala"
+    assert database.finished[1]["error"] == "BilingualAlertValidationError"

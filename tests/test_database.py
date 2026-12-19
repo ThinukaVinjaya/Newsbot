@@ -407,14 +407,24 @@ def test_security_alert_enqueue_is_idempotent_and_tracks_severity():
     assert service.enqueue_security_alerts(alerts) == {
         "enqueued": 2,
         "duplicates": 0,
+        "updated": 0,
+        "severity_escalated": 0,
+        "suppressed": 0,
         "red": 1,
         "orange": 1,
+        "blue": 0,
+        "green": 0,
     }
     assert service.enqueue_security_alerts(alerts) == {
         "enqueued": 0,
         "duplicates": 2,
+        "updated": 0,
+        "severity_escalated": 0,
+        "suppressed": 2,
         "red": 0,
         "orange": 0,
+        "blue": 0,
+        "green": 0,
     }
     assert {
         document["delivery_status"]
@@ -461,12 +471,171 @@ def test_cisa_evidence_escalates_existing_cvss_alert_without_losing_deduplicatio
     assert result == {
         "enqueued": 0,
         "duplicates": 1,
+        "updated": 1,
+        "severity_escalated": 0,
+        "suppressed": 0,
         "red": 0,
         "orange": 1,
+        "blue": 0,
+        "green": 0,
     }
     assert service.security_alerts.document["delivery_status"] == "PENDING"
     assert service.security_alerts.document["cisa_known_exploited"] is True
     assert len(service.security_alerts.document["sources"]) == 2
+
+
+def test_severity_escalation_and_verified_resolution_are_requeued_as_updates():
+    class Alerts:
+        def __init__(self):
+            self.document = {
+                "alert_id": "cve-id",
+                "severity": "ORANGE",
+                "delivery_status": "SENT",
+                "delivery_attempts": 2,
+                "delivery_part_index": 3,
+                "delivery_parts_total": 3,
+                "delivery_message_ids": [11, 12, 13],
+                "delivery_batch_id": "old-batch",
+                "confidence_status": "CORROBORATED",
+                "confidence_basis": "CISA and NIST records corroborate the CVE.",
+                "affected_systems": ["Vendor product"],
+                "protective_actions": ["Apply the vendor's mitigation."],
+                "required_action": "Apply the vendor's mitigation.",
+                "sources": [{"url": "https://www.cisa.gov/advisories/example"}],
+            }
+
+        def find_one(self, _query):
+            return self.document
+
+        def update_one(self, _query, update):
+            self.document.update(update["$set"])
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+    common = {
+        "alert_id": "cve-id",
+        "sources": [{"url": "https://www.cisa.gov/advisories/example"}],
+    }
+
+    escalated = service.enqueue_security_alerts(
+        [{
+            **common,
+            "severity": "RED",
+            "active_exploitation_verified": True,
+            "active_exploitation_source_id": "cisa",
+            "what_happened": "Officially verified active exploitation.",
+        }]
+    )
+    assert escalated["severity_escalated"] == 1
+    assert service.security_alerts.document["delivery_status"] == "PENDING"
+    assert service.security_alerts.document["delivery_update_kind"] == "severity_escalation"
+    assert service.security_alerts.document["delivery_part_index"] == 0
+    assert service.security_alerts.document["delivery_message_ids"] == []
+
+    service.enqueue_security_alerts(
+        [{
+            **common,
+            "severity": "BLUE",
+            "confidence_status": "VERIFIED",
+            "what_happened": "A lower-priority source-only observation.",
+            "affected_systems": [],
+            "protective_actions": [],
+            "required_action": None,
+            "sources": [
+                {"url": "https://nvd.nist.gov/record"},
+            ],
+        }]
+    )
+    assert service.security_alerts.document["severity"] == "RED"
+    assert service.security_alerts.document["what_happened"] == (
+        "Officially verified active exploitation."
+    )
+    assert service.security_alerts.document["active_exploitation_verified"] is True
+    assert service.security_alerts.document["confidence_status"] == "CORROBORATED"
+    assert "CISA and NIST" in service.security_alerts.document["confidence_basis"]
+    assert service.security_alerts.document["affected_systems"] == ["Vendor product"]
+    assert service.security_alerts.document["protective_actions"] == [
+        "Apply the vendor's mitigation."
+    ]
+
+    service.security_alerts.document["delivery_status"] = "SENT"
+    resolved = service.enqueue_security_alerts(
+        [{
+            **common,
+            "severity": "GREEN",
+            "resolved_verified": True,
+            "resolution_status": "VERIFIED_RESOLVED",
+            "what_changed": "The vendor confirms the fix is available.",
+        }]
+    )
+    assert resolved["updated"] == 1
+    assert service.security_alerts.document["delivery_status"] == "PENDING"
+    assert service.security_alerts.document["delivery_update_kind"] == "resolution_update"
+
+
+def test_security_delivery_progress_persists_parts_and_message_ids():
+    class Alerts:
+        def __init__(self):
+            self.document = {
+                "alert_id": "alert-1",
+                "delivery_status": "SENDING",
+            }
+
+        def update_many(self, query, update):
+            assert query["alert_id"]["$in"] == ["alert-1"]
+            assert query["delivery_status"] == "SENDING"
+            self.document.update(update["$set"])
+            return SimpleNamespace(matched_count=1)
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+
+    matched = service.record_security_alert_progress(
+        ["alert-1"],
+        batch_id="batch-123",
+        next_part_index=2,
+        total_parts=3,
+        message_ids=[41, 42],
+    )
+
+    assert matched == 1
+    assert service.security_alerts.document["delivery_part_index"] == 2
+    assert service.security_alerts.document["delivery_parts_total"] == 3
+    assert service.security_alerts.document["delivery_message_ids"] == [41, 42]
+
+
+def test_new_incident_update_during_send_is_requeued_even_if_old_send_fails():
+    class Alerts:
+        def __init__(self):
+            self.document = {
+                "alert_id": "alert-1",
+                "delivery_status": "SENDING",
+                "delivery_attempts": 4,
+                "delivery_update_pending": True,
+            }
+
+        def update_one(self, query, update):
+            if query.get("delivery_update_pending") is True:
+                self.document.update(update["$set"])
+                self.document.pop("delivery_update_pending", None)
+                return SimpleNamespace(matched_count=1)
+            self.document.update(update["$set"])
+            return SimpleNamespace(matched_count=1)
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+
+    status = service.finish_security_alert(
+        "alert-1",
+        succeeded=False,
+        attempts=4,
+        error="RuntimeError",
+    )
+
+    assert status == "PENDING"
+    assert service.security_alerts.document["delivery_status"] == "PENDING"
+    assert service.security_alerts.document["delivery_attempts"] == 0
+    assert service.security_alerts.document["delivery_part_index"] == 0
 
 
 def test_security_alert_delivery_failure_is_scheduled_for_retry():

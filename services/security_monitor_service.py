@@ -13,9 +13,9 @@ from bs4 import BeautifulSoup
 
 from collectors.article_extractor import validate_public_http_url
 from services.telegram_formatters import (
-    format_security_alert,
     format_security_alerts,
 )
+from services.security_alert_renderer import BilingualAlertValidationError
 from utils.date_utils import parse_date, utc_now
 from utils.telegram_utils import SAFE_MESSAGE_LIMIT, telegram_text_length
 
@@ -41,6 +41,14 @@ NEGATED_EXPLOITATION_PATTERN = re.compile(
     r"being exploited)\b",
     re.IGNORECASE,
 )
+TRUSTED_SECURITY_DOMAINS = {
+    "cisa": ("cisa.gov",),
+    "cisa_kev": ("cisa.gov",),
+    "nvd_cve": ("nist.gov",),
+    "cert_cc": ("cert.org",),
+    "slcert": ("slcert.gov.lk",),
+    "github_advisories": ("github.com",),
+}
 
 SECURITY_SOURCES = (
     {
@@ -104,15 +112,9 @@ DEFENSIVE_ACTION_SI = (
 
 def classify_security_event(event: dict) -> str:
     sources = event.get("sources") or []
+
     def has_verified_source(source_id: str) -> bool:
-        domains = {
-            "cisa": ("cisa.gov",),
-            "cisa_kev": ("cisa.gov",),
-            "nvd_cve": ("nist.gov",),
-            "cert_cc": ("cert.org",),
-            "slcert": ("slcert.gov.lk",),
-            "github_advisories": ("github.com",),
-        }.get(source_id, ())
+        domains = TRUSTED_SECURITY_DOMAINS.get(source_id, ())
         for source in sources:
             if not isinstance(source, dict) or source.get("source_id") != source_id:
                 continue
@@ -248,6 +250,42 @@ def _source_record(
     }
 
 
+def _confidence_assessment(alert: dict) -> tuple[str, str]:
+    verified = []
+    for source in alert.get("sources") or []:
+        if not isinstance(source, dict):
+            continue
+        source_id = str(source.get("source_id") or "")
+        parsed = urlsplit(str(source.get("url") or ""))
+        hostname = (parsed.hostname or "").lower()
+        domains = TRUSTED_SECURITY_DOMAINS.get(source_id, ())
+        if parsed.scheme == "https" and any(
+            hostname == domain or hostname.endswith("." + domain)
+            for domain in domains
+        ):
+            verified.append(
+                str(source.get("name") or source_id).strip()
+            )
+    verified = list(dict.fromkeys(name for name in verified if name))
+    if len(verified) > 1:
+        label = "CORROBORATED"
+        basis = (
+            "The underlying advisory/CVE is present in multiple official records: "
+            + ", ".join(verified)
+            + ". Exploitation status is assessed separately."
+        )
+    elif verified:
+        label = "VERIFIED"
+        basis = (
+            f"The linked record is published by {verified[0]}; this verifies the "
+            "advisory record, not unreported claims about ongoing attacks."
+        )
+    else:
+        label = "UNCONFIRMED"
+        basis = "No source URL in this record matched the configured official domains."
+    return label, basis
+
+
 class SecurityMonitorService:
     def __init__(self, database, telegram, session=None):
         self.database = database
@@ -312,16 +350,24 @@ class SecurityMonitorService:
                     " ".join(part for part in (vendor, product) if part)
                 ] if vendor or product else [],
                 "protective_actions": [action] if action else [DEFENSIVE_ACTION_EN],
+                "required_action": action or None,
                 "english_explanation": (
                     "Known exploitation is documented by CISA; current exploitation "
                     "status is not established by this catalog entry."
                 ),
                 "sinhala_explanation": (
-                    "CISA විසින් මෙම අවදානම භාවිත කර ඇති බවට වාර්තා කර ඇත. "
-                    "දැනටත් ප්‍රහාර සිදුවන බව මෙම සටහනෙන් තහවුරු නොවේ."
+                    f"CISA විසින් {cve_id} Known Exploited Vulnerabilities (KEV) "
+                    f"නාමාවලියට {item.get('dateAdded')} දින එක් කර ඇත. එයින් මෙම "
+                    "අවදානම භාවිත කළ බව සටහන් වුවද, මේ මොහොතේ ප්‍රහාර සිදුවන බව "
+                    "මෙම සටහනෙන් තහවුරු නොවේ."
+                ),
+                "sinhala_why_it_matters": (
+                    "මෙම අවදානම බලපෑමට ලක්විය හැකි පද්ධතිවල තිබේදැයි පරීක්ෂා කර, "
+                    "CISA සහ නිෂ්පාදකයාගේ නිල remediation උපදෙස් අනුගමනය කරන්න."
                 ),
                 "english_actions": DEFENSIVE_ACTION_EN,
                 "sinhala_actions": DEFENSIVE_ACTION_SI,
+                "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
                 "confidence": "OFFICIAL CISA CATALOG",
                 "detection_time": item.get("dateAdded"),
                 "published_at": added,
@@ -331,7 +377,11 @@ class SecurityMonitorService:
                         "name": "CISA Known Exploited Vulnerabilities",
                         "url": CISA_KEV_URL,
                     },
-                    {"name": "NIST NVD CVE record", "url": url},
+                    {
+                        "source_id": "nvd_cve",
+                        "name": "NIST NVD CVE record",
+                        "url": url,
+                    },
                 ],
                 "cisa_known_exploited": True,
             }
@@ -417,15 +467,20 @@ class SecurityMonitorService:
                         "alone is not evidence that the vulnerability is being exploited."
                     ),
                     "sinhala_explanation": (
-                        "මෙම දැනුම්දීම NVD හි බරපතළතා ඇගයීම මත පදනම් වේ. "
-                        "CVSS අගය පමණක් අවදානම භාවිත කරන බවට සාක්ෂියක් නොවේ."
+                        f"NVD හි {cve_id} වාර්තාව CVSS {score:.1f} බරපතළතා අගයක් "
+                        "දක්වයි. මෙම අගය තාක්ෂණික බරපතළතාව පෙන්වන අතර, සක්‍රීය "
+                        "ප්‍රහාරයක් සිදුවන බව තනිවම තහවුරු නොකරයි."
+                    ),
+                    "sinhala_why_it_matters": (
+                        "බලපෑමට ලක්විය හැකි නිෂ්පාදනය සහ අනුවාදය නිෂ්පාදකයාගේ "
+                        "නිල තොරතුරුවලින් තහවුරු කර, නිල උපදෙස් අනුව ක්‍රියා කරන්න."
                     ),
                     "english_actions": DEFENSIVE_ACTION_EN,
                     "sinhala_actions": DEFENSIVE_ACTION_SI,
+                    "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
                     "confidence": "OFFICIAL NVD RECORD",
-                    "published_at": _to_utc(
-                        cve.get("lastModified") or cve.get("published")
-                    ),
+                    "published_at": _to_utc(cve.get("published")),
+                    "source_updated_at": _to_utc(cve.get("lastModified")),
                     "sources": [
                         {
                             "source_id": "nvd_cve",
@@ -473,11 +528,18 @@ class SecurityMonitorService:
                         "This is an advisory notice, not evidence of active exploitation."
                     ),
                     "sinhala_explanation": (
-                        "මෙය ආරක්ෂක උපදේශන දැනුම්දීමකි; සක්‍රීය ප්‍රහාරයක් සිදුවන "
-                        "බවට සාක්ෂියක් නොවේ."
+                        f"CERT/CC විසින් “{title}” පිළිබඳ vulnerability note එකක් "
+                        "ප්‍රකාශ කර ඇත. සබැඳි මූලාශ්‍රවලින් බලපෑමට ලක්වන පද්ධති "
+                        "සහ නිර්දේශ තහවුරු කරන්න; මෙම සටහන පමණක් සක්‍රීය ප්‍රහාරයක් "
+                        "තහවුරු නොකරයි."
+                    ),
+                    "sinhala_why_it_matters": (
+                        "ඔබ භාවිත කරන නිෂ්පාදන බලපෑමට ලක්වන්නේද සහ නිවැරදි කිරීමක් "
+                        "තිබේද යන්න CERT/CC සබැඳි මූලාශ්‍රවලින් තහවුරු කරන්න."
                     ),
                     "english_actions": DEFENSIVE_ACTION_EN,
                     "sinhala_actions": DEFENSIVE_ACTION_SI,
+                    "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
                     "confidence": "OFFICIAL CERT/CC NOTE",
                     "sources": [
                         {
@@ -487,6 +549,7 @@ class SecurityMonitorService:
                         }
                     ],
                     "published_at": published,
+                    "source_updated_at": _to_utc(entry.get("updated")),
                     "active_exploitation_verified": (
                         _explicit_active_exploitation(summary)
                     ),
@@ -553,11 +616,19 @@ class SecurityMonitorService:
                         "A reviewed advisory is not by itself evidence of active exploitation."
                     ),
                     "sinhala_explanation": (
-                        "සමාලෝචනය කළ උපදේශනයක් පමණක් සක්‍රීය ප්‍රහාරයක් පිළිබඳ "
-                        "සාක්ෂියක් නොවේ."
+                        f"GitHub විසින් {identifier} සඳහා සමාලෝචිත ආරක්ෂක උපදේශනයක් "
+                        "ප්‍රකාශ කර ඇත. බලපෑමට ලක්විය හැකි package නම් මූලාශ්‍රයේ "
+                        f"දක්වා ඇත්නම්: {', '.join(affected) or 'මෙම වාර්තාවේ සඳහන් නොවේ'}. "
+                        "බලපෑමට ලක්වන version පරාසය සහ නිවැරදි කිරීම මුල් උපදේශනයෙන් "
+                        "තහවුරු කරන්න. මෙම සමාලෝචනය සක්‍රීය ප්‍රහාරයක් තහවුරු නොකරයි."
+                    ),
+                    "sinhala_why_it_matters": (
+                        "අදාළ package සහ version ඔබගේ dependency ලැයිස්තුව සමඟ "
+                        "සසඳා, maintainer ලබාදුන් නිල remediation උපදෙස් අනුගමනය කරන්න."
                     ),
                     "english_actions": DEFENSIVE_ACTION_EN,
                     "sinhala_actions": DEFENSIVE_ACTION_SI,
+                    "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
                     "confidence": "GITHUB REVIEWED ADVISORY",
                     "sources": [
                         {
@@ -567,6 +638,7 @@ class SecurityMonitorService:
                         }
                     ],
                     "published_at": published,
+                    "source_updated_at": _to_utc(item.get("updated_at")),
                 }
             )
         return alerts
@@ -609,11 +681,17 @@ class SecurityMonitorService:
                         "Review the original Sri Lanka CERT advisory for verified details."
                     ),
                     "sinhala_explanation": (
-                        "තහවුරු කළ තොරතුරු සඳහා ශ්‍රී ලංකා CERT හි මුල් උපදේශනය "
-                        "පරීක්ෂා කරන්න."
+                        f"ශ්‍රී ලංකා CERT විසින් {match.group(0).upper()} සම්බන්ධ "
+                        f"උපදේශනයක් {title} යන ශීර්ෂයෙන් පළ කර ඇත. බලපෑමට ලක්විය "
+                        "හැකි නිෂ්පාදන සහ නිර්දේශ තහවුරු කිරීමට මුල් උපදේශනය කියවන්න."
+                    ),
+                    "sinhala_why_it_matters": (
+                        "ඔබ භාවිත කරන පද්ධතිවලට මෙම උපදේශනය අදාළදැයි මුල් ශ්‍රී ලංකා "
+                        "CERT නිවේදනයෙන් තහවුරු කර, එහි නිල උපදෙස් අනුගමනය කරන්න."
                     ),
                     "english_actions": DEFENSIVE_ACTION_EN,
                     "sinhala_actions": DEFENSIVE_ACTION_SI,
+                    "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
                     "confidence": "SRI LANKA CERT NOTICE",
                     "published_at": published,
                     "sources": [
@@ -629,6 +707,9 @@ class SecurityMonitorService:
 
     def _persist(self, alert: dict) -> dict:
         alert["severity"] = classify_security_event(alert)
+        alert["confidence_status"], alert["confidence_basis"] = (
+            _confidence_assessment(alert)
+        )
         identifier = alert["identifier"].upper()
         alert["alert_id"] = _event_id(
             "cve" if CVE_PATTERN.fullmatch(identifier) else alert["source_id"],
@@ -652,6 +733,27 @@ class SecurityMonitorService:
         )
         alert["detection_time"] = detected_at.strftime("%Y-%m-%d %H:%M UTC")
         alert.setdefault("what_happened", alert["threat"])
+        if alert.get("active_exploitation_verified") is True:
+            alert["exploitation_status"] = (
+                "Verified active exploitation reported by "
+                f"{alert.get('active_exploitation_source_id') or 'official source'}."
+            )
+        elif alert.get("cisa_known_exploited") is True:
+            alert["exploitation_status"] = (
+                "CISA KEV records known exploitation; ongoing activity is not "
+                "established by that listing alone."
+            )
+        else:
+            alert["exploitation_status"] = (
+                "Active exploitation is not confirmed in the available source material."
+            )
+        alert["resolution_status"] = (
+            "VERIFIED_RESOLVED"
+            if alert.get("resolved_verified") is True
+            else "NOT_CONFIRMED_RESOLVED"
+        )
+        if alert.get("source_updated_at"):
+            alert["source_updated_at"] = _to_utc(alert["source_updated_at"])
         return alert
 
     def _collect_source(
@@ -717,7 +819,10 @@ class SecurityMonitorService:
         blue_detected = 0
         green_detected = 0
         duplicates_removed = 0
-        unique_incidents = 0
+        unique_incident_ids = set()
+        updates_queued = 0
+        severity_escalations = 0
+        alerts_queued = 0
         attempted = 0
         failed_sources = 0
         for source in SECURITY_SOURCES:
@@ -737,15 +842,19 @@ class SecurityMonitorService:
             if alerts:
                 persisted = self.database.enqueue_security_alerts(alerts)
                 detected += len(alerts)
+                unique_incident_ids.update(
+                    alert["alert_id"] for alert in alerts if alert.get("alert_id")
+                )
                 red_detected += persisted.get("red", 0)
                 orange_detected += persisted.get("orange", 0)
                 blue_detected += persisted.get("blue", 0)
                 green_detected += persisted.get("green", 0)
-                duplicates_removed += persisted.get("duplicates", 0)
-                unique_incidents += (
-                    persisted.get("enqueued", 0)
-                    + persisted.get("duplicates", 0)
+                duplicates_removed += persisted.get(
+                    "suppressed", persisted.get("duplicates", 0)
                 )
+                updates_queued += persisted.get("updated", 0)
+                severity_escalations += persisted.get("severity_escalated", 0)
+                alerts_queued += persisted.get("enqueued", 0)
             if ok:
                 self.database.set_state(
                     f"security_source_cursor:{source['source_id']}",
@@ -760,15 +869,35 @@ class SecurityMonitorService:
             "security_alerts_detected": detected,
             "security_events_collected": detected,
             "security_alerts_delivered": delivery["sent"],
+            "security_notification_batches_sent": delivery["sent"],
             "security_alert_delivery_failures": delivery["failed"],
+            "security_sinhala_validation_failures": delivery[
+                "sinhala_validation_failures"
+            ],
+            "security_incomplete_bilingual_alerts": delivery[
+                "incomplete_bilingual_alerts"
+            ],
+            "security_alerts_queued": alerts_queued,
+            "security_alert_updates_queued": updates_queued,
+            "security_severity_escalations": severity_escalations,
             "red_alerts_detected": red_detected,
             "orange_alerts_detected": orange_detected,
             "blue_alerts_detected": blue_detected,
             "green_alerts_detected": green_detected,
-            "security_unique_incidents": unique_incidents,
+            "security_unique_incidents": len(unique_incident_ids),
+            "security_duplicate_alerts_suppressed": duplicates_removed,
             "security_duplicate_events_removed": duplicates_removed,
+            "security_incidents_delivered": delivery["incidents_sent"],
+            "security_incidents_failed": delivery["incidents_failed"],
+            "security_alert_updates_sent": delivery["updates_sent"],
+            "security_telegram_message_parts_sent": delivery["parts_sent"],
+            "security_alert_retries": delivery["retries"],
+            "security_alerts_pending": delivery["pending"],
+            "security_alerts_failed": delivery["failed_records"],
             "red_alerts_delivered": delivery["red"],
             "orange_alerts_delivered": delivery["orange"],
+            "blue_alerts_delivered": delivery["blue"],
+            "green_alerts_delivered": delivery["green"],
             "security_events_selected": delivery["selected"],
             "security_events_retained": delivery["retained"],
         }
@@ -778,6 +907,7 @@ class SecurityMonitorService:
     def _deliver_pending(self) -> dict[str, int]:
         pending = self.database.claim_pending_security_alerts(limit=40)
         if not pending:
+            status_metrics = self.database.get_security_alert_metrics()
             return {
                 "sent": 0,
                 "failed": 0,
@@ -787,6 +917,20 @@ class SecurityMonitorService:
                 "green": 0,
                 "selected": 0,
                 "retained": 0,
+                "queued": 0,
+                "incidents_sent": 0,
+                "incidents_failed": 0,
+                "updates_sent": 0,
+                "parts_sent": 0,
+                "retries": 0,
+                "pending": (
+                    status_metrics.get("pending", 0)
+                    + status_metrics.get("retry", 0)
+                    + status_metrics.get("sending", 0)
+                ),
+                "failed_records": status_metrics.get("failed", 0),
+                "sinhala_validation_failures": 0,
+                "incomplete_bilingual_alerts": 0,
             }
 
         ranked = sorted(
@@ -807,6 +951,9 @@ class SecurityMonitorService:
         if release:
             release([alert["alert_id"] for alert in unselected])
 
+        message_ids = []
+        batch_id = ""
+        sinhala_validation_failures = 0
         try:
             messages = format_security_alerts(selected)
             if any(
@@ -814,8 +961,63 @@ class SecurityMonitorService:
                 for message in messages
             ):
                 raise ValueError("Consolidated security alert exceeds Telegram message limit")
-            self.telegram.send_html_messages(messages)
+            batch_id = hashlib.sha256(
+                "\n".join(messages).encode("utf-8")
+            ).hexdigest()
+            alert_ids = [alert["alert_id"] for alert in selected]
+            part_indexes = {
+                int(alert.get("delivery_part_index") or 0)
+                for alert in selected
+            }
+            stored_batch_ids = {
+                alert.get("delivery_batch_id") for alert in selected
+            }
+            stored_ids = selected[0].get("delivery_message_ids") or []
+            resume_index = next(iter(part_indexes)) if len(part_indexes) == 1 else 0
+            can_resume = (
+                len(stored_batch_ids) == 1
+                and next(iter(stored_batch_ids)) == batch_id
+                and len(part_indexes) == 1
+                and len(stored_ids) == resume_index
+                and 0 <= resume_index <= len(messages)
+                and all(
+                    alert.get("delivery_message_ids") == stored_ids
+                    for alert in selected
+                )
+            )
+            if can_resume:
+                message_ids = list(stored_ids)
+            else:
+                resume_index = 0
+                progress = self.database.record_security_alert_progress(
+                    alert_ids,
+                    batch_id=batch_id,
+                    next_part_index=0,
+                    total_parts=len(messages),
+                    message_ids=[],
+                )
+                if progress != len(selected):
+                    raise RuntimeError("Unable to initialize security delivery progress")
+            for index in range(resume_index, len(messages)):
+                part_ids = self.telegram.send_html_messages([messages[index]])
+                if len(part_ids) != 1:
+                    raise RuntimeError(
+                        "Telegram did not return exactly one message ID for a part"
+                    )
+                message_ids.extend(part_ids)
+                progress = self.database.record_security_alert_progress(
+                    alert_ids,
+                    batch_id=batch_id,
+                    next_part_index=index + 1,
+                    total_parts=len(messages),
+                    message_ids=message_ids,
+                )
+                if progress != len(selected):
+                    raise RuntimeError("Unable to persist security delivery progress")
         except Exception as exc:
+            sinhala_validation_failures = int(
+                isinstance(exc, BilingualAlertValidationError)
+            )
             for alert in selected:
                 self.database.finish_security_alert(
                     alert["alert_id"],
@@ -837,8 +1039,29 @@ class SecurityMonitorService:
                     alert["alert_id"],
                     succeeded=True,
                     attempts=alert.get("delivery_attempts", 1),
+                    message_ids=message_ids,
+                    parts_sent=len(messages),
+                    parts_total=len(messages),
                 )
 
+        status_metrics = self.database.get_security_alert_metrics()
+        incidents_sent = len(selected) if delivered else 0
+        incidents_failed = len(selected) if failed else 0
+        updates_sent = (
+            sum(bool(alert.get("delivery_update_kind")) for alert in selected)
+            if delivered
+            else 0
+        )
+        if delivered:
+            LOG.info(
+                "Security briefing delivered incidents=%d parts=%d retried=%d",
+                incidents_sent,
+                len(message_ids),
+                sum(
+                    int(alert.get("delivery_attempts") or 0) > 1
+                    for alert in selected
+                ),
+            )
         return {
             "sent": delivered,
             "failed": failed,
@@ -868,4 +1091,21 @@ class SecurityMonitorService:
             ),
             "selected": len(selected),
             "retained": len(unselected),
+            "queued": len(selected),
+            "incidents_sent": incidents_sent,
+            "incidents_failed": incidents_failed,
+            "updates_sent": updates_sent,
+            "parts_sent": len(message_ids),
+            "retries": sum(
+                int(alert.get("delivery_attempts") or 0) > 1
+                for alert in selected
+            ),
+            "pending": (
+                status_metrics.get("pending", 0)
+                + status_metrics.get("retry", 0)
+                + status_metrics.get("sending", 0)
+            ),
+            "failed_records": status_metrics.get("failed", 0),
+            "sinhala_validation_failures": sinhala_validation_failures,
+            "incomplete_bilingual_alerts": sinhala_validation_failures,
         }

@@ -822,13 +822,15 @@ class MongoDBService:
         }
 
     def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
-        enqueued = duplicates = red = orange = blue = green = 0
+        enqueued = duplicates = suppressed = updated = escalations = 0
+        red = orange = blue = green = 0
         now = utc_now()
         severity_rank = {"BLUE": 0, "GREEN": 0, "ORANGE": 1, "RED": 2}
         for alert in alerts:
             alert_id = alert["alert_id"]
             existing = self.security_alerts.find_one({"alert_id": alert_id})
             if existing:
+                duplicates += 1
                 existing_sources = existing.get("sources") or []
                 source_by_url = {
                     source.get("url"): source
@@ -844,62 +846,181 @@ class MongoDBService:
                 )
                 update_fields = {
                     "sources": list(source_by_url.values()),
-                    "updated_at": now,
+                    "last_seen_at": now,
                 }
                 incoming_rank = severity_rank.get(alert.get("severity"), 0)
                 existing_rank = severity_rank.get(existing.get("severity"), 0)
-                meaningful_update = (
-                    bool(alert.get("what_changed"))
-                    and alert.get("what_changed") != existing.get("what_changed")
-                ) or (
-                    bool(alert.get("mitigation"))
-                    and alert.get("mitigation") != existing.get("mitigation")
+                severity_escalation = incoming_rank > existing_rank
+                verified_resolution = (
+                    alert.get("severity") == "GREEN"
+                    and alert.get("resolved_verified") is True
+                    and bool(alert.get("what_changed"))
+                )
+                same_severity = alert.get("severity") == existing.get("severity")
+                accept_incident_details = (
+                    same_severity or severity_escalation or verified_resolution
                 )
                 cisa_evidence_upgrade = (
                     alert.get("cisa_known_exploited") is True
                     and existing.get("cisa_known_exploited") is not True
                 )
-                if incoming_rank > existing_rank or cisa_evidence_upgrade or meaningful_update:
-                    for field in (
-                        "severity",
-                        "threat",
-                        "what_happened",
-                        "why_it_matters",
-                        "affected_systems",
-                        "protective_actions",
-                        "english_explanation",
-                        "sinhala_explanation",
-                        "english_actions",
-                        "sinhala_actions",
-                        "confidence",
-                        "detection_time",
-                        "what_changed",
-                        "mitigation",
-                        "incident_fingerprint",
-                        "cisa_known_exploited",
-                        "active_exploitation_verified",
-                        "active_exploitation_source_id",
+                material_fields = (
+                    "severity",
+                    "threat",
+                    "what_happened",
+                    "why_it_matters",
+                    "affected_systems",
+                    "protective_actions",
+                    "english_explanation",
+                    "sinhala_explanation",
+                    "english_actions",
+                    "sinhala_actions",
+                    "sinhala_why_it_matters",
+                    "confidence",
+                    "confidence_status",
+                    "confidence_basis",
+                    "detection_time",
+                    "published_at",
+                    "source_updated_at",
+                    "what_changed",
+                    "mitigation",
+                    "required_action",
+                    "incident_fingerprint",
+                    "cisa_known_exploited",
+                    "active_exploitation_verified",
+                    "active_exploitation_source_id",
+                    "exploitation_status",
+                    "resolution_status",
+                    "resolved_verified",
+                    "cvss_score",
+                    "affected_versions",
+                )
+                evidence_fields = (
+                    "confidence_status",
+                    "confidence_basis",
+                    "cisa_known_exploited",
+                )
+                candidate_fields = (
+                    material_fields if accept_incident_details else evidence_fields
+                )
+
+                def has_incoming_value(field: str) -> bool:
+                    value = alert.get(field)
+                    if value is None or value == "" or value == []:
+                        return False
+                    if (
+                        field
+                        in {
+                            "cisa_known_exploited",
+                            "active_exploitation_verified",
+                            "resolved_verified",
+                        }
+                        and value is False
+                        and existing.get(field) is True
                     ):
-                        if field in alert:
+                        return False
+                    return True
+
+                incoming_fields = [
+                    field
+                    for field in candidate_fields
+                    if field in alert and has_incoming_value(field)
+                ]
+                changed_fields = [
+                    field
+                    for field in incoming_fields
+                    if alert.get(field) != existing.get(field)
+                ]
+                confidence_rank = {
+                    "UNCONFIRMED": 0,
+                    "VERIFIED": 1,
+                    "CORROBORATED": 2,
+                    "DISPUTED": 3,
+                }
+                incoming_confidence = alert.get("confidence_status")
+                existing_confidence = existing.get("confidence_status")
+                incoming_confidence_weaker = (
+                    confidence_rank.get(incoming_confidence, 0)
+                    < confidence_rank.get(existing_confidence, 0)
+                )
+                if (
+                    incoming_confidence_weaker
+                ):
+                    changed_fields = [
+                        field
+                        for field in changed_fields
+                        if field not in {"confidence_status", "confidence_basis"}
+                    ]
+                added_source = len(source_by_url) > len(
+                    {
+                        source.get("url")
+                        for source in existing_sources
+                        if isinstance(source, dict) and source.get("url")
+                    }
+                )
+                meaningful_update = bool(
+                    severity_escalation
+                    or cisa_evidence_upgrade
+                    or changed_fields
+                    or added_source
+                )
+                if meaningful_update:
+                    for field in incoming_fields:
+                        if field in material_fields:
+                            if (
+                                field in {"confidence_status", "confidence_basis"}
+                                and incoming_confidence_weaker
+                            ):
+                                continue
                             update_fields[field] = alert[field]
-                    if existing.get("delivery_status") in {"SENT", "FAILED"}:
+                    update_kind = (
+                        "severity_escalation"
+                        if severity_escalation
+                        else "resolution_update"
+                        if verified_resolution
+                        else "mitigation_update"
+                        if "mitigation" in changed_fields
+                        or "required_action" in changed_fields
+                        else "corroboration"
+                        if added_source
+                        else "material_update"
+                    )
+                    update_fields["delivery_update_kind"] = update_kind
+                    delivery_status = existing.get("delivery_status")
+                    if delivery_status in {"SENT", "FAILED"}:
                         update_fields.update(
                             {
                                 "delivery_status": "PENDING",
                                 "delivery_attempts": 0,
                                 "next_retry_at": now,
+                                "delivery_part_index": 0,
+                                "delivery_parts_total": 0,
+                                "delivery_message_ids": [],
+                                "delivery_batch_id": None,
                             }
                         )
+                    elif delivery_status == "RETRY":
+                        update_fields.update(
+                            {
+                                "delivery_status": "PENDING",
+                                "next_retry_at": now,
+                                "delivery_part_index": 0,
+                                "delivery_parts_total": 0,
+                                "delivery_message_ids": [],
+                                "delivery_batch_id": None,
+                            }
+                        )
+                    elif delivery_status == "SENDING":
+                        update_fields["delivery_update_pending"] = True
+                    updated += 1
+                    escalations += int(severity_escalation)
+                else:
+                    suppressed += 1
                 self.security_alerts.update_one(
                     {"alert_id": alert_id},
                     {"$set": update_fields},
                 )
-                duplicates += 1
-                if (
-                    incoming_rank > existing_rank
-                    or cisa_evidence_upgrade
-                    or meaningful_update
-                ):
+                if meaningful_update:
                     red += int(alert.get("severity") == "RED")
                     orange += int(alert.get("severity") == "ORANGE")
                     blue += int(alert.get("severity") == "BLUE")
@@ -922,9 +1043,11 @@ class MongoDBService:
                 )
             except DuplicateKeyError:
                 duplicates += 1
+                suppressed += 1
                 continue
             if result.upserted_id is None:
                 duplicates += 1
+                suppressed += 1
                 continue
             enqueued += 1
             red += int(alert.get("severity") == "RED")
@@ -934,8 +1057,13 @@ class MongoDBService:
         return {
             "enqueued": enqueued,
             "duplicates": duplicates,
+            "updated": updated,
+            "severity_escalated": escalations,
+            "suppressed": suppressed,
             "red": red,
             "orange": orange,
+            "blue": blue,
+            "green": green,
         }
 
     def claim_pending_security_alerts(
@@ -1024,6 +1152,39 @@ class MongoDBService:
         )
         return int(getattr(result, "modified_count", 0))
 
+    def record_security_alert_progress(
+        self,
+        alert_ids: list[str],
+        *,
+        batch_id: str,
+        next_part_index: int,
+        total_parts: int,
+        message_ids: list[int],
+        now: datetime | None = None,
+    ) -> int:
+        if not alert_ids:
+            return 0
+        if not batch_id or next_part_index < 0 or total_parts < 1:
+            raise ValueError("Security delivery progress is invalid")
+        if next_part_index > total_parts or len(message_ids) != next_part_index:
+            raise ValueError("Security delivery progress does not match sent parts")
+        result = self.security_alerts.update_many(
+            {
+                "alert_id": {"$in": alert_ids},
+                "delivery_status": "SENDING",
+            },
+            {
+                "$set": {
+                    "delivery_batch_id": batch_id,
+                    "delivery_part_index": next_part_index,
+                    "delivery_parts_total": total_parts,
+                    "delivery_message_ids": message_ids,
+                    "last_delivery_progress_at": now or utc_now(),
+                }
+            },
+        )
+        return int(getattr(result, "matched_count", 0))
+
     def finish_security_alert(
         self,
         alert_id: str,
@@ -1031,6 +1192,9 @@ class MongoDBService:
         succeeded: bool,
         attempts: int = 1,
         error: str | None = None,
+        message_ids: list[int] | None = None,
+        parts_sent: int | None = None,
+        parts_total: int | None = None,
         now: datetime | None = None,
         max_attempts: int = 5,
         retry_base_seconds: int = 300,
@@ -1039,12 +1203,39 @@ class MongoDBService:
         if attempts < 1 or max_attempts < 1:
             raise ValueError("Alert attempts and retry limit must be positive")
         now = now or utc_now()
+        pending_update = self.security_alerts.update_one(
+            {
+                "alert_id": alert_id,
+                "delivery_update_pending": True,
+            },
+            {
+                "$set": {
+                    "delivery_status": "PENDING",
+                    "delivery_attempts": 0,
+                    "next_retry_at": now,
+                    "last_delivery_error": None,
+                    "delivery_part_index": 0,
+                    "delivery_parts_total": 0,
+                    "delivery_message_ids": [],
+                    "delivery_batch_id": None,
+                },
+                "$unset": {
+                    "delivery_lease_until": "",
+                    "delivery_update_pending": "",
+                },
+            },
+        )
+        if getattr(pending_update, "matched_count", 0):
+            return "PENDING"
         if succeeded:
             status = "SENT"
             fields = {
                 "delivery_status": status,
                 "sent_at": now,
                 "last_delivery_error": None,
+                "delivery_message_ids": message_ids or [],
+                "delivery_parts_sent": parts_sent or 0,
+                "delivery_parts_total": parts_total or 0,
             }
         elif attempts < max_attempts:
             status = "RETRY"
@@ -1068,7 +1259,10 @@ class MongoDBService:
             {"alert_id": alert_id},
             {
                 "$set": fields,
-                "$unset": {"delivery_lease_until": ""},
+                "$unset": {
+                    "delivery_lease_until": "",
+                    "delivery_update_pending": "",
+                },
             },
         )
         return status
