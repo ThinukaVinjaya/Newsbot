@@ -4,6 +4,7 @@ from services.security_alert_renderer import (
     format_security_alert,
     format_security_alerts,
 )
+from services.importance_service import priority_for_importance
 from utils.telegram_utils import (
     escape_telegram_html,
     paginate_html_sections,
@@ -29,6 +30,25 @@ def format_breaking_news(article: dict) -> list[str]:
     importance = escape_telegram_html(
         article.get("importance") or "Not available",
         40,
+    )
+    priority = escape_telegram_html(
+        article.get("priority")
+        or priority_for_importance(article.get("importance")),
+        4,
+    )
+    category_emojis = {
+        "Artificial Intelligence": "🤖",
+        "Technology": "💻",
+        "Automation": "🏭",
+        "Automation & Robotics": "🏭",
+        "Astronomy and Space": "🔭",
+        "Astronomy & Space": "🔭",
+        "Cybersecurity": "🛡",
+    }
+    emoji = category_emojis.get(str(article.get("category") or ""), "📰")
+    confidence = escape_telegram_html(
+        article.get("verification_status") or "UNVERIFIED",
+        30,
     )
     source = escape_telegram_html(article.get("publisher") or "Not available", 120)
     published = escape_telegram_html(article.get("published_at") or "Not available", 100)
@@ -58,9 +78,10 @@ def format_breaking_news(article: dict) -> list[str]:
     details = _list(article.get("key_details"))
     sections = [
         (
-            "<b>📰 NEWSBOT — IMPORTANT NEWS ALERT</b>\n\n"
+            f"<b>{emoji} NEWSBOT — IMPORTANT NEWS ALERT</b>\n\n"
             f"<b>{title}</b>\n"
-            f"<i>Category: {category} · Importance: {importance} · "
+            f"<i>Priority: {priority} · Category: {category} · "
+            f"Confidence: {confidence} · Importance: {importance} · "
             f"Source: {source}</i>\n"
             f"Published: {published}"
         ),

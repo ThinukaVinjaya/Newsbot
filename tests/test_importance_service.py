@@ -1,5 +1,6 @@
 from services.importance_service import (
     classify_notification,
+    priority_for_importance,
     score_importance,
 )
 
@@ -207,3 +208,15 @@ def test_importance_can_return_all_four_levels_conservatively():
     assert [item["importance"] for item in (critical, high, medium, low)] == [
         "CRITICAL", "HIGH", "MEDIUM", "LOW"
     ]
+
+
+def test_priority_mapping_is_explicit_and_deterministic():
+    assert {
+        "CRITICAL": "P0",
+        "HIGH": "P1",
+        "MEDIUM": "P2",
+        "LOW": "P3",
+    } == {
+        importance: priority_for_importance(importance)
+        for importance in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    }

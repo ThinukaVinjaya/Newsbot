@@ -134,9 +134,30 @@ def _header(alert: dict, sources: list[dict]) -> tuple[str, str]:
         or alert.get("incident_fingerprint")
         or alert.get("alert_id")
     )[:16]
+    priority = {
+        "RED": "P0",
+        "ORANGE": "P1",
+        "BLUE": "P2",
+        "GREEN": "P3",
+    }[severity]
+    relevance = str(
+        alert.get("personal_relevance")
+        or alert.get("relevance")
+        or "GENERAL AWARENESS"
+    ).upper()
+    allowed_relevance = {
+        "DIRECTLY RELEVANT",
+        "POTENTIALLY RELEVANT",
+        "GENERAL AWARENESS",
+        "NOT APPLICABLE",
+    }
+    if relevance not in allowed_relevance:
+        relevance = "GENERAL AWARENESS"
     header = (
         f"<b>{heading}</b>\n"
         f"<b>{escape_telegram_html(alert.get('threat') or identifier, 280)}</b>\n"
+        f"<b>Severity:</b> {severity} · <b>Priority:</b> {priority}\n"
+        f"<b>Relevance:</b> {relevance}\n"
         f"<b>Alert ID:</b> {escape_telegram_html(identifier, 100)}"
     )
     if incident_id:
@@ -325,8 +346,10 @@ def _entries(alert: dict) -> list[tuple[str, str]]:
         or alert.get("technical_details")
         or "The available source does not describe the attack path.",
     )
+    entries.append((header, "<b>🖥️ PROTECT YOUR PERSONAL DEVICES</b>"))
     for index, action in enumerate(user_actions_en, 1):
         _add(entries, header, f"Immediate action {index}", action)
+    entries.append((header, "<b>👨‍💻 PROTECT YOUR DEVELOPMENT ENVIRONMENT</b>"))
     _add(entries, header, "Developer actions", developer_en)
     admin_actions = _text(
         alert.get("recommended_actions_admins_en") or alert.get("administrative_actions")

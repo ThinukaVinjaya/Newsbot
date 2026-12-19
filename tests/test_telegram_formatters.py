@@ -58,6 +58,7 @@ def test_breaking_news_template_escapes_text_and_validates_original_link():
     })
     rendered = "\n".join(messages)
     assert "NEWSBOT — IMPORTANT NEWS ALERT" in rendered
+    assert "Priority: P1" in rendered
     assert "Importance: HIGH" in rendered
     assert "practical implications" in rendered
     assert "&lt;headline&gt;" in rendered
@@ -97,6 +98,11 @@ def test_security_alert_templates_include_evidence_and_safe_links(severity, labe
     assert "Alert ID:" in rendered
     assert "Incident ID:" in rendered
     assert "CORROBORATED" in rendered
+    assert "Severity:" in rendered
+    assert "Priority:" in rendered
+    assert "Relevance:" in rendered
+    assert "PROTECT YOUR PERSONAL DEVICES" in rendered
+    assert "PROTECT YOUR DEVELOPMENT ENVIRONMENT" in rendered
     assert "Check the vendor advisory." in rendered
     assert "සිංහල පැහැදිලි කිරීම" in rendered
     assert "සාමාන්‍ය පරිශීලකයන් කළ යුත්තේ කුමක්ද?" in rendered

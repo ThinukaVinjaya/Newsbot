@@ -52,3 +52,28 @@ def test_candidate_merge_does_not_overwrite_tier_one_with_google_link():
     ])
     assert merged[0]["publisher"] == "Primary"
 
+
+def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap():
+    candidates = [
+        {
+            "title": f"AI story {index}",
+            "category": "Artificial Intelligence",
+            "publisher": "A",
+            "source_tier": 1,
+        }
+        for index in range(4)
+    ] + [
+        {
+            "title": "Technology story",
+            "category": "Technology",
+            "publisher": "B",
+            "source_tier": 1,
+        }
+    ]
+    selected = _select_diverse_candidates(candidates, 5)
+    ai_count = sum(
+        item["category"] == "Artificial Intelligence"
+        for item in selected
+    )
+    assert ai_count == 4
+

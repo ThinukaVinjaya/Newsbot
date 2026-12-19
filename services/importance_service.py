@@ -114,6 +114,16 @@ SUBSTANTIAL_CONTENT_MIN_LENGTH = 200
 IMMEDIATE_SCORE_THRESHOLD = 6
 
 
+def priority_for_importance(importance: object) -> str:
+    normalized = str(importance or "").upper()
+    return {
+        "CRITICAL": "P0",
+        "HIGH": "P1",
+        "MEDIUM": "P2",
+        "LOW": "P3",
+    }.get(normalized, "P3")
+
+
 def _category_name(value: object) -> str | None:
     return CATEGORY_ALIASES.get(str(value or "").strip().casefold())
 
@@ -219,6 +229,7 @@ def score_importance(article: dict) -> dict:
 
     return {
         "importance": level,
+        "priority": priority_for_importance(level),
         "importance_score": score,
         "major_development": major_development,
         "score_components": {
@@ -239,6 +250,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "decision": "SKIP",
             "reason": "unsupported_category",
             "category": str(article.get("category") or "unknown"),
+            "priority": "SKIP",
         }
     if category == "Cybersecurity":
         if (
@@ -261,6 +273,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "decision": "SKIP",
             "reason": f"article_{freshness}",
             "category": category,
+            "priority": "SKIP",
         }
 
     text = " ".join(
@@ -272,6 +285,7 @@ def classify_notification(article: dict) -> dict[str, str]:
             "decision": "SKIP",
             "reason": "category_content_mismatch",
             "category": category,
+            "priority": "SKIP",
         }
 
     try:
@@ -313,11 +327,13 @@ def classify_notification(article: dict) -> dict[str, str]:
             "decision": "IMMEDIATE",
             "reason": "verified_high_impact_development",
             "category": category,
+            "priority": priority_for_importance(importance),
         }
     return {
         "decision": "DIGEST",
         "reason": "relevant_routine_or_insufficient_impact",
         "category": category,
+        "priority": "P2" if importance in {"MEDIUM", "HIGH"} else "P3",
     }
 
 
