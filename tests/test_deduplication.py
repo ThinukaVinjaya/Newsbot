@@ -62,3 +62,32 @@ def test_identical_extracted_text_does_not_merge_unrelated_headlines():
     }]
     assert find_duplicate(article, existing) is None
 
+
+def test_exact_repeated_boston_dynamics_story_is_deduplicated():
+    article = {
+        "url": "https://example.com/robotics/boston-dynamics?utm_source=rss",
+        "title": "Boston Dynamics unveils Atlas production robot",
+        "category": "Automation & Robotics",
+    }
+    existing = [{
+        "normalized_url": "https://example.com/robotics/boston-dynamics",
+        "title": "Boston Dynamics unveils Atlas production robot",
+        "category": "Automation & Robotics",
+    }]
+    assert find_duplicate(article, existing) is existing[0]
+    assert find_duplicate(article, existing * 5) is existing[0]
+
+
+def test_exact_repeated_chatgpt_windows_story_is_deduplicated():
+    article = {
+        "url": "https://example.com/software/chatgpt-windows",
+        "title": "ChatGPT arrives on Windows",
+        "category": "Technology",
+    }
+    existing = [{
+        "normalized_url": "https://example.com/software/chatgpt-windows",
+        "title": "ChatGPT arrives on Windows",
+        "category": "Technology",
+    }]
+    assert find_duplicate(article, existing) is existing[0]
+

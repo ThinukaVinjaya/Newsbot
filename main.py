@@ -602,6 +602,7 @@ def _priority_first_candidates(
     articles: list[dict],
     *,
     digest_max_count: int,
+    max_age_hours: int = 48,
 ) -> tuple[list[dict], dict[str, int], dict[str, int]]:
     """Relevance gate before MongoDB queue/fingerprint persistence."""
     seen: set[str] = set()
@@ -639,9 +640,15 @@ def _priority_first_candidates(
         seen.add(fingerprint)
 
         ranking = score_importance(article)
-        decision = classify_notification(
-            {**article, **ranking}
+        eligibility = dict(article)
+        eligibility.update(ranking)
+        eligibility["freshness_status"] = freshness_status(
+            eligibility,
+            max_age_hours,
         )
+        category = _metric_category(article.get("category"))
+        eligibility["category"] = category
+        decision = classify_notification(eligibility)
         priority = str(decision.get("priority") or "P3").upper()
         if decision["decision"] == "SKIP":
             counts["SKIP"] += 1
@@ -908,12 +915,17 @@ def collect_news(
     qualified, priority_counts, priority_by_category = _priority_first_candidates(
         unseen,
         digest_max_count=settings.news_digest_candidate_max_count,
+        max_age_hours=settings.max_article_age_hours,
     )
-    queue_result = (
-        db.enqueue_articles(qualified)
-        if settings.news_persistence_priority_first
-        else db.enqueue_articles(unseen)
-    )
+    selected_urls = {normalize_url(article["url"]) for article in selected}
+    selected_by_url = {normalize_url(article["url"]): article for article in selected}
+    qualified_by_url = {
+        normalize_url(article["url"]): article
+        for article in qualified
+    }
+    for url, article in selected_by_url.items():
+        qualified_by_url.setdefault(url, article)
+    queue_result = db.enqueue_articles(list(qualified_by_url.values()))
     duplicates_rejected = (
         max(0, len(articles) - len(unique))
         + max(0, len(unique) - len(unseen))
@@ -1491,7 +1503,8 @@ def run_general_news_pipeline(
     stale_rejected = 0
     classification_counts = {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0}
     classification_by_category: dict[str, dict[str, int]] = {}
-    for article in collected:
+
+    def process_claimed(article: dict) -> tuple[dict, bool, str | None]:
         article_id_value = article["article_id"]
         queue_state = processing_info[article_id_value]
         extraction_error = article.pop("_extraction_error", None)
@@ -1500,27 +1513,9 @@ def run_general_news_pipeline(
             article.get("content") or article.get("description") or ""
         ).strip()
         if extraction_error and len(source_text) < 50:
-            db.finish_queued_article(
-                article_id_value,
-                succeeded=False,
-                attempts=queue_state["attempts"],
-                error=f"extraction:{extraction_error}",
-            )
-            continue
+            return article, False, f"extraction:{extraction_error}"
 
         category = _metric_category(article.get("category"))
-        category_counts = classification_by_category.setdefault(
-            category,
-            {
-                "processing_attempted": 0,
-                "processing_succeeded": 0,
-                "processing_failed": 0,
-                "IMMEDIATE": 0,
-                "DIGEST": 0,
-                "SKIP": 0,
-            },
-        )
-        category_counts["processing_attempted"] += 1
         try:
             processed = process_article(
                 article,
@@ -1529,35 +1524,70 @@ def run_general_news_pipeline(
                 settings.max_article_age_hours,
             )
         except Exception as exc:
-            category_counts["processing_failed"] += 1
-            db.finish_queued_article(
-                article_id_value,
-                succeeded=False,
-                attempts=queue_state["attempts"],
-                error=type(exc).__name__,
-            )
+            return article, False, type(exc).__name__
         else:
-            successful += int(processed)
-            category_counts["processing_succeeded"] += int(processed)
-            decision = article.get("notification_decision")
-            if decision in classification_counts:
-                classification_counts[decision] += 1
-                category_counts[decision] += 1
-            stale_rejected += int(
-                article.get("freshness_status")
-                in {"stale", "undated", "future_dated"}
-            )
-            db.finish_queued_article(
-                article_id_value,
-                succeeded=True,
-                attempts=queue_state["attempts"],
-                result=(
-                    article.get("freshness_status")
-                    if article.get("freshness_status")
+            return article, bool(processed), None
+
+    processing_workers = min(4, max(1, len(collected)))
+    if collected:
+        with ThreadPoolExecutor(max_workers=processing_workers) as executor:
+            futures = {
+                executor.submit(process_claimed, article): article
+                for article in collected
+            }
+            for future in as_completed(futures):
+                article = futures[future]
+                article_id_value = article["article_id"]
+                queue_state = processing_info[article_id_value]
+                category = _metric_category(article.get("category"))
+                category_counts = classification_by_category.setdefault(
+                    category,
+                    {
+                        "processing_attempted": 0,
+                        "processing_succeeded": 0,
+                        "processing_failed": 0,
+                        "IMMEDIATE": 0,
+                        "DIGEST": 0,
+                        "SKIP": 0,
+                    },
+                )
+                category_counts["processing_attempted"] += 1
+                try:
+                    processed_article, processed, error = future.result(timeout=120)
+                except Exception as exc:
+                    processed_article = article
+                    processed = False
+                    error = type(exc).__name__
+                if error:
+                    category_counts["processing_failed"] += 1
+                    db.finish_queued_article(
+                        article_id_value,
+                        succeeded=False,
+                        attempts=queue_state["attempts"],
+                        error=error,
+                    )
+                    continue
+                successful += int(processed)
+                category_counts["processing_succeeded"] += int(processed)
+                decision = processed_article.get("notification_decision")
+                if decision in classification_counts:
+                    classification_counts[decision] += 1
+                    category_counts[decision] += 1
+                stale_rejected += int(
+                    processed_article.get("freshness_status")
                     in {"stale", "undated", "future_dated"}
-                    else "processed" if processed else "skipped"
-                ),
-            )
+                )
+                db.finish_queued_article(
+                    article_id_value,
+                    succeeded=True,
+                    attempts=queue_state["attempts"],
+                    result=(
+                        processed_article.get("freshness_status")
+                        if processed_article.get("freshness_status")
+                        in {"stale", "undated", "future_dated"}
+                        else "processed" if processed else "skipped"
+                    ),
+                )
 
     db.set_state(
         "last_notification_classification_counts",
@@ -1647,6 +1677,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             max_workers=2,
             thread_name_prefix="newsbot-pipeline",
         )
+        LOG.info("[MONITOR] General pipeline started")
+        LOG.info("[MONITOR] Security pipeline started")
         security_future = (
             parallel_executor.submit(
                 run_cybersecurity_pipeline,
@@ -1676,7 +1708,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         general_error = None
         try:
             general_result = (
-                general_future.result(timeout=300)
+                general_future.result(timeout=240)
                 if general_future is not None
                 else {"new_candidates": [], "health": [], "successful": 0,
                       "collected": [], "stale_rejected": 0,
@@ -1691,6 +1723,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             new_candidates, health = [], []
             general_error = exc
             general_pipeline_completed = False
+            if isinstance(exc, TimeoutError) and general_future is not None:
+                general_future.cancel()
+                LOG.error(
+                    "[MONITOR] General pipeline timed out; cancellation requested "
+                    "and lock held until worker completion"
+                )
             LOG.exception(
                 "General news pipeline failed independently error_type=%s",
                 type(exc).__name__,
@@ -1713,9 +1751,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             sum(1 for item in health if not item["ok"]),
         )
 
+        security_error = None
         try:
             security_metrics = (
-                security_future.result(timeout=300)["metrics"]
+                security_future.result(timeout=240)["metrics"]
                 if security_future is not None
                 else {
                     "security_sources_attempted": 0,
@@ -1726,10 +1765,17 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 }
             )
         except Exception as exc:
+            security_error = exc
             LOG.error(
                 "Cybersecurity pipeline failed independently error_type=%s",
                 type(exc).__name__,
             )
+            if isinstance(exc, TimeoutError) and security_future is not None:
+                security_future.cancel()
+                LOG.error(
+                    "[MONITOR] Security pipeline timed out; cancellation requested "
+                    "and lock held until worker completion"
+                )
             if general_error is not None:
                 raise
             security_metrics = {
@@ -1764,7 +1810,18 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "blue_alerts_delivered": 0,
                 "green_alerts_delivered": 0,
             }
+        LOG.info(
+            "[GENERAL] Pipeline completed"
+            if general_pipeline_completed
+            else "[GENERAL] Pipeline terminal state: failed"
+        )
+        LOG.info(
+            "[SECURITY] Pipeline completed"
+            if security_future is not None and security_future.done()
+            else "[SECURITY] Pipeline terminal state: failed"
+        )
         parallel_executor.shutdown(wait=True)
+        LOG.info("[MONITOR] Both pipeline results collected")
 
         if general_pipeline_completed:
             successful = int(general_result["successful"])
@@ -2085,9 +2142,13 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         return {
             "status": (
-                "no_new_articles"
-                if not new_candidates and not queue_items
-                else "succeeded"
+                "failed"
+                if general_error is not None and security_error is not None
+                else (
+                    "no_new_articles"
+                    if not new_candidates and not queue_items
+                    else "succeeded"
+                )
             ),
             "candidate_count": max(len(collected), len(new_candidates)),
             "processed_count": (
@@ -2591,6 +2652,8 @@ def main() -> None:
                 status = "failed"
             with open(output_path, "a", encoding="utf-8") as output:
                 output.write(f"status={status}\n")
+        if result.get("status") in {"failed", "error"}:
+            raise SystemExit(1)
 
     else:
 

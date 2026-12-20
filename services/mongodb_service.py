@@ -589,7 +589,9 @@ class MongoDBService:
         )
 
         try:
-            self.articles.insert_one(document)
+            insert_result = self.articles.insert_one(document)
+            if not getattr(insert_result, "acknowledged", True):
+                raise RuntimeError("MongoDB did not acknowledge article persistence")
             self.record_article_fingerprint(
                 document,
                 refresh_expiry=False,
@@ -645,27 +647,23 @@ class MongoDBService:
             except ValueError:
                 rejected += 1
                 continue
-            ranking = score_importance(article)
-            if ranking["priority"] not in {"P0", "P1"}:
-                count_documents = getattr(
-                    self.article_queue,
-                    "count_documents",
-                    None,
-                )
-                active_count = (
-                    int(count_documents({
-                        "processing_status": {
-                            "$in": ["PENDING", "PROCESSING", "RETRY"]
-                        }
-                    }))
-                    if count_documents
-                    else 0
-                )
-                if active_count >= queue_max_size:
-                    rejected += 1
-                    continue
+            category = str(article.get("category") or "").strip()
+            category_aliases = {
+                "AI": "Artificial Intelligence",
+                "Artificial Intelligence": "Artificial Intelligence",
+                "Automation": "Automation & Robotics",
+                "Automation & Robotics": "Automation & Robotics",
+                "Automation and Robotics": "Automation & Robotics",
+                "Astronomy": "Astronomy and Space",
+                "Astronomy & Space": "Astronomy and Space",
+                "Astronomy and Space": "Astronomy and Space",
+                "Technology": "Technology",
+            }
+            category = category_aliases.get(category, category)
+            ranking = score_importance({**article, "category": category})
             document = {
                 **article,
+                "category": category,
                 "article_id": article_id(normalized),
                 "normalized_url": normalized,
                 "original_url": str(url),
@@ -691,6 +689,23 @@ class MongoDBService:
                 self.record_article_fingerprint(
                     document,
                     refresh_expiry=False,
+                )
+                continue
+            except Exception as exc:
+                rejected += 1
+                LOG.error(
+                    "[QUEUE] Persistence failed article_id=%s normalized_url=%s error=%s",
+                    document["article_id"],
+                    normalized,
+                    type(exc).__name__,
+                )
+                continue
+            acknowledged = getattr(result, "acknowledged", True)
+            if not acknowledged:
+                rejected += 1
+                LOG.error(
+                    "[QUEUE] Unacknowledged persistence result article_id=%s",
+                    document["article_id"],
                 )
                 continue
             self.record_article_fingerprint(
@@ -792,11 +807,26 @@ class MongoDBService:
         for _ in range(limit):
             article = None
             for category in category_order:
-                category_variants = (
-                    ["Automation", "Automation & Robotics", "Automation and Robotics"]
-                    if category == "Automation & Robotics"
-                    else [category]
-                )
+                if category == "Artificial Intelligence":
+                    category_variants = [
+                        "Artificial Intelligence",
+                        "AI",
+                    ]
+                elif category == "Automation & Robotics":
+                    category_variants = [
+                        "Automation",
+                        "Automation & Robotics",
+                        "Automation and Robotics",
+                    ]
+                elif category == "Astronomy and Space":
+                    category_variants = [
+                        "Astronomy",
+                        "Astronomy & Space",
+                        "Astronomy and Space",
+                        "Astronomy and  Space",
+                    ]
+                else:
+                    category_variants = [category]
                 article = self.article_queue.find_one_and_update(
                     {**fresh_eligible, "category": {"$in": category_variants}},
                     claim_update,

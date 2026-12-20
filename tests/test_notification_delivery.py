@@ -1,5 +1,6 @@
 import main
 from main import deliver_pending_notifications
+from services.importance_service import classify_notification
 
 
 class FakeDB:
@@ -81,6 +82,24 @@ def test_failed_article_notification_is_retried_without_resending_success():
     assert telegram.sent == ["two"]
     assert db.statuses == {"one": "sent", "two": "sent"}
     assert db.states["last_notification_delivery_retried"] == 1
+
+
+def test_missing_priority_does_not_block_relevant_general_news():
+    article = {
+        "title": "Technology company releases an upgraded software platform",
+        "description": "The company released a new software platform with detailed release notes.",
+        "content": (
+            "The software platform adds documented developer tools and cloud capabilities "
+            "for customers using the service."
+        ),
+        "category": "Technology",
+        "source_tier": 1,
+        "content_status": "partial",
+        "freshness_status": "fresh",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+    decision = classify_notification(article)
+    assert decision["decision"] == "IMMEDIATE"
 
 
 def test_process_article_queues_eligible_category_major_news(monkeypatch):

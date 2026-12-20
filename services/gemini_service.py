@@ -202,7 +202,7 @@ class GeminiService:
         retry_base_delay_seconds: float = 1.0,
         retry_max_delay_seconds: float = 8.0,
         client=None,
-        request_timeout_ms: int = 30_000,
+        request_timeout_ms: int = 20_000,
         circuit_breaker=None,
     ):
         if not api_key and client is None:

@@ -131,7 +131,15 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
     with ThreadPoolExecutor(max_workers=min(10, len(sources))) as executor:
         futures = [executor.submit(collect_one, source) for source in sources]
         for future in as_completed(futures):
-            found, record = future.result()
+            try:
+                found, record = future.result(timeout=20)
+            except Exception as exc:
+                found, record = [], {
+                    "record_kind": "news_source",
+                    "ok": False,
+                    "count": 0,
+                    "error": type(exc).__name__,
+                }
             articles.extend(found)
             health.append(record)
     return articles, health
