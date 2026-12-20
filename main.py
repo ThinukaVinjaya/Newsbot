@@ -1419,6 +1419,7 @@ def run_general_news_pipeline(
         else db.claim_queued_articles(
             settings.max_articles_per_run,
             category_start=category_start,
+            max_article_age_hours=settings.max_article_age_hours,
         )
     )
     if queue_items:
@@ -1631,10 +1632,11 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             SecurityMonitorService(db, telegram).run
         )
         general_future = parallel_executor.submit(
-            collect_news,
+            run_general_news_pipeline,
             config,
             settings,
             db,
+            telegram,
         )
 
         gemini = GeminiService(
@@ -1649,11 +1651,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         stage_started = time.perf_counter()
 
         try:
-            new_candidates, health = general_future.result(timeout=300)
+            general_result = general_future.result(timeout=300)
+            new_candidates = general_result["new_candidates"]
+            health = general_result["health"]
+            general_pipeline_completed = True
         except Exception as exc:
             new_candidates, health = [], []
             general_error = exc
-            LOG.error(
+            general_pipeline_completed = False
+            LOG.exception(
                 "General news pipeline failed independently error_type=%s",
                 type(exc).__name__,
             )
@@ -1689,6 +1695,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             else db.claim_queued_articles(
                 settings.max_articles_per_run,
                 category_start=category_start,
+                max_article_age_hours=settings.max_article_age_hours,
             )
         )
         if queue_items:
@@ -1943,10 +1950,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         stage_started = time.perf_counter()
 
-        delivered = deliver_pending_notifications(
-            db,
-            telegram,
-            max(40, settings.max_articles_per_run),
+        delivered = (
+            general_result["delivered"]
+            if general_pipeline_completed
+            else deliver_pending_notifications(
+                db,
+                telegram,
+                max(40, settings.max_articles_per_run),
+            )
         )
 
         LOG.info(
@@ -1976,7 +1987,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         db.set_state(
             "last_execution_candidate_count",
-            len(collected),
+            max(len(collected), len(new_candidates)),
         )
 
         db.set_state(
@@ -2237,8 +2248,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 if not new_candidates and not queue_items
                 else "succeeded"
             ),
-            "candidate_count": len(collected),
-            "processed_count": successful,
+            "candidate_count": max(len(collected), len(new_candidates)),
+            "processed_count": (
+                max(successful, general_result["successful"])
+                if general_pipeline_completed
+                else successful
+            ),
             "alert_count": delivered,
             "execution_id": execution_id,
             "duration_seconds": duration,

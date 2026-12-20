@@ -51,6 +51,7 @@ class Settings:
     general_news_immediate_alerts_enabled: bool = True
     general_news_parallel_enabled: bool = True
     general_news_priority_engine_enabled: bool = True
+    general_news_relevance_first_delivery: bool = True
     news_persistence_priority_first: bool = True
     news_digest_candidate_max_count: int = 100
     news_digest_candidate_retention_hours: int = 168
@@ -137,6 +138,10 @@ class Settings:
             )
             general_news_priority_engine_enabled = _env_bool(
                 "GENERAL_NEWS_PRIORITY_ENGINE_ENABLED",
+                True,
+            )
+            general_news_relevance_first_delivery = _env_bool(
+                "GENERAL_NEWS_RELEVANCE_FIRST_DELIVERY",
                 True,
             )
             news_persistence_priority_first = _env_bool(
@@ -251,6 +256,7 @@ class Settings:
             general_news_immediate_alerts_enabled=general_news_immediate_alerts_enabled,
             general_news_parallel_enabled=general_news_parallel_enabled,
             general_news_priority_engine_enabled=general_news_priority_engine_enabled,
+            general_news_relevance_first_delivery=general_news_relevance_first_delivery,
             news_persistence_priority_first=news_persistence_priority_first,
             news_digest_candidate_max_count=news_digest_candidate_max_count,
             news_digest_candidate_retention_hours=news_digest_candidate_retention_hours,

@@ -347,6 +347,23 @@ def classify_notification(article: dict) -> dict[str, str]:
             "priority_rank": priority_rank(priority_for_importance(importance)),
         }
     priority = "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
+    relevant_fresh_article = (
+        category is not None
+        and article.get("freshness_status") == "fresh"
+        and article.get("verification_status") not in {
+            "INSUFFICIENT_CONTENT",
+            "UNVERIFIED",
+        }
+        and len(evidence) >= 50
+    )
+    if relevant_fresh_article:
+        return {
+            "decision": "IMMEDIATE",
+            "reason": "relevance_first_qualified_news",
+            "category": category,
+            "priority": priority,
+            "priority_rank": priority_rank(priority),
+        }
     return {
         "decision": "DIGEST",
         "reason": "relevant_routine_or_insufficient_impact",

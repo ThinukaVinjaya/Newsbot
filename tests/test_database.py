@@ -317,13 +317,14 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert claimed[0]["article_id"] == "queued-1"
     assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
     query, update, kwargs = service.article_queue.claim_call
-    assert query["$or"][0]["processing_status"]["$in"] == ["PENDING", "RETRY"]
+    eligible_query = query["$and"][0]
+    assert eligible_query["$or"][0]["processing_status"]["$in"] == ["PENDING", "RETRY"]
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
+        ("queued_at", -1),
         ("candidate_priority_rank", -1),
         ("candidate_priority_score", -1),
-        ("queued_at", -1),
     ]
     recovery_query = service.article_queue.update_many_call[0]
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}

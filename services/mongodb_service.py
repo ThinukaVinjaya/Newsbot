@@ -715,10 +715,11 @@ class MongoDBService:
         lease_seconds: int = 900,
         max_attempts: int = 5,
         category_start: int = 0,
+        max_article_age_hours: int = 48,
     ) -> list[dict]:
         if limit < 1:
             return []
-        if lease_seconds < 1 or max_attempts < 1:
+        if lease_seconds < 1 or max_attempts < 1 or max_article_age_hours < 1:
             raise ValueError("Queue lease and retry limit must be positive")
         now = now or utc_now()
         expired_or_missing_lease = {
@@ -763,6 +764,17 @@ class MongoDBService:
                 },
             ]
         }
+        fresh_eligible = {
+            "$and": [
+                eligible,
+                {
+                    "published_at": {
+                        "$type": "date",
+                        "$gte": now - timedelta(hours=max_article_age_hours),
+                    }
+                },
+            ]
+        }
         category_start %= len(QUEUE_CATEGORY_ORDER)
         category_order = (
             QUEUE_CATEGORY_ORDER[category_start:]
@@ -786,12 +798,12 @@ class MongoDBService:
                     else [category]
                 )
                 article = self.article_queue.find_one_and_update(
-                    {**eligible, "category": {"$in": category_variants}},
+                    {**fresh_eligible, "category": {"$in": category_variants}},
                     claim_update,
                     sort=[
+                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
-                        ("queued_at", DESCENDING),
                     ],
                     return_document=ReturnDocument.AFTER,
                 )
@@ -801,7 +813,7 @@ class MongoDBService:
                 article = self.article_queue.find_one_and_update(
                     {
                         "$and": [
-                            eligible,
+                            fresh_eligible,
                             {
                                 "$or": [
                                     {"category": {"$exists": False}},
@@ -816,9 +828,9 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
+                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
-                        ("queued_at", DESCENDING),
                     ],
                     return_document=ReturnDocument.AFTER,
                 )
