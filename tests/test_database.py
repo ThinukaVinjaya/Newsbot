@@ -244,6 +244,7 @@ def test_fingerprint_storage_keeps_compact_dedup_fields_only():
         "title": "A" * 600,
         "category": "Technology",
         "content": "Article body " * 30,
+        "published_at": datetime(2026, 12, 17, tzinfo=timezone.utc),
         "queued_at": queued_at,
     }
 
@@ -254,8 +255,36 @@ def test_fingerprint_storage_keeps_compact_dedup_fields_only():
     assert upsert is True
     assert update["$set"]["url_hash"] == url_fingerprint(article["url"])
     assert len(update["$set"]["title"]) == 512
+    assert update["$set"]["published_at"] == article["published_at"]
     assert "content" not in update["$set"]
     assert update["$setOnInsert"]["expires_at"] == queued_at + timedelta(days=90)
+
+
+def test_similar_article_lookup_queries_category_aliases_and_publication_date():
+    class Cursor:
+        def sort(self, *_args):
+            return self
+
+        def limit(self, _limit):
+            return []
+
+    class Articles:
+        def find(self, query, projection):
+            assert query["category"]["$in"] == ["AI", "Artificial Intelligence"]
+            assert projection["published_at"] == 1
+            return Cursor()
+
+    class Fingerprints:
+        def find(self, query, projection):
+            assert query["category"]["$in"] == ["AI", "Artificial Intelligence"]
+            assert projection["published_at"] == 1
+            return Cursor()
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+    service.dedup_fingerprints = Fingerprints()
+
+    assert service.find_similar_articles({"category": "Artificial Intelligence"}) == []
 
 
 def test_enqueue_articles_persists_all_candidates_idempotently():

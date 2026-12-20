@@ -372,6 +372,9 @@ def test_monitor_drains_general_notifications_after_both_pipelines_finish(
             "classification_by_category": {},
             "notification_documents_created": 1,
             "notification_documents_persisted": 1,
+            "notification_persistence_operations": 1,
+            "unique_notifications_created": 1,
+            "unique_notifications_persisted": 1,
             "notification_persistence_failed": 0,
         }
 
@@ -395,6 +398,12 @@ def test_monitor_drains_general_notifications_after_both_pipelines_finish(
     result = main.run_monitor(Settings.from_env())
 
     assert result["alert_count"] == 1
+    metrics = database.state["last_run_metrics"]
+    assert metrics["general_notifications_classified_immediate"] == 1
+    assert metrics["notification_documents_created"] == 1
+    assert metrics["notification_documents_persisted"] == 1
+    assert metrics["notifications_sent"] == 1
+    assert "article_notifications_queued" not in metrics
     assert events[-1] == "general-drained"
 
 

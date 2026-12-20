@@ -19,15 +19,42 @@ def test_invalid_or_non_http_url_is_rejected():
 
 
 def test_duplicate_uses_normalized_url_and_similar_titles():
-    existing = [{"normalized_url": "https://example.com/story", "title": "New AI model announced", "category": "AI"}]
+    existing = [{
+        "normalized_url": "https://example.com/story",
+        "title": "New AI model announced",
+        "category": "Artificial Intelligence",
+        "published_at": "2026-12-20T08:00:00Z",
+    }]
     by_url = find_duplicate({"url": "https://example.com/story?utm_medium=rss"}, existing)
     by_title = find_duplicate(
-        {"url": "https://other.example/story", "title": "New AI model announced", "category": "AI"},
+        {
+            "url": "https://other.example/story",
+            "title": "New AI model announced",
+            "category": "AI",
+            "published_at": "2026-12-20T09:00:00Z",
+        },
         existing,
     )
     assert by_url is existing[0]
     assert by_title is existing[0]
     assert title_similarity("New AI model announced", "New AI model announced") == 1
+
+
+def test_similar_headline_follow_up_after_three_days_is_not_a_duplicate():
+    article = {
+        "url": "https://new.example/ai-model-follow-up",
+        "title": "New AI model announced",
+        "category": "Artificial Intelligence",
+        "published_at": "2026-12-20T09:00:00Z",
+    }
+    earlier = {
+        "normalized_url": "https://old.example/ai-model",
+        "title": "New AI model announced",
+        "category": "Artificial Intelligence",
+        "published_at": "2026-12-15T09:00:00Z",
+    }
+
+    assert find_duplicate(article, [earlier]) is None
 
 
 def test_duplicate_matches_compact_persisted_url_fingerprint():

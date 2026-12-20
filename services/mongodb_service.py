@@ -39,6 +39,45 @@ def _category_for_notification(category: object) -> str:
     }.get(normalized, str(category or "unknown"))
 
 
+def _category_aliases(category: object) -> list[str]:
+    value = str(category or "").strip().casefold()
+    aliases = {
+        "ai": ["AI", "Artificial Intelligence"],
+        "artificial intelligence": ["AI", "Artificial Intelligence"],
+        "automation": [
+            "Automation",
+            "Automation & Robotics",
+            "Automation and Robotics",
+        ],
+        "automation & robotics": [
+            "Automation",
+            "Automation & Robotics",
+            "Automation and Robotics",
+        ],
+        "automation and robotics": [
+            "Automation",
+            "Automation & Robotics",
+            "Automation and Robotics",
+        ],
+        "astronomy": [
+            "Astronomy",
+            "Astronomy & Space",
+            "Astronomy and Space",
+        ],
+        "astronomy & space": [
+            "Astronomy",
+            "Astronomy & Space",
+            "Astronomy and Space",
+        ],
+        "astronomy and space": [
+            "Astronomy",
+            "Astronomy & Space",
+            "Astronomy and Space",
+        ],
+    }
+    return aliases.get(value, [str(category or "")])
+
+
 class MongoDBService:
 
     def __init__(
@@ -518,12 +557,18 @@ class MongoDBService:
             days=self.dedup_retention_days
         )
         title = " ".join(str(article.get("title") or "").split())[:512]
+        published_at = article.get("published_at")
+        if isinstance(published_at, str):
+            published_at = parse_date(published_at)
+        if isinstance(published_at, datetime) and published_at.tzinfo is None:
+            published_at = published_at.replace(tzinfo=timezone.utc)
         fields = {
             "url_hash": url_fingerprint(normalized),
             "discovery_url_hash": discovery_hash,
             "content_hash": article.get("content_hash") or content_hash(article),
             "title": title,
             "category": article.get("category"),
+            "published_at": published_at,
         }
         fields = {
             key: value
@@ -1685,14 +1730,14 @@ class MongoDBService:
         limit: int = 100,
     ) -> list[dict]:
 
-        query = {
-            "category": article.get("category"),
-        }
+        category_aliases = _category_aliases(article.get("category"))
+        query = {"category": {"$in": category_aliases}}
 
         projection = {
             "article_id": 1,
             "title": 1,
             "category": 1,
+            "published_at": 1,
             "normalized_url": 1,
             "content_hash": 1,
         }
@@ -1713,12 +1758,13 @@ class MongoDBService:
             documents.extend(
                 fingerprint_find(
                     {
-                        "category": article.get("category"),
+                        "category": {"$in": category_aliases},
                         "expires_at": {"$gt": utc_now()},
                     },
                     {
                         "title": 1,
                         "category": 1,
+                        "published_at": 1,
                         "url_hash": 1,
                         "discovery_url_hash": 1,
                         "content_hash": 1,

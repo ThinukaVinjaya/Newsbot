@@ -77,6 +77,9 @@ CATEGORY_MAJOR_PATTERNS = {
         r"\b(confirmed discovery|first detection|mission success|"
         r"mission failure|planetary defense|lunar landing|"
         r"asteroid interception|"
+        r"(?:confirms?|confirmed).{0,40}"
+        r"(?:new\s+)?(?:exoplanet|planet|asteroid|galaxy|black hole)"
+        r".{0,30}discovery|"
         r"(?:confirms?|discovers?|detects?)\s+"
         r"(?:the\s+)?(?:first\s+)?(?:new\s+)?"
         r"(?:exoplanet|planet|asteroid|galaxy|black hole)\b|"
@@ -110,7 +113,7 @@ HIGH_IMPACT_TERMS = (
     "production availability",
 )
 
-SUBSTANTIAL_CONTENT_MIN_LENGTH = 200
+SUBSTANTIAL_CONTENT_MIN_LENGTH = 150
 IMMEDIATE_SCORE_THRESHOLD = 6
 
 
@@ -253,7 +256,7 @@ def score_importance(article: dict) -> dict:
     }
 
 
-def classify_notification(article: dict) -> dict[str, str]:
+def classify_notification(article: dict) -> dict[str, object]:
     """Classify an analyzed article without conflating news and security alerts."""
     category = _category_name(article.get("category"))
     if category is None:
@@ -263,6 +266,8 @@ def classify_notification(article: dict) -> dict[str, str]:
             "category": str(article.get("category") or "unknown"),
             "priority": "SKIP",
             "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "LOW",
         }
     if category == "Cybersecurity":
         if (
@@ -289,6 +294,8 @@ def classify_notification(article: dict) -> dict[str, str]:
             "category": category,
             "priority": "SKIP",
             "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
         }
 
     text = " ".join(
@@ -302,6 +309,8 @@ def classify_notification(article: dict) -> dict[str, str]:
             "category": category,
             "priority": "SKIP",
             "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
         }
 
     try:
@@ -317,59 +326,81 @@ def classify_notification(article: dict) -> dict[str, str]:
         source_tier <= 2
         and content_status in {"full", "partial", "research_abstract"}
         and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
-        and article.get("verification_status") != "INSUFFICIENT_CONTENT"
+        and article.get("verification_status") not in {
+            "INSUFFICIENT_CONTENT",
+            "UNVERIFIED",
+        }
         and article.get("source_type") != "arxiv"
     )
-
-    try:
-        importance_score = int(article.get("importance_score", 0))
-    except (TypeError, ValueError):
-        importance_score = 0
 
     importance = str(article.get("importance") or "").upper()
     major_signal = bool(
         CATEGORY_MAJOR_PATTERNS[category].search(text)
         or article.get("major_development")
     )
-    if (
-        has_sufficient_evidence
-        and major_signal
-        and importance_score >= IMMEDIATE_SCORE_THRESHOLD
-    ) or (
-        has_sufficient_evidence
-        and importance in {"HIGH", "CRITICAL"}
+    if has_sufficient_evidence and (
+        major_signal or importance in {"HIGH", "CRITICAL"}
     ):
+        confidence = (
+            "HIGH"
+            if source_tier == 1
+            and len(evidence) >= 500
+            and article.get("verification_status")
+            in {"PRIMARY_SOURCE", "INDEPENDENTLY_CORROBORATED"}
+            else "MEDIUM"
+        )
+        urgent_signal = bool(
+            re.search(
+                r"\b(breaking|emergency|actively exploited|mission failure)\b",
+                text,
+                re.I,
+            )
+        )
         return {
             "decision": "IMMEDIATE",
-            "reason": "verified_high_impact_development",
+            "reason": (
+                "evidence_backed_urgent_development"
+                if urgent_signal
+                else "evidence_backed_important_development"
+            ),
             "category": category,
             "priority": priority_for_importance(importance),
             "priority_rank": priority_rank(priority_for_importance(importance)),
+            "intelligence_classification": (
+                "BREAKING" if urgent_signal else "IMPORTANT"
+            ),
+            "classification_confidence": confidence,
         }
     priority = "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
-    relevant_fresh_article = (
-        category is not None
-        and article.get("freshness_status") == "fresh"
+    relevant_digest_article = (
+        article.get("freshness_status") == "fresh"
         and article.get("verification_status") not in {
             "INSUFFICIENT_CONTENT",
             "UNVERIFIED",
         }
+        and source_tier <= 3
         and len(evidence) >= 50
     )
-    if relevant_fresh_article:
+    if relevant_digest_article:
         return {
-            "decision": "IMMEDIATE",
-            "reason": "relevance_first_qualified_news",
+            "decision": "DIGEST",
+            "reason": "relevant_routine_development",
             "category": category,
             "priority": priority,
             "priority_rank": priority_rank(priority),
+            "intelligence_classification": "STANDARD",
+            "classification_confidence": (
+                "MEDIUM" if source_tier <= 2 and len(evidence) >= 200 else "LOW"
+            ),
         }
     return {
-        "decision": "DIGEST",
-        "reason": "relevant_routine_or_insufficient_impact",
+        "decision": "SKIP",
+        "reason": "insufficient_evidence_or_source_trust",
         "category": category,
-        "priority": priority,
-        "priority_rank": priority_rank(priority),
+        "priority": "SKIP",
+        "priority_rank": 0,
+        "intelligence_classification": "LOW_VALUE",
+        "classification_confidence": "LOW",
     }
 
 

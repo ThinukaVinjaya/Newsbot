@@ -65,14 +65,16 @@ def test_ordinary_relevant_story_is_digest():
         importance_score=4,
         description="A routine status update about the team's ongoing work.",
     )
-    assert classify_notification(article)["decision"] == "IMMEDIATE"
+    decision = classify_notification(article)
+    assert decision["decision"] == "DIGEST"
+    assert decision["intelligence_classification"] == "STANDARD"
     assert classify_notification(article)["priority"] == "P2"
 
 
 def test_fresh_p3_relevant_story_is_immediately_eligible():
     article = important_article(
         "Astronomy and Space",
-        "NASA observatory reports a new image release",
+        "NASA confirms a new exoplanet discovery",
     )
     article.update(
         importance="LOW",
@@ -87,7 +89,7 @@ def test_fresh_p3_relevant_story_is_immediately_eligible():
 def test_missing_priority_does_not_block_relevant_news():
     article = important_article(
         "Technology",
-        "Technology platform releases a meaningful software update",
+        "Technology platform releases its new operating system",
     )
     article.pop("importance", None)
     article.pop("importance_score", None)

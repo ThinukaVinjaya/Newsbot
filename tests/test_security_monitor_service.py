@@ -1,8 +1,10 @@
 from datetime import datetime, timezone
 
 import requests
+import pytest
 
 from services.security_monitor_service import (
+    CISA_KEV_URL,
     SECURITY_SOURCES,
     SecurityMonitorService,
     classify_security_event,
@@ -10,6 +12,64 @@ from services.security_monitor_service import (
 
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+
+
+def test_security_http_retries_transient_status_with_source_timeout(monkeypatch):
+    class Response:
+        def __init__(self, status_code, payload=None):
+            self.status_code = status_code
+            self.headers = {"Retry-After": "1"}
+            self.payload = payload or {"vulnerabilities": []}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise requests.HTTPError(
+                    f"HTTP {self.status_code}",
+                    response=self,
+                )
+
+        def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self):
+            self.responses = [Response(503), Response(200)]
+            self.calls = []
+            self.headers = {}
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return self.responses.pop(0)
+
+    database = FakeDatabase()
+    service = SecurityMonitorService(database, object())
+    session = Session()
+    service.session = session
+    monkeypatch.setattr("services.security_monitor_service.time.sleep", lambda _delay: None)
+
+    assert service._get_json(CISA_KEV_URL) == {"vulnerabilities": []}
+    assert len(session.calls) == 2
+    assert all(call[1]["timeout"] == (5, 20) for call in session.calls)
+
+
+def test_security_http_does_not_retry_or_bypass_tls_validation(monkeypatch):
+    class Session:
+        def __init__(self):
+            self.calls = 0
+            self.headers = {}
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            raise requests.exceptions.SSLError("certificate validation failed")
+
+    service = SecurityMonitorService(FakeDatabase(), object())
+    session = Session()
+    service.session = session
+    monkeypatch.setattr("services.security_monitor_service.time.sleep", lambda _delay: None)
+
+    with pytest.raises(requests.exceptions.SSLError):
+        service._get_json(CISA_KEV_URL)
+    assert session.calls == 1
 
 
 class FakeDatabase:

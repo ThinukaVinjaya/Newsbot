@@ -91,7 +91,7 @@ def test_failed_article_notification_is_retried_without_resending_success():
 
 def test_missing_priority_does_not_block_relevant_general_news():
     article = {
-        "title": "Technology company releases an upgraded software platform",
+        "title": "Technology company releases its new operating system",
         "description": "The company released a new software platform with detailed release notes.",
         "content": (
             "The software platform adds documented developer tools and cloud capabilities "
@@ -145,12 +145,15 @@ def test_eight_immediate_classifications_persist_eight_notifications(monkeypatch
 
     for index in range(8):
         article = {
-            "title": f"Technology update {index}",
-            "description": "A documented technology update with reliable release information.",
+            "title": f"Technology platform releases its new operating system {index}",
+            "description": (
+                "The company has launched a major operating system release with "
+                "documented changes to security, cloud integration, and developer tools. "
+            ) * 2,
             "content": (
-                "The technology platform released a new software update with "
-                "documented features and source details."
-            ),
+                "The primary publisher documents a new operating system release and "
+                "explains availability, technical changes, and compatibility for users. "
+            ) * 3,
             "category": "Technology",
             "source_tier": 1,
             "source_type": "rss",
@@ -340,18 +343,25 @@ def test_six_persisted_notifications_are_claimed_sent_and_removed_from_pending()
     )
 
 
-def test_reclaimed_analyzed_queue_article_reuses_its_own_stored_record():
+def test_reclaimed_analyzed_queue_article_reuses_unchanged_stored_analysis(monkeypatch):
+    source_content = "Verified source details. " * 20
     existing = {
         "article_id": "stored-article",
         "category": "Astronomy & Space",
         "analysis_status": "analyzed",
         "notification_decision": "IMMEDIATE",
+        "content": source_content,
+        "analysis_content_hash": main.content_hash({"content": source_content}),
         "english_summary": "A verified astronomy finding.",
         "sinhala_summary": "තහවුරු කළ තාරකා විද්‍යාත්මක සොයාගැනීමක්.",
     }
+    monkeypatch.setattr(main, "_extract_if_needed", lambda article: article)
 
     class Database:
         persisted = []
+
+        def find_similar_articles(self, _article):
+            return []
 
         def get_article_by_id(self, _article_id):
             return existing
@@ -368,7 +378,13 @@ def test_reclaimed_analyzed_queue_article_reuses_its_own_stored_record():
         def analyze(self, *_args):
             raise AssertionError("Stored analysis must be reused")
 
-    article = {"article_id": "stored-article"}
+    article = {
+        "article_id": "stored-article",
+        "url": "https://example.com/stored",
+        "title": "A verified astronomy finding",
+        "category": "Astronomy & Space",
+        "content": source_content,
+    }
     database = Database()
 
     assert main.process_article(article, database, Gemini()) is True
@@ -377,6 +393,69 @@ def test_reclaimed_analyzed_queue_article_reuses_its_own_stored_record():
         "notification_id": "immediate:stored-article",
         "delivery_status": "pending",
     }]
+
+
+def test_changed_source_content_does_not_reuse_stale_analysis(monkeypatch):
+    old_content = "Previously analyzed source details. " * 12
+    new_content = "Updated publisher source details. " * 12
+    existing = {
+        "article_id": "stored-article",
+        "category": "Technology",
+        "analysis_status": "analyzed",
+        "analysis_content_hash": main.content_hash({"content": old_content}),
+        "english_summary": "Old summary.",
+        "sinhala_summary": "පැරණි සාරාංශය.",
+    }
+    monkeypatch.setattr(main, "_extract_if_needed", lambda article: article)
+    monkeypatch.setattr(main, "verification_status", lambda _article: "PRIMARY_SOURCE")
+
+    class Database:
+        def find_similar_articles(self, _article):
+            return []
+
+        def get_article_by_id(self, _article_id):
+            return existing
+
+        def save_article(self, article):
+            return dict(article), True
+
+        def persist_immediate_notification(self, article):
+            return {
+                "notification_id": f"immediate:{article['article_id']}",
+                "category": article["category"],
+            }, True
+
+        def set_state(self, *_args):
+            pass
+
+    class Gemini:
+        calls = 0
+
+        def analyze(self, *_args):
+            self.calls += 1
+            return {
+                "english_summary": "Updated summary.",
+                "sinhala_summary": "යාවත්කාලීන සාරාංශය.",
+                "why_it_matters_en": "The source changed.",
+                "why_it_matters_si": "මූලාශ්‍රය වෙනස් විය.",
+            }
+
+    article = {
+        "article_id": "stored-article",
+        "url": "https://example.com/stored",
+        "title": "Technology company releases its new operating system",
+        "category": "Technology",
+        "source_tier": 1,
+        "source_type": "rss",
+        "content_status": "partial",
+        "published_at": "2026-12-20T20:00:00Z",
+        "content": new_content,
+    }
+    gemini = Gemini()
+
+    assert main.process_article(article, Database(), gemini, 48) is True
+    assert gemini.calls == 1
+    assert article["analysis_content_hash"] == main.content_hash({"content": new_content})
 
 
 def test_duplicate_is_rejected_before_article_extraction(monkeypatch):

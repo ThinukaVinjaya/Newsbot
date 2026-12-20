@@ -30,7 +30,11 @@ from config.settings import Settings
 from reports.digests import digest_period
 from reports.daily_digest_formatter import format_daily_digest
 from reports.weekly_digest_formatter import format_weekly_digest
-from services.deduplication_service import find_duplicate, url_fingerprint
+from services.deduplication_service import (
+    content_hash,
+    find_duplicate,
+    url_fingerprint,
+)
 from services.gemini_service import GeminiService
 from services.importance_service import (
     classify_notification,
@@ -666,6 +670,14 @@ def _priority_first_candidates(
             candidate.update(ranking)
             candidate["notification_decision"] = decision["decision"]
             candidate["notification_decision_reason"] = decision["reason"]
+            candidate["intelligence_classification"] = decision.get(
+                "intelligence_classification",
+                "STANDARD" if decision["decision"] == "DIGEST" else "IMPORTANT",
+            )
+            candidate["classification_confidence"] = decision.get(
+                "classification_confidence",
+                "LOW",
+            )
             candidate["priority"] = priority
             candidate["priority_rank"] = ranking["priority_rank"]
             qualified.append(candidate)
@@ -1091,53 +1103,6 @@ def process_article(
         if existing_reader and article.get("article_id")
         else None
     )
-    if (
-        existing
-        and existing.get("analysis_status") == "analyzed"
-        and existing.get("english_summary")
-        and existing.get("sinhala_summary")
-    ):
-        article.update(existing)
-        if article.get("notification_decision") == "IMMEDIATE":
-            notification_writer = getattr(
-                db,
-                "persist_immediate_notification",
-                None,
-            )
-            if notification_writer is None:
-                raise RuntimeError(
-                    "Notification repository does not support immediate persistence"
-                )
-            notification, created = notification_writer(article)
-            if notification is None:
-                raise RuntimeError(
-                    "Immediate notification persistence failed for existing article"
-                )
-            article["notification_id"] = notification.get(
-                "notification_id",
-                f"immediate:{article.get('article_id')}",
-            )
-            article["notification_persisted"] = True
-            article["notification_created"] = created
-            LOG.info(
-                "[NOTIFICATION] Recovered persisted analysis execution_id=%s "
-                "article_id=%s notification_id=%s category=%s created=%s",
-                execution_id or "unknown",
-                article.get("article_id"),
-                article["notification_id"],
-                _metric_category(article.get("category")),
-                created,
-            )
-        LOG.info(
-            "[ARTICLE] Reused persisted analysis execution_id=%s article_id=%s "
-            "category=%s decision=%s",
-            execution_id or "unknown",
-            article.get("article_id"),
-            _metric_category(article.get("category")),
-            article.get("notification_decision"),
-        )
-        return True
-
     similar = db.find_similar_articles(article)
     duplicate = find_duplicate(article, similar)
     if duplicate:
@@ -1174,6 +1139,57 @@ def process_article(
         return False
 
     article = _extract_if_needed(article)
+
+    current_content_hash = content_hash(article)
+    if (
+        existing
+        and existing.get("analysis_status") == "analyzed"
+        and existing.get("english_summary")
+        and existing.get("sinhala_summary")
+        and current_content_hash
+        and existing.get("analysis_content_hash") == current_content_hash
+    ):
+        article.update(existing)
+        if article.get("notification_decision") == "IMMEDIATE":
+            notification_writer = getattr(
+                db,
+                "persist_immediate_notification",
+                None,
+            )
+            if notification_writer is None:
+                raise RuntimeError(
+                    "Notification repository does not support immediate persistence"
+                )
+            article["notification_persistence_attempted"] = True
+            notification, created = notification_writer(article)
+            if notification is None:
+                raise RuntimeError(
+                    "Immediate notification persistence failed for existing article"
+                )
+            article["notification_id"] = notification.get(
+                "notification_id",
+                f"immediate:{article.get('article_id')}",
+            )
+            article["notification_persisted"] = True
+            article["notification_created"] = created
+            LOG.info(
+                "[NOTIFICATION] Recovered persisted analysis execution_id=%s "
+                "article_id=%s notification_id=%s category=%s created=%s",
+                execution_id or "unknown",
+                article.get("article_id"),
+                article["notification_id"],
+                _metric_category(article.get("category")),
+                created,
+            )
+        LOG.info(
+            "[ARTICLE] Reused persisted analysis execution_id=%s article_id=%s "
+            "category=%s decision=%s",
+            execution_id or "unknown",
+            article.get("article_id"),
+            _metric_category(article.get("category")),
+            article.get("notification_decision"),
+        )
+        return True
 
     source_text = (
         article.get("content")
@@ -1351,6 +1367,7 @@ def process_article(
         else "digest_eligible" if decision == "DIGEST" else "skipped"
     )
     article["analysis_status"] = "analyzed"
+    article["analysis_content_hash"] = content_hash(article)
     article["immediate_notification_status"] = (
         "pending" if immediate else "skipped"
     )
@@ -1361,6 +1378,14 @@ def process_article(
     article["notification_decision_reason"] = classification["reason"]
     article["priority"] = classification["priority"]
     article["priority_rank"] = classification["priority_rank"]
+    article["intelligence_classification"] = classification.get(
+        "intelligence_classification",
+        "STANDARD" if decision == "DIGEST" else "LOW_VALUE",
+    )
+    article["classification_confidence"] = classification.get(
+        "classification_confidence",
+        "LOW",
+    )
 
     article.pop("_extraction_attempted", None)
 
@@ -1423,6 +1448,7 @@ def process_article(
             saved_article.get("article_id"),
             _metric_category(saved_article.get("category")),
         )
+        article["notification_persistence_attempted"] = True
         notification, notification_inserted = persist_notification(saved_article)
         if notification is None:
             raise RuntimeError("Immediate notification persistence failed")
@@ -1866,6 +1892,9 @@ def run_general_news_pipeline(
     notification_documents_created = 0
     notification_documents_persisted = 0
     notification_persistence_failed = 0
+    notification_persistence_operations = 0
+    created_notification_ids: set[str] = set()
+    persisted_notification_ids: set[str] = set()
     classification_counts = {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0}
     classification_by_category: dict[str, dict[str, int]] = {}
 
@@ -1915,6 +1944,11 @@ def run_general_news_pipeline(
                         "notifications_created": 0,
                         "notifications_persisted": 0,
                         "notification_persistence_failed": 0,
+                        "notification_persistence_operations": 0,
+                        "notifications_persisted_unique": 0,
+                        "classification_confidence_high": 0,
+                        "classification_confidence_medium": 0,
+                        "classification_confidence_low": 0,
                         "IMMEDIATE": 0,
                         "DIGEST": 0,
                         "SKIP": 0,
@@ -1927,6 +1961,32 @@ def run_general_news_pipeline(
                     processed_article = article
                     processed = False
                     error = type(exc).__name__
+                persistence_attempted = bool(
+                    processed_article.get("notification_persistence_attempted")
+                )
+                if persistence_attempted:
+                    notification_persistence_operations += 1
+                    category_counts["notification_persistence_operations"] += 1
+                if processed_article.get("notification_persisted"):
+                    notification_id = str(
+                        processed_article.get("notification_id")
+                        or f"immediate:{processed_article.get('article_id')}"
+                    )
+                    if notification_id not in persisted_notification_ids:
+                        persisted_notification_ids.add(notification_id)
+                        notification_documents_persisted += 1
+                        category_counts["notifications_persisted_unique"] += 1
+                if (
+                    processed_article.get("notification_created")
+                    and processed_article.get("notification_persisted")
+                ):
+                    notification_id = str(
+                        processed_article.get("notification_id")
+                        or f"immediate:{processed_article.get('article_id')}"
+                    )
+                    if notification_id not in created_notification_ids:
+                        created_notification_ids.add(notification_id)
+                        notification_documents_created += 1
                 if error:
                     category_counts["processing_failed"] += 1
                     articles_persisted += int(
@@ -1936,9 +1996,14 @@ def run_general_news_pipeline(
                     if decision in classification_counts:
                         classification_counts[decision] += 1
                         category_counts[decision] += 1
-                    if (
-                        article.get("notification_decision") == "IMMEDIATE"
-                        and not article.get("notification_persisted")
+                        confidence = str(
+                            processed_article.get("classification_confidence", "LOW")
+                        ).lower()
+                        confidence_key = f"classification_confidence_{confidence}"
+                        if confidence_key in category_counts:
+                            category_counts[confidence_key] += 1
+                    if persistence_attempted and not article.get(
+                        "notification_persisted"
                     ):
                         notification_persistence_failed += 1
                         category_counts["notification_persistence_failed"] += 1
@@ -1958,12 +2023,17 @@ def run_general_news_pipeline(
                 if decision in classification_counts:
                     classification_counts[decision] += 1
                     category_counts[decision] += 1
-                if processed_article.get("notification_created"):
-                    notification_documents_created += 1
+                    confidence = str(
+                        processed_article.get("classification_confidence", "LOW")
+                    ).lower()
+                    confidence_key = f"classification_confidence_{confidence}"
+                    if confidence_key in category_counts:
+                        category_counts[confidence_key] += 1
+                if (
+                    processed_article.get("notification_created")
+                    and processed_article.get("notification_persisted")
+                ):
                     category_counts["notifications_created"] += 1
-                if processed_article.get("notification_persisted"):
-                    notification_documents_persisted += 1
-                    category_counts["notifications_persisted"] += 1
                 stale_rejected += int(
                     processed_article.get("freshness_status")
                     in {"stale", "undated", "future_dated"}
@@ -1996,6 +2066,7 @@ def run_general_news_pipeline(
         "articles_claimed=%d articles_processed=%d "
         "classified=%s notifications_created=%d "
         "notifications_persisted=%d persistence_failures=%d "
+        "persistence_operations=%d "
         "notifications_pending=%d candidates_persisted_to_queue=%d "
         "articles_persisted=%d",
         execution_id or "unknown",
@@ -2006,6 +2077,7 @@ def run_general_news_pipeline(
         notification_documents_created,
         notification_documents_persisted,
         notification_persistence_failed,
+        notification_persistence_operations,
         pending_notifications,
         candidates_persisted_to_queue,
         articles_persisted,
@@ -2036,6 +2108,9 @@ def run_general_news_pipeline(
         "notification_documents_created": notification_documents_created,
         "notification_documents_persisted": notification_documents_persisted,
         "notification_persistence_failed": notification_persistence_failed,
+        "notification_persistence_operations": notification_persistence_operations,
+        "unique_notifications_created": len(created_notification_ids),
+        "unique_notifications_persisted": len(persisted_notification_ids),
         "notifications_pending": pending_notifications,
         "candidates_persisted_to_queue": candidates_persisted_to_queue,
         "articles_claimed": len(queue_items),
@@ -2287,6 +2362,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             notification_persistence_failed = int(
                 general_result.get("notification_persistence_failed", 0)
             )
+            notification_persistence_operations = int(
+                general_result.get("notification_persistence_operations", 0)
+            )
+            unique_notifications_created = int(
+                general_result.get("unique_notifications_created", 0)
+            )
+            unique_notifications_persisted = int(
+                general_result.get("unique_notifications_persisted", 0)
+            )
             candidates_persisted_to_queue = int(
                 general_result.get("candidates_persisted_to_queue", 0)
             )
@@ -2315,6 +2399,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             notification_documents_created = 0
             notification_documents_persisted = 0
             notification_persistence_failed = 0
+            notification_persistence_operations = 0
+            unique_notifications_created = 0
+            unique_notifications_persisted = 0
             candidates_persisted_to_queue = 0
             articles_claimed = 0
             articles_persisted = 0
@@ -2534,11 +2621,43 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "article_notification_classified_skip": classification_counts[
                 "SKIP"
             ],
+            "general_notifications_classified_immediate": classification_counts[
+                "IMMEDIATE"
+            ],
+            "general_notifications_classified_digest": classification_counts[
+                "DIGEST"
+            ],
+            "general_notifications_classified_skip": classification_counts[
+                "SKIP"
+            ],
             "article_notifications_created": notification_documents_created,
+            "notification_documents_created": notification_documents_created,
+            "unique_notifications_created": unique_notifications_created,
+            "unique_notifications_persisted": unique_notifications_persisted,
             "article_notifications_persisted": notification_documents_persisted,
+            "notification_documents_persisted": notification_documents_persisted,
+            "notification_persistence_operations": notification_persistence_operations,
             "article_notification_persistence_failures": notification_persistence_failed,
-            "article_notifications_queued": notification_documents_persisted,
+            "notification_persistence_failures": notification_persistence_failed,
             "article_notifications_sent": delivered,
+            "notifications_sent": delivered,
+            "notifications_pending": pending_notifications,
+            "notifications_attempted": db.get_state(
+                "last_notification_delivery_attempts",
+                0,
+            ),
+            "notifications_claimed": db.get_state(
+                "last_notification_delivery_claimed",
+                0,
+            ),
+            "notifications_failed": db.get_state(
+                "last_notification_delivery_failed",
+                0,
+            ),
+            "notifications_retried": db.get_state(
+                "last_notification_delivery_retried",
+                0,
+            ),
             "article_notifications_attempted": db.get_state(
                 "last_notification_delivery_attempts",
                 0,

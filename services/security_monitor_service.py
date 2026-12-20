@@ -97,6 +97,15 @@ SECURITY_SOURCES = (
         "language": "en",
     },
 )
+SECURITY_SOURCE_TIMEOUTS = {
+    "cisa_kev": (5, 20),
+    "nvd_cve": (5, 30),
+    "cert_cc": (5, 15),
+    "slcert": (4, 12),
+    "github_advisories": (5, 15),
+}
+SECURITY_REQUEST_MAX_ATTEMPTS = 3
+SECURITY_RETRY_MAX_DELAY_SECONDS = 8
 
 DEFENSIVE_ACTION_EN = (
     "Check the linked official advisory, confirm whether your deployed product "
@@ -399,16 +408,122 @@ class SecurityMonitorService:
             }
         )
 
-    def _get_json(self, url: str, params: dict | None = None):
+    @staticmethod
+    def _source_id_for_url(url: str) -> str:
+        for source in SECURITY_SOURCES:
+            if url.startswith(source["source_url"]):
+                return source["source_id"]
+        return "unknown"
+
+    @staticmethod
+    def _retry_delay(attempt: int, response=None) -> float:
+        delay = min(4.0, 0.5 * (2 ** (attempt - 1)))
+        retry_after = getattr(response, "headers", {}).get("Retry-After")
+        if retry_after:
+            try:
+                delay = max(delay, float(retry_after))
+            except (TypeError, ValueError):
+                pass
+        return min(delay, SECURITY_RETRY_MAX_DELAY_SECONDS)
+
+    def _get_response(self, url: str, params: dict | None = None):
         validate_public_http_url(url)
-        response = self.session.get(url, params=params, timeout=(5, 20))
-        response.raise_for_status()
+        source_id = self._source_id_for_url(url)
+        timeout = SECURITY_SOURCE_TIMEOUTS.get(source_id, (5, 15))
+        for attempt in range(1, SECURITY_REQUEST_MAX_ATTEMPTS + 1):
+            try:
+                response = self.session.get(
+                    url,
+                    params=params,
+                    timeout=timeout,
+                )
+                status_code = int(getattr(response, "status_code", 0) or 0)
+                rate_limited = (
+                    status_code == 429
+                    or (
+                        status_code == 403
+                        and str(
+                            getattr(response, "headers", {}).get(
+                                "X-RateLimit-Remaining",
+                                "",
+                            )
+                        ) == "0"
+                    )
+                )
+                retryable_status = (
+                    status_code in {408, 429}
+                    or 500 <= status_code <= 599
+                    or rate_limited
+                )
+                if retryable_status and attempt < SECURITY_REQUEST_MAX_ATTEMPTS:
+                    delay = self._retry_delay(attempt, response)
+                    LOG.warning(
+                        "Security source %s returned HTTP %d; retrying "
+                        "attempt %d/%d after %.1f seconds",
+                        source_id,
+                        status_code,
+                        attempt + 1,
+                        SECURITY_REQUEST_MAX_ATTEMPTS,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                response.raise_for_status()
+                return response
+            except requests.exceptions.SSLError:
+                raise
+            except requests.exceptions.HTTPError as exc:
+                response = getattr(exc, "response", None)
+                status_code = int(
+                    getattr(response, "status_code", 0) or 0
+                )
+                retryable = (
+                    status_code in {408, 429}
+                    or 500 <= status_code <= 599
+                    or (
+                        status_code == 403
+                        and str(
+                            getattr(response, "headers", {}).get(
+                                "X-RateLimit-Remaining",
+                                "",
+                            )
+                        ) == "0"
+                    )
+                )
+                if not retryable or attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
+                    raise
+                delay = self._retry_delay(attempt, response)
+                LOG.warning(
+                    "Security source %s HTTP request failed; retrying "
+                    "attempt %d/%d after %.1f seconds",
+                    source_id,
+                    attempt + 1,
+                    SECURITY_REQUEST_MAX_ATTEMPTS,
+                    delay,
+                )
+                time.sleep(delay)
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                if attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
+                    raise
+                delay = self._retry_delay(attempt)
+                LOG.warning(
+                    "Security source %s request failed (%s); retrying "
+                    "attempt %d/%d after %.1f seconds",
+                    source_id,
+                    type(exc).__name__,
+                    attempt + 1,
+                    SECURITY_REQUEST_MAX_ATTEMPTS,
+                    delay,
+                )
+                time.sleep(delay)
+        raise RuntimeError(f"Security source {source_id} request exhausted retries")
+
+    def _get_json(self, url: str, params: dict | None = None):
+        response = self._get_response(url, params=params)
         return response.json()
 
     def _get_text(self, url: str):
-        validate_public_http_url(url)
-        response = self.session.get(url, timeout=(5, 20))
-        response.raise_for_status()
+        response = self._get_response(url)
         return response.text
 
     def _collect_cisa_kev(self, cursor: datetime) -> list[dict]:

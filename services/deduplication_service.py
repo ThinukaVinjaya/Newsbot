@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import re
 from difflib import SequenceMatcher
+from datetime import datetime, timezone
 
+from utils.date_utils import parse_date
 from utils.url_utils import normalize_url
 
 
@@ -32,10 +34,37 @@ def title_similarity(left: str, right: str) -> float:
     return max(jaccard, sequence)
 
 
+def _published_at_utc(article: dict) -> datetime | None:
+    value = article.get("published_at")
+    if isinstance(value, str):
+        value = parse_date(value)
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _normalized_category(article: dict) -> str:
+    value = str(article.get("category") or "").strip().casefold()
+    return {
+        "ai": "artificial intelligence",
+        "artificial intelligence": "artificial intelligence",
+        "automation": "automation & robotics",
+        "automation & robotics": "automation & robotics",
+        "automation and robotics": "automation & robotics",
+        "astronomy": "astronomy & space",
+        "astronomy & space": "astronomy & space",
+        "astronomy and space": "astronomy & space",
+    }.get(value, value)
+
+
 def find_duplicate(article: dict, existing: list[dict], threshold: float = 0.88) -> dict | None:
     normalized = normalize_url(article["url"])
     url_hash = url_fingerprint(normalized)
     digest = content_hash(article)
+    article_published = _published_at_utc(article)
+    article_category = _normalized_category(article)
     for candidate in existing:
         if (
             article.get("article_id")
@@ -56,12 +85,17 @@ def find_duplicate(article: dict, existing: list[dict], threshold: float = 0.88)
         if (
             digest
             and candidate.get("content_hash") == digest
-            and candidate.get("category") == article.get("category")
+            and _normalized_category(candidate) == article_category
             and title_similarity(article.get("title", ""), candidate.get("title", "")) >= 0.65
         ):
             return candidate
+        candidate_published = _published_at_utc(candidate)
         if (
-            candidate.get("category") == article.get("category")
+            _normalized_category(candidate) == article_category
+            and article_published is not None
+            and candidate_published is not None
+            and abs((article_published - candidate_published).total_seconds())
+            <= 72 * 60 * 60
             and title_similarity(article.get("title", ""), candidate.get("title", "")) >= threshold
         ):
             return candidate
