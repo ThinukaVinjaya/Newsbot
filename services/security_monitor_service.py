@@ -110,6 +110,106 @@ DEFENSIVE_ACTION_SI = (
 )
 
 
+def score_security_alert(alert: dict) -> dict:
+    """Deterministic S0-S3 qualification; CVSS is only one impact hint."""
+    text = " ".join(
+        str(alert.get(field) or "")
+        for field in ("threat", "title", "what_happened", "summary", "description")
+    ).lower()
+
+    active = (
+        alert.get("active_exploitation_verified") is True
+        or bool(ACTIVE_EXPLOITATION_PATTERN.search(text))
+        and not bool(NEGATED_EXPLOITATION_PATTERN.search(text))
+    )
+    zero_day = "zero-day" in text or "zero day" in text
+    affected = alert.get("affected_systems") or alert.get("affected_products") or []
+    reach = 3 if len(affected) >= 2 or any(
+        term in text for term in (
+            "windows", "android", "chrome", "apple", "ios", "macos",
+            "github", "npm", "python", "google", "cloud",
+        )
+    ) else 2 if affected else 1
+    impact = 3 if (
+        active or zero_day or "ransomware" in text
+        or "data breach" in text or "supply-chain" in text
+    ) else 2 if alert.get("cvss_score") is not None else 1
+    relevance = 3 if reach >= 2 else 1
+    actions = alert.get("protective_actions") or alert.get("english_actions") or []
+    actionability = 3 if actions else 1
+    sources = alert.get("sources") or []
+    evidence = 3 if len(sources) >= 2 else 2 if sources else 0
+    novel = 1 if alert.get("what_changed") or alert.get("detection_time") else 0
+    urgency = 3 if active or zero_day else 2 if actions else 1
+
+    exploitation_score = 3 if active else 0
+    weighted = (
+        impact * 3
+        + exploitation_score * 4
+        + reach * 2
+        + relevance * 2
+        + actionability * 2
+        + evidence * 2
+        + novel
+        + urgency * 2
+    ) / 20
+
+    if active and evidence >= 2 and impact >= 3 and reach >= 2:
+        level = "S0"
+    elif (
+        evidence >= 2
+        and impact >= 2
+        and reach >= 2
+        and relevance >= 2
+        and actionability >= 2
+    ):
+        level = "S1"
+    elif evidence >= 1 and (
+        active or impact >= 2 or reach >= 2
+    ):
+        level = "S2"
+    elif evidence >= 1:
+        level = "S3"
+    else:
+        level = "IGNORE"
+
+    return {
+        "level": level,
+        "score": round(weighted, 2),
+        "dimensions": {
+            "impact": impact,
+            "exploitation": 3 if active else 0,
+            "reach": reach,
+            "relevance": relevance,
+            "actionability": actionability,
+            "evidence": evidence,
+            "novelty": novel,
+            "urgency": urgency,
+        },
+    }
+
+
+def qualify_security_alert(alert: dict) -> dict:
+    qualification = score_security_alert(alert)
+    alert = dict(alert)
+    alert["security_level"] = qualification["level"]
+    alert["security_qualification_score"] = qualification["score"]
+    alert["security_score_dimensions"] = qualification["dimensions"]
+    return alert
+
+
+def filter_security_alerts(alerts: list[dict]) -> dict:
+    qualified = []
+    counts = {"S0": 0, "S1": 0, "S2": 0, "S3": 0, "IGNORE": 0}
+    for raw_alert in alerts:
+        alert = qualify_security_alert(raw_alert)
+        level = alert["security_level"]
+        counts[level] = counts.get(level, 0) + 1
+        if level in {"S0", "S1"}:
+            qualified.append(alert)
+    return {"alerts": qualified, "counts": counts}
+
+
 def classify_security_event(event: dict) -> str:
     sources = event.get("sources") or []
 
@@ -840,7 +940,9 @@ class SecurityMonitorService:
             attempted += 1
             failed_sources += int(not ok)
             if alerts:
-                persisted = self.database.enqueue_security_alerts(alerts)
+                filtered = filter_security_alerts(alerts)
+                qualified_alerts = filtered["alerts"]
+                persisted = self.database.enqueue_security_alerts(qualified_alerts)
                 detected += len(alerts)
                 unique_incident_ids.update(
                     alert["alert_id"] for alert in alerts if alert.get("alert_id")

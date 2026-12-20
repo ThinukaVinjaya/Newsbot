@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import threading
 
 import requests
 
@@ -14,6 +15,10 @@ from services.telegram_formatters import format_breaking_news
 
 
 class TelegramService:
+    _send_lock = threading.Lock()
+    _last_send_at = 0.0
+    _minimum_send_interval = 0.35
+
     def __init__(self, token: str, chat_id: str, session=None):
         if not token or not chat_id:
             raise ValueError("Telegram bot token and chat ID are required")
@@ -126,11 +131,16 @@ class TelegramService:
             }
             if parse_mode:
                 payload["parse_mode"] = parse_mode
-            result = self._call(
-                "sendMessage",
-                payload,
-                max_attempts=max_attempts,
-            )
+            with self._send_lock:
+                elapsed = time.monotonic() - TelegramService._last_send_at
+                if elapsed < self._minimum_send_interval:
+                    time.sleep(self._minimum_send_interval - elapsed)
+                result = self._call(
+                    "sendMessage",
+                    payload,
+                    max_attempts=max_attempts,
+                )
+                TelegramService._last_send_at = time.monotonic()
             message_ids.append(result["message_id"])
         return message_ids
 

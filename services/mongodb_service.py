@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -1042,6 +1043,31 @@ class MongoDBService:
                     or changed_fields
                     or added_source
                 )
+                cooldown_hours = int(
+                    os.getenv("SECURITY_NOTIFICATION_COOLDOWN_HOURS", "24")
+                )
+                sent_at = existing.get("sent_at")
+                within_cooldown = False
+                if isinstance(sent_at, datetime):
+                    if sent_at.tzinfo is None:
+                        sent_at = sent_at.replace(tzinfo=timezone.utc)
+                    within_cooldown = (
+                        now - sent_at < timedelta(hours=cooldown_hours)
+                    )
+                critical_escalation = (
+                    alert.get("security_level") == "S0"
+                    or severity_escalation
+                    or cisa_evidence_upgrade
+                    or verified_resolution
+                )
+                if (
+                    existing.get("delivery_status") == "SENT"
+                    and within_cooldown
+                    and meaningful_update
+                    and not critical_escalation
+                ):
+                    meaningful_update = False
+                    suppressed += 1
                 if meaningful_update:
                     for field in incoming_fields:
                         if field in material_fields:

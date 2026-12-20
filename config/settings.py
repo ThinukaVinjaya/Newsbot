@@ -9,6 +9,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+        raise RuntimeError(f"{name} must be true or false")
+    return normalized in {"true", "1", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Settings:
     gemini_api_key: str
@@ -35,6 +45,11 @@ class Settings:
     monitor_lock_max_wait_seconds: int = 180
     monitor_lock_retry_initial_delay_seconds: float = 5
     monitor_lock_retry_max_delay_seconds: float = 20
+    security_alert_filter_enabled: bool = True
+    security_incident_dedup_enabled: bool = True
+    security_notification_cooldown_hours: int = 24
+    general_news_immediate_alerts_enabled: bool = True
+    general_news_parallel_enabled: bool = True
 
     @classmethod
     def from_env(
@@ -93,6 +108,25 @@ class Settings:
             monitor_lock_retry_max_delay = float(
                 os.getenv("MONITOR_LOCK_RETRY_MAX_DELAY_SECONDS", "20")
             )
+            security_notification_cooldown_hours = int(
+                os.getenv("SECURITY_NOTIFICATION_COOLDOWN_HOURS", "24")
+            )
+            security_alert_filter_enabled = _env_bool(
+                "SECURITY_ALERT_FILTER_ENABLED",
+                True,
+            )
+            security_incident_dedup_enabled = _env_bool(
+                "SECURITY_INCIDENT_DEDUP_ENABLED",
+                True,
+            )
+            general_news_immediate_alerts_enabled = _env_bool(
+                "GENERAL_NEWS_IMMEDIATE_ALERTS_ENABLED",
+                True,
+            )
+            general_news_parallel_enabled = _env_bool(
+                "GENERAL_NEWS_PARALLEL_ENABLED",
+                True,
+            )
         except ValueError as exc:
             raise RuntimeError(
                 "TELEGRAM_ALLOWED_USER_ID, article limits, Gemini retry "
@@ -116,6 +150,8 @@ class Settings:
             )
         if monitor_lock_max_wait_seconds < 0:
             raise RuntimeError("MONITOR_LOCK_MAX_WAIT_SECONDS cannot be negative")
+        if security_notification_cooldown_hours < 0:
+            raise RuntimeError("SECURITY_NOTIFICATION_COOLDOWN_HOURS cannot be negative")
         if (
             not math.isfinite(monitor_lock_retry_initial_delay)
             or not math.isfinite(monitor_lock_retry_max_delay)
@@ -165,5 +201,10 @@ class Settings:
             monitor_lock_max_wait_seconds=monitor_lock_max_wait_seconds,
             monitor_lock_retry_initial_delay_seconds=monitor_lock_retry_initial_delay,
             monitor_lock_retry_max_delay_seconds=monitor_lock_retry_max_delay,
+            security_alert_filter_enabled=security_alert_filter_enabled,
+            security_incident_dedup_enabled=security_incident_dedup_enabled,
+            security_notification_cooldown_hours=security_notification_cooldown_hours,
+            general_news_immediate_alerts_enabled=general_news_immediate_alerts_enabled,
+            general_news_parallel_enabled=general_news_parallel_enabled,
         )
 

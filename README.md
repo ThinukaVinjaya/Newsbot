@@ -191,7 +191,17 @@ The monitor persists newly discovered articles before extraction and Gemini
 processing. Failed work is retried on later scheduled runs with a five-attempt
 limit and capped exponential backoff; exhausted items remain visible as FAILED
 for 7 days. The Gemini circuit opens after two failed request operations and
-remains open for 15 minutes. No new environment variables are required.
+remains open for 15 minutes.
+
+The parallel intelligence defaults can be tuned with
+`SECURITY_ALERT_FILTER_ENABLED=true`,
+`SECURITY_INCIDENT_DEDUP_ENABLED=true`,
+`SECURITY_NOTIFICATION_COOLDOWN_HOURS=24`,
+`GENERAL_NEWS_IMMEDIATE_ALERTS_ENABLED=true`, and
+`GENERAL_NEWS_PARALLEL_ENABLED=true`. Security filtering and incident
+deduplication remain enabled by default. `SECURITY_NOTIFICATION_COOLDOWN_HOURS`
+controls routine duplicate notification cooldown; it cannot suppress severity
+escalations or other critical evidence upgrades.
 
 Cybersecurity alert policy is deliberately conservative: CISA KEV entries are
 ORANGE because they document known exploitation, without claiming exploitation
