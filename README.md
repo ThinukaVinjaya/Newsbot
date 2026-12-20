@@ -203,6 +203,30 @@ deduplication remain enabled by default. `SECURITY_NOTIFICATION_COOLDOWN_HOURS`
 controls routine duplicate notification cooldown; it cannot suppress severity
 escalations or other critical evidence upgrades.
 
+Priority-first persistence is enabled by default. New settings:
+`GENERAL_NEWS_PRIORITY_ENGINE_ENABLED=true`,
+`NEWS_PERSISTENCE_PRIORITY_FIRST=true`,
+`NEWS_DIGEST_CANDIDATE_MAX_COUNT=100`,
+`NEWS_DIGEST_CANDIDATE_RETENTION_HOURS=168`,
+`NEWS_QUEUE_MAX_SIZE=200`,
+`NEWS_QUEUE_MAX_RETRIES=5`,
+and `NEWS_QUEUE_LEASE_SECONDS=900`.
+
+Database reset is opt-in and never runs automatically.
+`DATABASE_RESET_ENABLED=true` permits the manual reset command; it does not
+bypass confirmation. Preview it with:
+
+```powershell
+python main.py database-reset --dry-run
+```
+
+Execute only after an external database backup and with both interactive
+confirmations:
+
+```powershell
+python main.py database-reset --execute
+```
+
 Cybersecurity alert policy is deliberately conservative: CISA KEV entries are
 ORANGE because they document known exploitation, without claiming exploitation
 is ongoing. NVD CVSS scores can make an alert ORANGE but cannot alone make it

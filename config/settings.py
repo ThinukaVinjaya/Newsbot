@@ -50,6 +50,14 @@ class Settings:
     security_notification_cooldown_hours: int = 24
     general_news_immediate_alerts_enabled: bool = True
     general_news_parallel_enabled: bool = True
+    general_news_priority_engine_enabled: bool = True
+    news_persistence_priority_first: bool = True
+    news_digest_candidate_max_count: int = 100
+    news_digest_candidate_retention_hours: int = 168
+    news_queue_max_size: int = 200
+    news_queue_max_retries: int = 5
+    news_queue_lease_seconds: int = 900
+    database_reset_enabled: bool = False
 
     @classmethod
     def from_env(
@@ -127,6 +135,33 @@ class Settings:
                 "GENERAL_NEWS_PARALLEL_ENABLED",
                 True,
             )
+            general_news_priority_engine_enabled = _env_bool(
+                "GENERAL_NEWS_PRIORITY_ENGINE_ENABLED",
+                True,
+            )
+            news_persistence_priority_first = _env_bool(
+                "NEWS_PERSISTENCE_PRIORITY_FIRST",
+                True,
+            )
+            news_digest_candidate_max_count = int(
+                os.getenv("NEWS_DIGEST_CANDIDATE_MAX_COUNT", "100")
+            )
+            news_digest_candidate_retention_hours = int(
+                os.getenv("NEWS_DIGEST_CANDIDATE_RETENTION_HOURS", "168")
+            )
+            news_queue_max_size = int(
+                os.getenv("NEWS_QUEUE_MAX_SIZE", "200")
+            )
+            news_queue_max_retries = int(
+                os.getenv("NEWS_QUEUE_MAX_RETRIES", "5")
+            )
+            news_queue_lease_seconds = int(
+                os.getenv("NEWS_QUEUE_LEASE_SECONDS", "900")
+            )
+            database_reset_enabled = _env_bool(
+                "DATABASE_RESET_ENABLED",
+                False,
+            )
         except ValueError as exc:
             raise RuntimeError(
                 "TELEGRAM_ALLOWED_USER_ID, article limits, Gemini retry "
@@ -152,6 +187,15 @@ class Settings:
             raise RuntimeError("MONITOR_LOCK_MAX_WAIT_SECONDS cannot be negative")
         if security_notification_cooldown_hours < 0:
             raise RuntimeError("SECURITY_NOTIFICATION_COOLDOWN_HOURS cannot be negative")
+        for name, value in (
+            ("NEWS_DIGEST_CANDIDATE_MAX_COUNT", news_digest_candidate_max_count),
+            ("NEWS_DIGEST_CANDIDATE_RETENTION_HOURS", news_digest_candidate_retention_hours),
+            ("NEWS_QUEUE_MAX_SIZE", news_queue_max_size),
+            ("NEWS_QUEUE_MAX_RETRIES", news_queue_max_retries),
+            ("NEWS_QUEUE_LEASE_SECONDS", news_queue_lease_seconds),
+        ):
+            if value < 1:
+                raise RuntimeError(f"{name} must be greater than zero")
         if (
             not math.isfinite(monitor_lock_retry_initial_delay)
             or not math.isfinite(monitor_lock_retry_max_delay)
@@ -206,5 +250,13 @@ class Settings:
             security_notification_cooldown_hours=security_notification_cooldown_hours,
             general_news_immediate_alerts_enabled=general_news_immediate_alerts_enabled,
             general_news_parallel_enabled=general_news_parallel_enabled,
+            general_news_priority_engine_enabled=general_news_priority_engine_enabled,
+            news_persistence_priority_first=news_persistence_priority_first,
+            news_digest_candidate_max_count=news_digest_candidate_max_count,
+            news_digest_candidate_retention_hours=news_digest_candidate_retention_hours,
+            news_queue_max_size=news_queue_max_size,
+            news_queue_max_retries=news_queue_max_retries,
+            news_queue_lease_seconds=news_queue_lease_seconds,
+            database_reset_enabled=database_reset_enabled,
         )
 

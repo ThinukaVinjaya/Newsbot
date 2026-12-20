@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import logging
 import math
 import os
 import random
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -36,6 +38,7 @@ from services.importance_service import (
 )
 from services.mongodb_service import MongoDBService, QUEUE_CATEGORY_ORDER
 from services.mongodb_cleanup_service import MongoDBCleanupService
+from services.database_reset_service import DatabaseResetService
 from services.source_health_service import collect_all, source_health_status
 from services.security_monitor_service import SecurityMonitorService
 from services.telegram_service import TelegramService
@@ -595,6 +598,85 @@ def _extract_if_needed(article: dict) -> dict:
     return article
 
 
+def _priority_first_candidates(
+    articles: list[dict],
+    *,
+    digest_max_count: int,
+) -> tuple[list[dict], dict[str, int], dict[str, int]]:
+    """Relevance gate before MongoDB queue/fingerprint persistence."""
+    seen: set[str] = set()
+    qualified: list[dict] = []
+    counts = {
+        "P0": 0,
+        "P1": 0,
+        "P2": 0,
+        "P3": 0,
+        "SKIP": 0,
+        "duplicates": 0,
+    }
+    by_category: dict[str, int] = {}
+    digest_count = 0
+
+    for article in articles:
+        try:
+            normalized = normalize_url(
+                str(article.get("original_url") or article.get("url") or "")
+            )
+        except ValueError:
+            counts["SKIP"] += 1
+            continue
+
+        title_key = re.sub(
+            r"\W+",
+            " ",
+            str(article.get("title") or "").casefold(),
+        ).strip()
+        fingerprint = f"{normalized}|{title_key}"
+        if fingerprint in seen:
+            counts["SKIP"] += 1
+            counts["duplicates"] += 1
+            continue
+        seen.add(fingerprint)
+
+        ranking = score_importance(article)
+        decision = classify_notification(
+            {**article, **ranking}
+        )
+        priority = str(decision.get("priority") or "P3").upper()
+        if decision["decision"] == "SKIP":
+            counts["SKIP"] += 1
+            continue
+        if decision["decision"] == "DIGEST" and priority not in {"P2", "P3"}:
+            priority = "P3"
+        if priority not in counts:
+            priority = "P3"
+
+        category = _metric_category(article.get("category"))
+        by_category.setdefault(category, 0)
+        if priority in {"P0", "P1"} or (
+            priority in {"P2", "P3"} and digest_count < digest_max_count
+        ):
+            candidate = dict(article)
+            candidate.update(ranking)
+            candidate["notification_decision"] = (
+                "IMMEDIATE"
+                if priority in {"P0", "P1"}
+                else "DIGEST"
+            )
+            candidate["notification_decision_reason"] = decision["reason"]
+            candidate["priority"] = priority
+            candidate["priority_rank"] = ranking["priority_rank"]
+            qualified.append(candidate)
+            counts[priority] += 1
+            by_category[category] += 1
+            if priority in {"P2", "P3"}:
+                digest_count += 1
+        else:
+            counts["SKIP"] += 1
+
+    return qualified, counts, by_category
+
+
 def collect_news(
     config: dict,
     settings: Settings,
@@ -828,13 +910,23 @@ def collect_news(
         for url, article in unique.items()
         if url not in known_urls
     ]
-    queue_result = db.enqueue_articles(unseen)
+    qualified, priority_counts, priority_by_category = _priority_first_candidates(
+        unseen,
+        digest_max_count=settings.news_digest_candidate_max_count,
+    )
+    queue_result = (
+        db.enqueue_articles(qualified)
+        if settings.news_persistence_priority_first
+        else db.enqueue_articles(unseen)
+    )
     duplicates_rejected = (
         max(0, len(articles) - len(unique))
         + max(0, len(unique) - len(unseen))
         + queue_result["duplicates"]
     )
     db.set_state("last_collection_articles_discovered", len(articles))
+    db.set_state("last_collection_priority_counts", priority_counts)
+    db.set_state("last_collection_priority_by_category", priority_by_category)
     db.set_state(
         "last_collection_duplicates_rejected",
         duplicates_rejected,
@@ -1979,6 +2071,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         }
         metrics = {
             **source_metrics,
+            "priority_qualification_counts": db.get_state(
+                "last_collection_priority_counts",
+                {},
+            ),
+            "priority_qualification_by_category": db.get_state(
+                "last_collection_priority_by_category",
+                {},
+            ),
             "articles_discovered": db.get_state(
                 "last_collection_articles_discovered",
                 0,
@@ -2402,6 +2502,86 @@ def run_digest(
 # APPLICATION ENTRY POINT
 # --------------------------------------------------
 
+def run_database_reset(
+    settings: Settings,
+    *,
+    execute: bool,
+) -> dict:
+    if not settings.database_reset_enabled:
+        return {
+            "status": "blocked",
+            "reason": "DATABASE_RESET_ENABLED=false",
+        }
+
+    db = MongoDBService(
+        settings.mongodb_uri,
+        settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
+    )
+    try:
+        db.client.admin.command("ping")
+        reset = DatabaseResetService(db, settings)
+        dry_run_report = reset.dry_run()
+        if dry_run_report["unknown_collections"]:
+            return {
+                "status": "blocked",
+                "reason": "ambiguous_collections",
+                "dry_run": dry_run_report,
+            }
+        if not execute:
+            return {
+                "status": "dry_run_success",
+                "dry_run": dry_run_report,
+                "execute_allowed": False,
+            }
+
+        confirmation = input(
+            f"Type the exact database name '{settings.mongodb_database}' to continue: "
+        ).strip()
+        if not hmac.compare_digest(
+            confirmation,
+            settings.mongodb_database,
+        ):
+            return {
+                "status": "blocked",
+                "reason": "wrong_database_confirmation",
+                "dry_run": dry_run_report,
+            }
+
+        token = input(
+            f"Type 'RESET {settings.mongodb_database}' to confirm deletion: "
+        ).strip()
+        if not hmac.compare_digest(
+            token,
+            f"RESET {settings.mongodb_database}",
+        ):
+            return {
+                "status": "blocked",
+                "reason": "invalid_reset_confirmation_token",
+                "dry_run": dry_run_report,
+            }
+
+        revalidated = reset.dry_run()
+        if revalidated["unknown_collections"]:
+            return {
+                "status": "blocked",
+                "reason": "protected_records_or_schema_changed",
+                "dry_run": revalidated,
+            }
+
+        backup = reset.create_backup()
+        verification = reset.execute()
+        return {
+            "status": "success" if verification["success"] else "failed",
+            "dry_run": revalidated,
+            "backup": backup,
+            "verification": verification,
+        }
+    finally:
+        db.close()
+
+
 def run_cleanup(
     settings: Settings,
     *,
@@ -2436,6 +2616,7 @@ def main() -> None:
             "daily",
             "weekly",
             "cleanup",
+            "database-reset",
         ),
         nargs="?",
         default="monitor",
@@ -2445,15 +2626,31 @@ def main() -> None:
         action="store_true",
         help="Report cleanup candidates without deleting or redacting data",
     )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Perform a manually confirmed database reset",
+    )
 
     args = parser.parse_args()
 
     settings = Settings.from_env(
         require_gemini=args.task == "monitor",
-        require_telegram=args.task != "cleanup",
+        require_telegram=args.task not in {"cleanup", "database-reset"},
     )
 
-    if args.task == "cleanup":
+    if args.task == "database-reset":
+        if args.dry_run and args.execute:
+            raise SystemExit("Use either --dry-run or --execute, not both")
+        report = run_database_reset(
+            settings,
+            execute=args.execute,
+        )
+        LOG.info("Database reset report: %s", json.dumps(report, sort_keys=True))
+        if report["status"] not in {"dry_run_success", "success"}:
+            raise SystemExit(1)
+
+    elif args.task == "cleanup":
         report = run_cleanup(settings, dry_run=args.dry_run)
         LOG.info(
             "MongoDB cleanup report: %s",

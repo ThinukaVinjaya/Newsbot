@@ -637,6 +637,7 @@ class MongoDBService:
     def enqueue_articles(self, articles: list[dict]) -> dict[str, int]:
         enqueued = duplicates = rejected = 0
         now = utc_now()
+        queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
         for article in articles:
             url = article.get("original_url") or article.get("url")
             try:
@@ -645,6 +646,24 @@ class MongoDBService:
                 rejected += 1
                 continue
             ranking = score_importance(article)
+            if ranking["priority"] not in {"P0", "P1"}:
+                count_documents = getattr(
+                    self.article_queue,
+                    "count_documents",
+                    None,
+                )
+                active_count = (
+                    int(count_documents({
+                        "processing_status": {
+                            "$in": ["PENDING", "PROCESSING", "RETRY"]
+                        }
+                    }))
+                    if count_documents
+                    else 0
+                )
+                if active_count >= queue_max_size:
+                    rejected += 1
+                    continue
             document = {
                 **article,
                 "article_id": article_id(normalized),
@@ -770,6 +789,7 @@ class MongoDBService:
                     {**eligible, "category": {"$in": category_variants}},
                     claim_update,
                     sort=[
+                        ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                         ("queued_at", DESCENDING),
                     ],
@@ -796,6 +816,7 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
+                        ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                         ("queued_at", DESCENDING),
                     ],

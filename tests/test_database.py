@@ -321,6 +321,7 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
+        ("candidate_priority_rank", -1),
         ("candidate_priority_score", -1),
         ("queued_at", -1),
     ]
