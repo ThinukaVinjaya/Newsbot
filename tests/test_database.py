@@ -836,7 +836,7 @@ def test_digest_update_persists_formatted_message_chunks():
 
 
 def test_pending_notification_count_uses_same_eligibility_filter():
-    class Articles:
+    class Notifications:
         query = None
 
         def count_documents(self, query):
@@ -844,23 +844,15 @@ def test_pending_notification_count_uses_same_eligibility_filter():
             return 7
 
     service = MongoDBService("", "test", client=Client())
-    service.articles = Articles()
+    notifications = Notifications()
+    service.notifications = notifications
 
     assert service.get_pending_notification_count() == 7
-    assert "$and" in service.articles.query
-    assert "$or" in service.articles.query
+    assert "$and" in notifications.query
+    assert {"notification_type": "immediate"} in notifications.query["$and"]
     assert {
-        "notification_decision": {"$ne": "SKIP"}
-    } in service.articles.query["$and"]
-    assert any(
-        {"notification_decision": "IMMEDIATE"} in branch.get("$and", [])
-        and any(
-            item.get("importance", {}).get("$in")
-            == ["HIGH", "CRITICAL"]
-            for item in branch.get("$and", [])
-        )
-        for branch in service.articles.query["$or"]
-    )
+        "delivery_status": {"$in": ["pending", "failed"]}
+    } in notifications.query["$and"]
 
 
 def test_source_registration_upserts_metadata_without_touching_health_fields():

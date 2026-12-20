@@ -664,7 +664,7 @@ def _priority_first_candidates(
         if decision["decision"] != "SKIP":
             candidate = dict(article)
             candidate.update(ranking)
-            candidate["notification_decision"] = "IMMEDIATE"
+            candidate["notification_decision"] = decision["decision"]
             candidate["notification_decision_reason"] = decision["reason"]
             candidate["priority"] = priority
             candidate["priority_rank"] = ranking["priority_rank"]
@@ -1290,15 +1290,41 @@ def process_article(
 
     article.pop("_extraction_attempted", None)
 
-    _, inserted = db.save_article(article)
+    saved_article, inserted = db.save_article(article)
 
     if not inserted:
-
         LOG.info(
             "Article already exists in MongoDB: %s",
             article.get("title", "untitled"),
         )
+    if decision == "IMMEDIATE":
+        persist_notification = getattr(db, "persist_immediate_notification", None)
+        if persist_notification is None:
+            raise RuntimeError("Notification repository does not support immediate persistence")
+        LOG.info(
+            "[NOTIFICATION] Document creation started article_id=%s category=%s",
+            saved_article.get("article_id"),
+            _metric_category(saved_article.get("category")),
+        )
+        notification, notification_inserted = persist_notification(saved_article)
+        if notification is None:
+            raise RuntimeError("Immediate notification persistence failed")
+        LOG.info(
+            "[NOTIFICATION] Classification completed article_id=%s category=%s "
+            "decision=IMMEDIATE",
+            saved_article.get("article_id"),
+            _metric_category(saved_article.get("category")),
+        )
+        LOG.info(
+            "[NOTIFICATION] Document persisted article_id=%s "
+            "notification_id=%s category=%s inserted=%s",
+            saved_article.get("article_id"),
+            notification.get("notification_id"),
+            notification.get("category"),
+            notification_inserted,
+        )
 
+    if not inserted:
         return False
 
     db.set_state(
@@ -1340,6 +1366,14 @@ def deliver_pending_notifications(
         "[TELEGRAM] Found %d pending immediate notifications",
         len(pending),
     )
+    for article in pending:
+        LOG.info(
+            "[NOTIFICATION] Pending query matched article_id=%s "
+            "notification_id=%s category=%s",
+            article.get("article_id"),
+            f"immediate:{article.get('article_id')}",
+            _metric_category(article.get("category")),
+        )
 
     for article in pending:
 
@@ -1367,6 +1401,13 @@ def deliver_pending_notifications(
             )
 
             continue
+        LOG.info(
+            "[NOTIFICATION] Atomic claim successful article_id=%s "
+            "notification_id=%s category=%s",
+            article_id_value,
+            f"immediate:{article_id_value}",
+            category,
+        )
 
         attempts += 1
         category_metrics["attempted"] += 1
@@ -1374,7 +1415,13 @@ def deliver_pending_notifications(
             retried += 1
 
         try:
-
+            LOG.info(
+                "[NOTIFICATION] Telegram send started article_id=%s "
+                "notification_id=%s category=%s",
+                article_id_value,
+                f"immediate:{article_id_value}",
+                category,
+            )
             message_ids = telegram.send_article(article)
 
             db.update_notification(
@@ -1382,6 +1429,21 @@ def deliver_pending_notifications(
                 "immediate",
                 "sent",
                 message_ids,
+            )
+            LOG.info(
+                "[NOTIFICATION] Telegram send confirmed article_id=%s "
+                "notification_id=%s category=%s message_ids=%s",
+                article_id_value,
+                f"immediate:{article_id_value}",
+                category,
+                message_ids,
+            )
+            LOG.info(
+                "[NOTIFICATION] Marked SENT article_id=%s "
+                "notification_id=%s category=%s",
+                article_id_value,
+                f"immediate:{article_id_value}",
+                category,
             )
 
             _record_health(

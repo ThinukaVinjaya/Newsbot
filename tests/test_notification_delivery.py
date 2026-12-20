@@ -102,6 +102,62 @@ def test_missing_priority_does_not_block_relevant_general_news():
     assert decision["decision"] == "IMMEDIATE"
 
 
+def test_eight_immediate_classifications_persist_eight_notifications(monkeypatch):
+    persisted = []
+
+    class Database:
+        def find_similar_articles(self, _article):
+            return []
+
+        def save_article(self, article):
+            saved = dict(article)
+            saved["article_id"] = f"article-{len(persisted)}"
+            return saved, True
+
+        def persist_immediate_notification(self, article):
+            notification = {
+                "notification_id": f"immediate:{article['article_id']}",
+                "article_id": article["article_id"],
+                "category": article["category"],
+            }
+            persisted.append(notification)
+            return notification, True
+
+        def set_state(self, *_args):
+            pass
+
+    class Gemini:
+        def analyze(self, *_args):
+            return {
+                "importance": "MEDIUM",
+                "english_summary": "A relevant software update.",
+                "sinhala_summary": "අදාළ මෘදුකාංග යාවත්කාලීනයක්.",
+                "why_it_matters_en": "It may affect users.",
+                "why_it_matters_si": "එය පරිශීලකයින්ට බලපායි.",
+            }
+
+    monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
+
+    for index in range(8):
+        article = {
+            "title": f"Technology update {index}",
+            "description": "A documented technology update with reliable release information.",
+            "content": (
+                "The technology platform released a new software update with "
+                "documented features and source details."
+            ),
+            "category": "Technology",
+            "source_tier": 1,
+            "source_type": "rss",
+            "content_status": "partial",
+            "published_at": "2026-12-20T20:00:00Z",
+            "url": f"https://example.com/technology/update-{index}",
+        }
+        assert main.process_article(article, Database(), Gemini(), 48) is True
+
+    assert len(persisted) == 8
+
+
 def test_process_article_queues_eligible_category_major_news(monkeypatch):
     class Database:
         saved = None
@@ -112,6 +168,13 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
         def save_article(self, article):
             self.saved = article.copy()
             return article, True
+
+        def persist_immediate_notification(self, article):
+            notification = {
+                "notification_id": f"immediate:{article.get('article_id', 'test')}",
+                "category": article.get("category"),
+            }
+            return notification, True
 
         def set_state(self, *_args):
             pass

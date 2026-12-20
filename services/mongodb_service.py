@@ -24,6 +24,21 @@ QUEUE_CATEGORY_ORDER = (
 )
 
 
+def _category_for_notification(category: object) -> str:
+    normalized = str(category or "").strip().casefold()
+    return {
+        "ai": "AI",
+        "artificial intelligence": "AI",
+        "technology": "Technology",
+        "automation": "Automation & Robotics",
+        "automation & robotics": "Automation & Robotics",
+        "automation and robotics": "Automation & Robotics",
+        "astronomy": "Astronomy & Space",
+        "astronomy & space": "Astronomy & Space",
+        "astronomy and space": "Astronomy & Space",
+    }.get(normalized, str(category or "unknown"))
+
+
 class MongoDBService:
 
     def __init__(
@@ -1507,71 +1522,49 @@ class MongoDBService:
         self,
         limit: int = 40,
     ) -> list[dict]:
-
-        query = self._pending_notification_query()
-
-        articles = list(
-            self.articles.find(query)
+        notifications = list(
+            self.notifications.find(
+                self._pending_notification_query()
+            )
             .sort([
                 ("priority_rank", DESCENDING),
                 ("created_at", ASCENDING),
             ])
             .limit(limit)
         )
-
-        return articles
+        article_ids = [
+            notification["article_id"]
+            for notification in notifications
+            if notification.get("article_id")
+        ]
+        if not article_ids:
+            return []
+        articles_by_id = {
+            article["article_id"]: article
+            for article in self.articles.find(
+                {"article_id": {"$in": article_ids}},
+                {
+                    "_id": 0,
+                },
+            )
+        }
+        return [
+            articles_by_id[notification["article_id"]]
+            for notification in notifications
+            if notification.get("article_id") in articles_by_id
+        ]
 
     @staticmethod
     def _pending_notification_query() -> dict:
         return {
             "$and": [
-                {
-                    "$or": [
-                        {"immediate_notification_status": {"$in": ["pending", "failed"]}},
-                        {"notification_status": {"$in": ["pending", "failed"]}},
-                    ]
-                },
-                {
-                    "analysis_status": {"$ne": "failed"},
-                },
-                {
-                    "notification_decision": {
-                        "$ne": "SKIP",
-                    },
-                },
-            ],
-            "$or": [
-                {
-                    "$and": [
-                        {
-                            "notification_decision": "IMMEDIATE",
-                        },
-                        {
-                            "importance": {
-                                "$in": ["HIGH", "CRITICAL"],
-                            },
-                        },
-                    ],
-                },
-                {
-                    "$and": [
-                        {
-                            "notification_decision": {
-                                "$exists": False,
-                            },
-                        },
-                        {
-                            "importance": {
-                                "$in": ["HIGH", "CRITICAL"],
-                            },
-                        },
-                    ],
-                },
+                {"notification_type": "immediate"},
+                {"delivery_status": {"$in": ["pending", "failed"]}},
             ],
         }
 
     def get_pending_notification_count(self) -> int:
-        return self.articles.count_documents(
+        return self.notifications.count_documents(
             self._pending_notification_query()
         )
 
@@ -1703,6 +1696,57 @@ class MongoDBService:
                 if document.get("normalized_url")
             )
         return known
+
+    def persist_immediate_notification(
+        self,
+        article: dict,
+    ) -> tuple[dict | None, bool]:
+        """Idempotently persist a General News immediate notification."""
+        article_id_value = str(article.get("article_id") or "").strip()
+        if not article_id_value:
+            return None, False
+        now = utc_now()
+        notification_id = f"immediate:{article_id_value}"
+        document = {
+            "_id": notification_id,
+            "notification_id": notification_id,
+            "article_id": article_id_value,
+            "notification_type": "immediate",
+            "delivery_status": "pending",
+            "category": _category_for_notification(article.get("category")),
+            "priority": str(article.get("priority") or "P3").upper(),
+            "priority_rank": int(article.get("priority_rank") or 0),
+            "created_at": now,
+            "updated_at": now,
+            "attempts": 0,
+        }
+        try:
+            result = self.notifications.update_one(
+                {
+                    "notification_id": notification_id,
+                    "notification_type": "immediate",
+                },
+                {
+                    "$setOnInsert": document,
+                },
+                upsert=True,
+            )
+            acknowledged = getattr(result, "acknowledged", True)
+            if not acknowledged:
+                raise RuntimeError("MongoDB did not acknowledge notification persistence")
+            persisted = self.notifications.find_one(
+                {"notification_id": notification_id}
+            )
+            inserted = persisted is not None and (
+                getattr(result, "upserted_id", None) is not None
+                or getattr(result, "matched_count", 0) == 0
+            )
+            return persisted or document, bool(inserted)
+        except DuplicateKeyError:
+            persisted = self.notifications.find_one(
+                {"notification_id": notification_id}
+            )
+            return persisted, False
 
     def reserve_notification(
         self,
