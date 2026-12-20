@@ -57,7 +57,7 @@ def test_breaking_news_template_escapes_text_and_validates_original_link():
         "url": "https://example.com/news?a=1&b=2",
     })
     rendered = "\n".join(messages)
-    assert "NEWSBOT — IMPORTANT NEWS ALERT" in rendered
+    assert "NEXORA AI — NEWS INTELLIGENCE" in rendered
     assert "Priority: P1" in rendered
     assert "Importance: HIGH" in rendered
     assert "practical implications" in rendered

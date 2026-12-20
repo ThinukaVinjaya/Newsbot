@@ -652,17 +652,12 @@ def _priority_first_candidates(
             priority = "P3"
 
         category = _metric_category(article.get("category"))
+        article["category"] = category
         by_category.setdefault(category, 0)
-        if priority in {"P0", "P1"} or (
-            priority in {"P2", "P3"} and digest_count < digest_max_count
-        ):
+        if decision["decision"] != "SKIP":
             candidate = dict(article)
             candidate.update(ranking)
-            candidate["notification_decision"] = (
-                "IMMEDIATE"
-                if priority in {"P0", "P1"}
-                else "DIGEST"
-            )
+            candidate["notification_decision"] = "IMMEDIATE"
             candidate["notification_decision_reason"] = decision["reason"]
             candidate["priority"] = priority
             candidate["priority_rank"] = ranking["priority_rank"]
@@ -1387,6 +1382,27 @@ def deliver_pending_notifications(
     return delivered
 
 
+def run_cybersecurity_pipeline(
+    db: MongoDBService,
+    telegram: TelegramService,
+) -> dict:
+    """Independent severity-first cybersecurity execution path."""
+    started = time.perf_counter()
+    try:
+        metrics = SecurityMonitorService(db, telegram).run()
+        return {
+            "status": "success",
+            "duration_seconds": round(time.perf_counter() - started, 2),
+            "metrics": metrics,
+        }
+    except Exception as exc:
+        LOG.exception(
+            "Cybersecurity pipeline failed independently error_type=%s",
+            type(exc).__name__,
+        )
+        raise
+
+
 def run_general_news_pipeline(
     config: dict,
     settings: Settings,
@@ -1480,7 +1496,10 @@ def run_general_news_pipeline(
         queue_state = processing_info[article_id_value]
         extraction_error = article.pop("_extraction_error", None)
         article.pop("_extraction_attempted", None)
-        if extraction_error:
+        source_text = str(
+            article.get("content") or article.get("description") or ""
+        ).strip()
+        if extraction_error and len(source_text) < 50:
             db.finish_queued_article(
                 article_id_value,
                 succeeded=False,
@@ -1628,30 +1647,43 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             max_workers=2,
             thread_name_prefix="newsbot-pipeline",
         )
-        security_future = parallel_executor.submit(
-            SecurityMonitorService(db, telegram).run
+        security_future = (
+            parallel_executor.submit(
+                run_cybersecurity_pipeline,
+                db,
+                telegram,
+            )
+            if getattr(settings, "security_pipeline_enabled", True)
+            else None
         )
-        general_future = parallel_executor.submit(
-            run_general_news_pipeline,
-            config,
-            settings,
-            db,
-            telegram,
-        )
-
-        gemini = GeminiService(
-            settings.gemini_api_key,
-            settings.gemini_model,
-            settings.gemini_max_attempts,
-            settings.gemini_retry_base_delay_seconds,
-            settings.gemini_retry_max_delay_seconds,
-            circuit_breaker=db,
+        general_future = (
+            parallel_executor.submit(
+                run_general_news_pipeline,
+                config,
+                settings,
+                db,
+                telegram,
+            )
+            if (
+                getattr(settings, "general_news_parallel_enabled", True)
+                and getattr(settings, "general_news_pipeline_enabled", True)
+            )
+            else None
         )
 
         stage_started = time.perf_counter()
 
+        general_error = None
         try:
-            general_result = general_future.result(timeout=300)
+            general_result = (
+                general_future.result(timeout=300)
+                if general_future is not None
+                else {"new_candidates": [], "health": [], "successful": 0,
+                      "collected": [], "stale_rejected": 0,
+                      "classification_counts": {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0},
+                      "classification_by_category": {}, "delivered": 0,
+                      "status": "disabled"}
+            )
             new_candidates = general_result["new_candidates"]
             health = general_result["health"]
             general_pipeline_completed = True
@@ -1681,232 +1713,18 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             sum(1 for item in health if not item["ok"]),
         )
 
-        circuit_checker = getattr(db, "is_gemini_circuit_open", None)
-        circuit_open = bool(circuit_checker and circuit_checker())
         try:
-            category_start = int(
-                db.get_state("article_queue_category_cursor", 0)
-            ) % len(QUEUE_CATEGORY_ORDER)
-        except (TypeError, ValueError):
-            category_start = 0
-        queue_items = (
-            []
-            if circuit_open
-            else db.claim_queued_articles(
-                settings.max_articles_per_run,
-                category_start=category_start,
-                max_article_age_hours=settings.max_article_age_hours,
-            )
-        )
-        if queue_items:
-            last_category = queue_items[-1].get("category")
-            if str(last_category).casefold() in {
-                "automation",
-                "automation & robotics",
-                "automation and robotics",
-            }:
-                last_category = "Automation & Robotics"
-            next_category_start = (
-                (QUEUE_CATEGORY_ORDER.index(last_category) + 1)
-                if last_category in QUEUE_CATEGORY_ORDER
-                else (category_start + 1) % len(QUEUE_CATEGORY_ORDER)
-            )
-            db.set_state(
-                "article_queue_category_cursor",
-                next_category_start,
-            )
-        if circuit_open:
-            LOG.warning("Gemini circuit is open; queued articles remain pending")
-        processing_info = {
-            item["article_id"]: {
-                "attempts": item["processing_attempts"],
-                "normalized_url": item["normalized_url"],
-            }
-            for item in queue_items
-        }
-        queue_metadata = {
-            "_id",
-            "processing_status",
-            "processing_attempts",
-            "processing_lease_until",
-            "processing_started_at",
-            "next_retry_at",
-            "queued_at",
-            "last_error",
-            "processed_at",
-            "failed_at",
-            "processing_result",
-        }
-        collected = [
-            {
-                key: value
-                for key, value in item.items()
-                if key not in queue_metadata
-            }
-            for item in queue_items
-        ]
-        LOG.info(
-            "Claimed %d queued articles; %d selected for this run",
-            len(queue_items),
-            settings.max_articles_per_run,
-        )
-
-        stage_started = time.perf_counter()
-
-        with ThreadPoolExecutor(
-            max_workers=min(8, max(1, len(collected)))
-        ) as executor:
-
-            futures = [
-                executor.submit(
-                    _extract_if_needed,
-                    article,
-                )
-                for article in collected
-            ]
-
-            collected = [
-                future.result()
-                for future in as_completed(futures)
-            ]
-
-        LOG.info(
-            "[TIMING] Article extraction: %.2fs",
-            time.perf_counter() - stage_started,
-        )
-
-        extraction_failures = sum(
-            bool(article.get("_extraction_error"))
-            for article in collected
-        )
-
-        _record_health(
-            db,
-            "article_extraction",
-            "Article extraction",
-            extraction_failures == 0,
-            len(collected) - extraction_failures,
-            error=(
-                "one or more extraction requests failed"
-                if extraction_failures
-                else None
-            ),
-            processed=True,
-        )
-
-        successful = 0
-        stale_rejected = 0
-        classification_counts = {
-            "IMMEDIATE": 0,
-            "DIGEST": 0,
-            "SKIP": 0,
-        }
-        classification_by_category: dict[str, dict[str, int]] = {}
-
-        stage_started = time.perf_counter()
-
-        for article in collected:
-            article_id_value = article["article_id"]
-            queue_state = processing_info[article_id_value]
-            extraction_error = article.pop("_extraction_error", None)
-            article.pop("_extraction_attempted", None)
-
-            if extraction_error:
-                status = db.finish_queued_article(
-                    article_id_value,
-                    succeeded=False,
-                    attempts=queue_state["attempts"],
-                    error=f"extraction:{extraction_error}",
-                )
-                LOG.warning(
-                    "Article extraction queued for retry status=%s error_type=%s",
-                    status,
-                    extraction_error,
-                )
-                continue
-
-            category = _metric_category(article.get("category"))
-            category_counts = classification_by_category.setdefault(
-                category,
-                {
-                    "processing_attempted": 0,
-                    "processing_succeeded": 0,
-                    "processing_failed": 0,
-                    "IMMEDIATE": 0,
-                    "DIGEST": 0,
-                    "SKIP": 0,
-                },
-            )
-            category_counts["processing_attempted"] += 1
-
-            try:
-                processed = process_article(
-                    article,
-                    db,
-                    gemini,
-                    settings.max_article_age_hours,
-                )
-
-            except Exception as exc:
-                category_counts["processing_failed"] += 1
-                status = db.finish_queued_article(
-                    article_id_value,
-                    succeeded=False,
-                    attempts=queue_state["attempts"],
-                    error=type(exc).__name__,
-                )
-
-                LOG.error(
-                    "Failed to process queued article (status=%s, error_type=%s)",
-                    status,
-                    type(exc).__name__,
-                )
-            else:
-                successful += int(processed)
-                category_counts["processing_succeeded"] += int(processed)
-                decision = article.get("notification_decision")
-                if decision in classification_counts:
-                    classification_counts[decision] += 1
-                    category_counts[decision] += 1
-                is_stale = article.get("freshness_status") in {
-                    "stale",
-                    "undated",
-                    "future_dated",
+            security_metrics = (
+                security_future.result(timeout=300)["metrics"]
+                if security_future is not None
+                else {
+                    "security_sources_attempted": 0,
+                    "security_sources_failed": 0,
+                    "security_alerts_detected": 0,
+                    "security_alerts_delivered": 0,
+                    "security_alert_delivery_failures": 0,
                 }
-                stale_rejected += int(is_stale)
-                db.finish_queued_article(
-                    article_id_value,
-                    succeeded=True,
-                    attempts=queue_state["attempts"],
-                    result=(
-                        article.get("freshness_status")
-                        if is_stale
-                        else "processed" if processed else "skipped"
-                    ),
-                )
-
-        LOG.info(
-            "[TIMING] Gemini analysis and database saves: %.2fs",
-            time.perf_counter() - stage_started,
-        )
-        db.set_state(
-            "last_notification_classification_counts",
-            classification_counts,
-        )
-        db.set_state(
-            "last_notification_classification_by_category",
-            classification_by_category,
-        )
-        LOG.info(
-            "Article notification classification execution_id=%s counts=%s "
-            "by_category=%s",
-            execution_id,
-            classification_counts,
-            classification_by_category,
-        )
-
-        try:
-            security_metrics = security_future.result(timeout=300)
+            )
         except Exception as exc:
             LOG.error(
                 "Cybersecurity pipeline failed independently error_type=%s",
@@ -1947,6 +1765,29 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "green_alerts_delivered": 0,
             }
         parallel_executor.shutdown(wait=True)
+
+        if general_pipeline_completed:
+            successful = int(general_result["successful"])
+            collected = list(general_result["collected"])
+            stale_rejected = int(general_result["stale_rejected"])
+            classification_counts = dict(
+                general_result["classification_counts"]
+            )
+            classification_by_category = dict(
+                general_result["classification_by_category"]
+            )
+            queue_items = []
+        else:
+            successful = 0
+            collected = []
+            stale_rejected = 0
+            classification_counts = {
+                "IMMEDIATE": 0,
+                "DIGEST": 0,
+                "SKIP": 0,
+            }
+            classification_by_category = {}
+            queue_items = []
 
         stage_started = time.perf_counter()
 

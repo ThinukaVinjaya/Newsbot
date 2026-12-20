@@ -78,7 +78,7 @@ def format_breaking_news(article: dict) -> list[str]:
     details = _list(article.get("key_details"))
     sections = [
         (
-            f"<b>{emoji} NEWSBOT — IMPORTANT NEWS ALERT</b>\n\n"
+            f"<b>{emoji} NEXORA AI — NEWS INTELLIGENCE</b>\n\n"
             f"<b>{title}</b>\n"
             f"<i>Priority: {priority} · Category: {category} · "
             f"Confidence: {confidence} · Importance: {importance} · "

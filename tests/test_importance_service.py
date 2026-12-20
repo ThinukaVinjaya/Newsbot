@@ -84,6 +84,18 @@ def test_fresh_p3_relevant_story_is_immediately_eligible():
     assert decision["priority"] == "P3"
 
 
+def test_missing_priority_does_not_block_relevant_news():
+    article = important_article(
+        "Technology",
+        "Technology platform releases a meaningful software update",
+    )
+    article.pop("importance", None)
+    article.pop("importance_score", None)
+    decision = classify_notification(article)
+    assert decision["decision"] == "IMMEDIATE"
+    assert decision["priority"] in {"P2", "P3"}
+
+
 def test_irrelevant_story_is_skipped():
     article = important_article(
         "Artificial Intelligence",

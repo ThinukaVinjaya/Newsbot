@@ -206,6 +206,7 @@ escalations or other critical evidence upgrades.
 Priority-first persistence is enabled by default. New settings:
 `GENERAL_NEWS_PRIORITY_ENGINE_ENABLED=true`,
 `GENERAL_NEWS_RELEVANCE_FIRST_DELIVERY=true`,
+GENERAL_NEWS_PRIORITY_REQUIRED=false`,
 `NEWS_PERSISTENCE_PRIORITY_FIRST=true`,
 `NEWS_DIGEST_CANDIDATE_MAX_COUNT=100`,
 `NEWS_DIGEST_CANDIDATE_RETENTION_HOURS=168`,
