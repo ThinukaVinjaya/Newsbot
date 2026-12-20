@@ -98,6 +98,27 @@ def test_missing_priority_does_not_block_relevant_news():
     assert decision["priority"] in {"P2", "P3"}
 
 
+def test_relevant_metadata_only_story_remains_digest_eligible():
+    decision = classify_notification({
+        "title": "Generative AI and the future of writing",
+        "description": (
+            "A report discusses generative AI, human creativity, and how "
+            "language tools are changing creative work across industries."
+        ),
+        "category": "AI",
+        "source_tier": 4,
+        "content_status": "metadata_only",
+        "verification_status": "INSUFFICIENT_CONTENT",
+        "importance": "LOW",
+        "freshness_status": "fresh",
+    })
+
+    assert decision["decision"] == "DIGEST"
+    assert decision["priority"] == "P3"
+    assert decision["primary_category"] == "Artificial Intelligence"
+    assert decision["evidence_confidence"] == "LOW"
+
+
 def test_irrelevant_story_is_skipped():
     article = important_article(
         "Artificial Intelligence",

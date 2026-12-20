@@ -83,7 +83,7 @@ class FakeDatabase:
     def update_digest(self, *args, **kwargs):
         self.digest_updates.append((args, kwargs))
 
-    def mark_digest_articles(self, _article_ids):
+    def mark_digest_articles(self, _article_ids, digest_type="daily"):
         pass
 
 
@@ -99,7 +99,7 @@ class FakeTelegram:
 
 
 class FakeSecurityMonitor:
-    def __init__(self, *_args):
+    def __init__(self, *_args, **_kwargs):
         pass
 
     def run(self):
@@ -412,7 +412,7 @@ def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
     dispatches = []
 
     class FailedSecurityMonitor:
-        def __init__(self, *_args):
+        def __init__(self, *_args, **_kwargs):
             pass
 
         def run(self):
@@ -524,11 +524,14 @@ def test_digest_routes_return_article_count_after_existing_digest_logic(
         {
             "article_id": "story-1",
             "importance": "LOW",
+            "category": "Technology",
             "title": "Test digest story",
             "english_summary": "English summary",
             "sinhala_summary": "සිංහල සාරාංශය",
             "content_status": "full",
             "notification_status": "digest_eligible",
+            "notification_decision": "DIGEST",
+            "freshness_status": "fresh",
             "url": "https://example.com/story",
             "published_at": now - timedelta(hours=1),
         }

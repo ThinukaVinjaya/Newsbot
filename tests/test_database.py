@@ -303,7 +303,11 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
     service = MongoDBService("", "test", client=Client())
     service.article_queue = Queue()
     articles = [
-        {"title": "Article one", "url": "https://example.com/one"},
+        {
+            "title": "Article one",
+            "url": "https://example.com/one",
+            "category": "Automation",
+        },
         {"title": "Article two", "url": "https://example.com/two"},
     ]
 
@@ -316,6 +320,10 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
     assert all(
         document["processing_status"] == "PENDING"
         for document in service.article_queue.documents.values()
+    )
+    assert (
+        service.article_queue.documents["https://example.com/one"]["category"]
+        == "Automation & Robotics"
     )
 
 
@@ -347,15 +355,21 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
     query, update, kwargs = service.article_queue.claim_call
     eligible_query = query["$and"][0]
-    assert eligible_query["$or"][0]["processing_status"]["$in"] == [
+    pending_query = eligible_query["$or"][0]
+    assert pending_query["processing_status"]["$in"] == [
         "PENDING",
         "RETRY",
         "RETRY_PENDING",
     ]
+    processing_query = eligible_query["$or"][1]["$and"]
+    assert processing_query[0] == {"processing_status": "PROCESSING"}
+    assert processing_query[1]["$or"][0] == {
+        "processing_lease_until": {"$type": "date", "$lte": now}
+    }
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
-        ("queued_at", -1),
+        ("queued_at", 1),
         ("candidate_priority_rank", -1),
         ("candidate_priority_score", -1),
     ]
@@ -377,8 +391,8 @@ def test_queue_claims_round_robin_categories_with_rotating_start():
                 for category in (
                     "Artificial Intelligence",
                     "Technology",
-                    "Automation",
-                    "Astronomy and Space",
+                    "Automation & Robotics",
+                    "Astronomy & Space",
                 )
             }
             self.claimed = []
@@ -388,6 +402,15 @@ def test_queue_claims_round_robin_categories_with_rotating_start():
 
         def find_one_and_update(self, query, _update, **_kwargs):
             category = query.get("category")
+            if "$and" in query:
+                category = next(
+                    (
+                        item.get("category")
+                        for item in query["$and"]
+                        if "category" in item
+                    ),
+                    None,
+                )
             if isinstance(category, dict):
                 variants = category.get("$in", [])
                 for variant in variants:
@@ -407,8 +430,8 @@ def test_queue_claims_round_robin_categories_with_rotating_start():
     claimed = service.claim_queued_articles(4, category_start=2)
 
     assert [article["category"] for article in claimed] == [
-        "Automation",
-        "Astronomy and Space",
+        "Automation & Robotics",
+        "Astronomy & Space",
         "Artificial Intelligence",
         "Technology",
     ]

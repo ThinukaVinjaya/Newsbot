@@ -94,7 +94,7 @@ def test_source_coverage_report_counts_real_registry_metadata():
     assert report["statuses"]["DISABLED"] == 1
     assert report["by_category"]["Artificial Intelligence"] == 1
     assert report["by_category"]["Technology"] == 1
-    assert report["by_category"]["Automation"] == 0
+    assert report["by_category"]["Automation & Robotics"] == 0
     assert report["by_country"] == {"United States": 1}
     assert report["new_articles_collected"] == 3
     assert report["duplicate_articles_rejected"] == 2

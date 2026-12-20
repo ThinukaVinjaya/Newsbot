@@ -9,8 +9,8 @@ def test_source_registry_uses_only_the_four_supported_categories():
     categories = {
         "Technology",
         "Artificial Intelligence",
-        "Automation",
-        "Astronomy and Space",
+        "Automation & Robotics",
+        "Astronomy & Space",
     }
     sources = config["sources"]
     assert sources
@@ -25,7 +25,11 @@ def test_source_registry_uses_only_the_four_supported_categories():
         "Open Robotics ROS 2 Tag",
         "The Robot Report",
         "Robohub",
-    } <= {source["name"] for source in sources if source["category"] == "Automation"}
+    } <= {
+        source["name"]
+        for source in sources
+        if source["category"] == "Automation & Robotics"
+    }
     assert all(
         source["verification_status"] == "VERIFIED"
         for source in sources
@@ -65,3 +69,17 @@ def test_source_types_without_a_collector_cannot_be_enabled():
             "verification_status": "VERIFIED",
             "enabled": True,
         })
+
+
+def test_source_registry_normalizes_legacy_category_aliases():
+    source = normalize_source({
+        "name": "Legacy robotics publisher",
+        "category": "Automation",
+        "source_url": "https://publisher.example/feed.xml",
+        "source_type": "rss",
+        "verification_status": "VERIFIED",
+        "enabled": True,
+    })
+
+    assert source["category"] == "Automation & Robotics"
+    assert source["supported_categories"] == ["Automation & Robotics"]

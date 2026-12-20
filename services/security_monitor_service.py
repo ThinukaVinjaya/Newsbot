@@ -105,7 +105,7 @@ SECURITY_SOURCE_TIMEOUTS = {
     "github_advisories": (5, 15),
 }
 SECURITY_REQUEST_MAX_ATTEMPTS = 3
-SECURITY_RETRY_MAX_DELAY_SECONDS = 8
+SECURITY_RETRY_MAX_DELAY_SECONDS = 30
 
 DEFENSIVE_ACTION_EN = (
     "Check the linked official advisory, confirm whether your deployed product "
@@ -396,9 +396,10 @@ def _confidence_assessment(alert: dict) -> tuple[str, str]:
 
 
 class SecurityMonitorService:
-    def __init__(self, database, telegram, session=None):
+    def __init__(self, database, telegram, session=None, github_token=""):
         self.database = database
         self.telegram = telegram
+        self.github_token = str(github_token or "").strip()
         self.session = session or requests.Session()
         self.session.headers.update(
             {
@@ -418,10 +419,17 @@ class SecurityMonitorService:
     @staticmethod
     def _retry_delay(attempt: int, response=None) -> float:
         delay = min(4.0, 0.5 * (2 ** (attempt - 1)))
-        retry_after = getattr(response, "headers", {}).get("Retry-After")
+        headers = getattr(response, "headers", {}) or {}
+        retry_after = headers.get("Retry-After")
         if retry_after:
             try:
                 delay = max(delay, float(retry_after))
+            except (TypeError, ValueError):
+                pass
+        rate_limit_reset = headers.get("X-RateLimit-Reset")
+        if rate_limit_reset:
+            try:
+                delay = max(delay, float(rate_limit_reset) - time.time())
             except (TypeError, ValueError):
                 pass
         return min(delay, SECURITY_RETRY_MAX_DELAY_SECONDS)
@@ -430,13 +438,20 @@ class SecurityMonitorService:
         validate_public_http_url(url)
         source_id = self._source_id_for_url(url)
         timeout = SECURITY_SOURCE_TIMEOUTS.get(source_id, (5, 15))
+        request_headers = None
+        if (urlsplit(url).hostname or "").lower() == "api.github.com":
+            request_headers = {
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            if self.github_token:
+                request_headers["Authorization"] = f"Bearer {self.github_token}"
         for attempt in range(1, SECURITY_REQUEST_MAX_ATTEMPTS + 1):
             try:
-                response = self.session.get(
-                    url,
-                    params=params,
-                    timeout=timeout,
-                )
+                request_kwargs = {"params": params, "timeout": timeout}
+                if request_headers:
+                    request_kwargs["headers"] = request_headers
+                response = self.session.get(url, **request_kwargs)
                 status_code = int(getattr(response, "status_code", 0) or 0)
                 rate_limited = (
                     status_code == 429
@@ -1019,7 +1034,7 @@ class SecurityMonitorService:
             )
             return [], False
 
-    def run(self) -> dict[str, int]:
+    def run(self) -> dict[str, int | str]:
         now = utc_now()
         source_collectors = {
             "cisa_kev": self._collect_cisa_kev,
@@ -1081,6 +1096,15 @@ class SecurityMonitorService:
         if failed_sources == 0:
             self.database.set_state("last_security_monitor_success", now)
         metrics = {
+            "security_health_status": (
+                "DEGRADED"
+                if failed_sources
+                else (
+                    "NO_QUALIFYING_INCIDENTS"
+                    if detected == 0
+                    else "HEALTHY"
+                )
+            ),
             "security_sources_attempted": attempted,
             "security_sources_failed": failed_sources,
             "security_alerts_detected": detected,

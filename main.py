@@ -30,6 +30,11 @@ from config.settings import Settings
 from reports.digests import digest_period
 from reports.daily_digest_formatter import format_daily_digest
 from reports.weekly_digest_formatter import format_weekly_digest
+from services.category_service import (
+    CANONICAL_GENERAL_CATEGORIES,
+    CANONICAL_CATEGORIES,
+    normalize_category,
+)
 from services.deduplication_service import (
     content_hash,
     find_duplicate,
@@ -84,19 +89,7 @@ def _record_health(
 
 
 def _metric_category(category: object) -> str:
-    normalized = str(category or "").strip().casefold()
-    return {
-        "ai": "AI",
-        "artificial intelligence": "AI",
-        "technology": "Technology",
-        "automation": "Automation & Robotics",
-        "automation & robotics": "Automation & Robotics",
-        "automation and robotics": "Automation & Robotics",
-        "astronomy": "Astronomy & Space",
-        "astronomy & space": "Astronomy & Space",
-        "astronomy and space": "Astronomy & Space",
-        "cybersecurity": "Cybersecurity",
-    }.get(normalized, str(category or "unknown"))
+    return normalize_category(category) or str(category or "unknown")
 
 
 def _acquire_monitor_lock(
@@ -218,24 +211,13 @@ def _select_diverse_candidates(
 ) -> list[dict]:
     if limit < 1:
         return []
-    canonical_categories = (
-        "Artificial Intelligence",
-        "Technology",
-        "Automation",
-        "Astronomy and Space",
-    )
+    canonical_categories = CANONICAL_GENERAL_CATEGORIES
 
     categories: dict[str, dict[str, list[dict]]] = {}
 
     for article in articles:
-        category = _metric_category(article.get("category"))
-        if category == "AI":
-            category = "Artificial Intelligence"
-        elif category == "Automation & Robotics":
-            category = "Automation"
-        elif category == "Astronomy & Space":
-            category = "Astronomy and Space"
-        elif category not in canonical_categories:
+        category = normalize_category(article.get("category"))
+        if category not in canonical_categories:
             continue
 
         publisher = (
@@ -288,10 +270,9 @@ def _select_diverse_candidates(
             article, publisher = candidates[
                 round_index % len(candidates)
             ]
-
-            selected.append(
-                publishers[publisher].pop(0)
-            )
+            selected_article = publishers[publisher].pop(0)
+            selected_article["category"] = category
+            selected.append(selected_article)
 
             added = True
 
@@ -317,6 +298,7 @@ def _source_reference(article: dict) -> dict:
         ),
         "source_type": article.get("source_type", ""),
         "source_tier": article.get("source_tier", 4),
+        "category": normalize_category(article.get("category")),
     }
 
 
@@ -412,6 +394,16 @@ def _merge_candidates(articles: list[dict]) -> list[dict]:
             ):
                 existing["published_at"] = article["published_at"]
 
+    for candidate in merged.values():
+        primary = normalize_category(candidate.get("category"))
+        if primary:
+            candidate["category"] = primary
+        secondary = []
+        for reference in candidate.get("source_references", []):
+            category = normalize_category(reference.get("category"))
+            if category and category != primary and category not in secondary:
+                secondary.append(category)
+        candidate["secondary_tags"] = secondary
     return list(merged.values())
 
 
@@ -1035,14 +1027,7 @@ def collect_news(
     db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
     db.set_state("last_global_collection_duplicates_rejected", duplicates_rejected)
     category_counts = {
-        category: 0
-        for category in (
-            "AI",
-            "Technology",
-            "Automation & Robotics",
-            "Astronomy & Space",
-            "Cybersecurity",
-        )
+        category: 0 for category in CANONICAL_CATEGORIES
     }
     for article in articles:
         category = _metric_category(article.get("category"))
@@ -1052,13 +1037,7 @@ def collect_news(
         category_counts,
     )
     selected_by_category = {
-        category: 0
-        for category in (
-            "AI",
-            "Technology",
-            "Automation & Robotics",
-            "Astronomy & Space",
-        )
+        category: 0 for category in CANONICAL_GENERAL_CATEGORIES
     }
     new_by_category = {category: 0 for category in selected_by_category}
     for article in unseen:
@@ -1107,7 +1086,7 @@ def process_article(
     duplicate = find_duplicate(article, similar)
     if duplicate:
         duplicate_url = duplicate.get("normalized_url")
-        reason = "same_category_title_similarity"
+        reason = "same_content_fingerprint"
         try:
             same_url = duplicate_url == normalize_url(str(article.get("url") or ""))
             same_fingerprint = duplicate.get("url_hash") == url_fingerprint(
@@ -1135,6 +1114,42 @@ def process_article(
             duplicate.get("article_id") or duplicate.get("_id") or "unknown",
             reason,
             _metric_category(article.get("category")),
+        )
+        return False
+
+    article["freshness_status"] = freshness_status(
+        article,
+        max_age_hours,
+    )
+    existing_content_hash = content_hash(article)
+    reusable_existing_analysis = bool(
+        existing
+        and existing.get("analysis_status") == "analyzed"
+        and existing.get("english_summary")
+        and existing.get("sinhala_summary")
+        and existing_content_hash
+        and existing.get("analysis_content_hash") == existing_content_hash
+    )
+    if article["freshness_status"] != "fresh" and not reusable_existing_analysis:
+        article.update(score_importance(article))
+        article["notification_status"] = article["freshness_status"]
+        article["analysis_status"] = "excluded"
+        article["immediate_notification_status"] = "skipped"
+        article["daily_digest_status"] = "excluded"
+        article["notification_decision"] = "SKIP"
+        article["notification_decision_reason"] = (
+            f"article_{article['freshness_status']}"
+        )
+        _, inserted = db.save_article(article)
+        article["article_persisted"] = bool(inserted)
+        queued_article["article_persisted"] = bool(inserted)
+        LOG.info(
+            "[QUEUE] Stale or undated article completed without extraction "
+            "execution_id=%s article_id=%s category=%s reason=%s",
+            execution_id or "unknown",
+            article.get("article_id"),
+            _metric_category(article.get("category")),
+            article["freshness_status"],
         )
         return False
 
@@ -1720,11 +1735,16 @@ def deliver_pending_notifications(
 def run_cybersecurity_pipeline(
     db: MongoDBService,
     telegram: TelegramService,
+    github_token: str = "",
 ) -> dict:
     """Independent severity-first cybersecurity execution path."""
     started = time.perf_counter()
     try:
-        metrics = SecurityMonitorService(db, telegram).run()
+        metrics = SecurityMonitorService(
+            db,
+            telegram,
+            github_token=github_token,
+        ).run()
         return {
             "status": "success",
             "duration_seconds": round(time.perf_counter() - started, 2),
@@ -1836,24 +1856,7 @@ def run_general_news_pipeline(
         )
     )
     if queue_items:
-        last_category = queue_items[-1].get("category")
-        normalized_category = str(last_category or "").strip().casefold()
-        if normalized_category in {"ai", "artificial intelligence"}:
-            last_category = "Artificial Intelligence"
-        elif normalized_category in {
-            "automation",
-            "automation & robotics",
-            "automation and robotics",
-        }:
-            last_category = "Automation & Robotics"
-        elif normalized_category in {
-            "astronomy",
-            "astronomy & space",
-            "astronomy and space",
-        }:
-            last_category = "Astronomy and Space"
-        elif normalized_category == "technology":
-            last_category = "Technology"
+        last_category = normalize_category(queue_items[-1].get("category"))
         next_category_start = (
             QUEUE_CATEGORY_ORDER.index(last_category) + 1
             if last_category in QUEUE_CATEGORY_ORDER
@@ -2193,6 +2196,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 run_cybersecurity_pipeline,
                 db,
                 telegram,
+                settings.github_token,
             )
             if getattr(settings, "security_pipeline_enabled", True)
             else None
@@ -2547,7 +2551,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             {},
         )
         category_names = (
-            set(discovered_by_category)
+            set(CANONICAL_GENERAL_CATEGORIES)
+            | set(discovered_by_category)
             | set(classification_by_category)
             | set(delivery_by_category)
         )
@@ -2556,15 +2561,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "discovered": discovered_by_category.get(category, 0),
                 "new": new_by_category.get(category, 0),
                 "candidates_selected": selected_by_category.get(category, 0),
-                "queue": queue_by_category.get(
-                    {
-                        "AI": "Artificial Intelligence",
-                        "Technology": "Technology",
-                        "Automation & Robotics": "Automation & Robotics",
-                        "Astronomy & Space": "Astronomy and Space",
-                    }.get(category),
-                    {},
-                ),
+                "queue": queue_by_category.get(category, {}),
                 **classification_by_category.get(category, {}),
                 **delivery_by_category.get(category, {}),
             }
@@ -2933,10 +2930,31 @@ def run_digest(
                 limit=100,
             )
 
+        for item in articles:
+            if item.get("notification_decision"):
+                continue
+            classification = classify_notification(item)
+            item["notification_decision"] = classification["decision"]
+            item["notification_decision_reason"] = classification["reason"]
+            item["priority"] = classification["priority"]
+            item["priority_rank"] = classification["priority_rank"]
+            db.update_article_analysis(
+                item["article_id"],
+                {
+                    "notification_decision": item["notification_decision"],
+                    "notification_decision_reason": item[
+                        "notification_decision_reason"
+                    ],
+                    "priority": item["priority"],
+                    "priority_rank": item["priority_rank"],
+                },
+            )
+
         eligible = [
             item
             for item in articles
-            if item.get("english_summary")
+            if item.get("notification_decision") == "DIGEST"
+            and item.get("english_summary")
             and item.get("sinhala_summary")
             and item.get("content_status") != "insufficient_content"
             and item.get("analysis_status") != "failed"
@@ -2946,44 +2964,60 @@ def run_digest(
             )
         ]
 
-        if digest_type == "daily":
-            daily_digest = format_daily_digest(
-                eligible,
+        try:
+            if digest_type == "daily":
+                daily_digest = format_daily_digest(
+                    eligible,
+                    window_start,
+                    window_end,
+                    security_events=(
+                        db.get_security_alerts_for_period(
+                            window_start,
+                            window_end,
+                            limit=100,
+                        )
+                        if hasattr(db, "get_security_alerts_for_period")
+                        else []
+                    ),
+                )
+                text = daily_digest.text
+                digest_articles = daily_digest.articles
+                end = window_end
+                message_chunks = daily_digest.messages
+            else:
+                weekly_digest = format_weekly_digest(
+                    eligible,
+                    window_start,
+                    window_end,
+                    security_events=(
+                        db.get_security_alerts_for_period(
+                            window_start,
+                            window_end,
+                            limit=100,
+                        )
+                        if hasattr(db, "get_security_alerts_for_period")
+                        else []
+                    ),
+                )
+                text = weekly_digest.text
+                digest_articles = weekly_digest.articles
+                end = window_end
+                message_chunks = weekly_digest.messages
+        except Exception:
+            LOG.exception(
+                "Failed to generate %s digest for period %s",
+                digest_type,
+                period_key.isoformat(),
+            )
+            db.update_digest(
+                digest_type,
+                period_key,
                 window_start,
                 window_end,
-                security_events=(
-                    db.get_security_alerts_for_period(
-                        window_start,
-                        window_end,
-                        limit=100,
-                    )
-                    if hasattr(db, "get_security_alerts_for_period")
-                    else []
-                ),
+                [],
+                "failed",
             )
-            text = daily_digest.text
-            digest_articles = daily_digest.articles
-            end = window_end
-            message_chunks = daily_digest.messages
-        else:
-            weekly_digest = format_weekly_digest(
-                eligible,
-                window_start,
-                window_end,
-                security_events=(
-                    db.get_security_alerts_for_period(
-                        window_start,
-                        window_end,
-                        limit=100,
-                    )
-                    if hasattr(db, "get_security_alerts_for_period")
-                    else []
-                ),
-            )
-            text = weekly_digest.text
-            digest_articles = weekly_digest.articles
-            end = window_end
-            message_chunks = weekly_digest.messages
+            raise
 
         try:
 
@@ -3017,7 +3051,7 @@ def run_digest(
             db.mark_digest_articles([
                 item["article_id"]
                 for item in digest_articles
-            ])
+            ], digest_type=digest_type)
 
         except Exception:
 

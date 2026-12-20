@@ -6,6 +6,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 from collectors.rss_collector import collect_feed
+from services.category_service import (
+    CANONICAL_CATEGORIES,
+    CANONICAL_GENERAL_CATEGORIES,
+    normalize_category,
+)
 from utils.date_utils import parse_date
 
 LOG = logging.getLogger(__name__)
@@ -23,13 +28,7 @@ SOURCE_REGIONS = (
     "Oceania",
 )
 
-SOURCE_CATEGORIES = (
-    "Artificial Intelligence",
-    "Technology",
-    "Automation",
-    "Astronomy and Space",
-    "Cybersecurity",
-)
+SOURCE_CATEGORIES = CANONICAL_CATEGORIES
 
 
 def _metadata(source: dict) -> dict:
@@ -225,8 +224,13 @@ def source_coverage_report(
             [source["category"]] if source.get("category") else []
         )
         for category in source_categories:
-            categories[category] = categories.get(category, 0) + 1
-            active_categories.add(category)
+            normalized_category = normalize_category(category)
+            if normalized_category is None:
+                continue
+            categories[normalized_category] = (
+                categories.get(normalized_category, 0) + 1
+            )
+            active_categories.add(normalized_category)
         for field, counts in (
             ("country", countries),
             ("region", regions),
@@ -248,7 +252,7 @@ def source_coverage_report(
     ]
     gaps.extend(
         f"No source is registered for {category}."
-        for category in categories
+        for category in CANONICAL_GENERAL_CATEGORIES
         if category not in active_categories
     )
     return {

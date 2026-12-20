@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from services.category_service import CANONICAL_GENERAL_CATEGORIES, normalize_category
 from utils.telegram_utils import (
     escape_telegram_html,
     paginate_html_sections,
@@ -12,12 +13,7 @@ from utils.telegram_utils import (
 from utils.text_utils import truncate
 from utils.url_utils import is_usable_source_url, normalize_url
 
-CATEGORIES = (
-    "Artificial Intelligence",
-    "Technology",
-    "Automation",
-    "Astronomy and Space",
-)
+CATEGORIES = CANONICAL_GENERAL_CATEGORIES
 COLOMBO = ZoneInfo("Asia/Colombo")
 
 
@@ -33,9 +29,18 @@ def _value(article: dict, key: str, limit: int, fallback: str) -> str:
     return truncate(raw, limit) if raw else fallback
 
 
+def _category(article: dict) -> str:
+    return normalize_category(article.get("category")) or str(
+        article.get("category") or "Category unavailable"
+    )
+
+
 def _select(articles: list[dict]) -> list[dict]:
     candidates = []
     for index, article in enumerate(articles):
+        decision = article.get("notification_decision")
+        if decision and decision != "DIGEST":
+            continue
         if article.get("importance") not in {"LOW", "MEDIUM"}:
             continue
         url = str(article.get("original_url") or article.get("url") or "").strip()
@@ -91,7 +96,7 @@ def format_weekly_digest(
     start = period_start.astimezone(COLOMBO)
     end = period_end.astimezone(COLOMBO)
     category_counts = {
-        category: sum(article.get("category") == category for article in selected)
+        category: sum(_category(article) == category for article in selected)
         for category in CATEGORIES
     }
     plain_blocks = [
@@ -123,6 +128,7 @@ def format_weekly_digest(
     for number, article in enumerate(top_stories, 1):
         title = _value(article, "title", 150, "Headline unavailable")
         category = _value(article, "category", 80, "Category unavailable")
+        category = normalize_category(category) or category
         publisher = _value(article, "publisher", 100, "Source unavailable")
         summary = _value(
             article,
@@ -221,7 +227,7 @@ def format_weekly_digest(
         category_articles = [
             article
             for article in selected[3:]
-            if article.get("category") == category
+            if _category(article) == category
         ]
         if not category_articles:
             continue

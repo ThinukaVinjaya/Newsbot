@@ -16,8 +16,8 @@ def test_candidate_selection_round_robins_categories_and_publishers():
     selected = _select_diverse_candidates(candidates, 4)
     assert {item["category"] for item in selected} == {
         "Artificial Intelligence",
-        "Astronomy and Space",
-        "Automation",
+        "Astronomy & Space",
+        "Automation & Robotics",
         "Technology",
     }
 

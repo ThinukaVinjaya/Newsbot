@@ -18,7 +18,7 @@ def test_invalid_or_non_http_url_is_rejected():
         normalize_url("file:///etc/passwd")
 
 
-def test_duplicate_uses_normalized_url_and_similar_titles():
+def test_duplicate_uses_normalized_url_but_not_title_alone():
     existing = [{
         "normalized_url": "https://example.com/story",
         "title": "New AI model announced",
@@ -36,11 +36,11 @@ def test_duplicate_uses_normalized_url_and_similar_titles():
         existing,
     )
     assert by_url is existing[0]
-    assert by_title is existing[0]
+    assert by_title is None
     assert title_similarity("New AI model announced", "New AI model announced") == 1
 
 
-def test_similar_headline_follow_up_after_three_days_is_not_a_duplicate():
+def test_related_story_with_different_url_is_not_suppressed_by_title_or_date():
     article = {
         "url": "https://new.example/ai-model-follow-up",
         "title": "New AI model announced",

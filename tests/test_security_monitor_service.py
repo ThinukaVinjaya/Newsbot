@@ -72,6 +72,54 @@ def test_security_http_does_not_retry_or_bypass_tls_validation(monkeypatch):
     assert session.calls == 1
 
 
+def test_github_token_and_api_headers_are_scoped_to_github_host():
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def raise_for_status(self):
+            pass
+
+    class Session:
+        headers = {}
+
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return Response()
+
+    session = Session()
+    service = SecurityMonitorService(
+        FakeDatabase(),
+        object(),
+        session=session,
+        github_token="test-token",
+    )
+
+    service._get_response("https://api.github.com/advisories")
+    service._get_response(CISA_KEV_URL)
+
+    github_headers = session.calls[0][1]["headers"]
+    assert github_headers == {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Authorization": "Bearer test-token",
+    }
+    assert "headers" not in session.calls[1][1]
+    assert "Authorization" not in session.headers
+
+
+def test_github_rate_limit_reset_informs_bounded_retry_delay(monkeypatch):
+    class Response:
+        headers = {"X-RateLimit-Reset": "120"}
+
+    monkeypatch.setattr("services.security_monitor_service.time.time", lambda: 100)
+
+    assert SecurityMonitorService._retry_delay(1, Response()) == 20
+
+
 class FakeDatabase:
     def __init__(self):
         self.state = {}

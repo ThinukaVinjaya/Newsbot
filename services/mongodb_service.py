@@ -8,6 +8,11 @@ from uuid import uuid4
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from services.category_service import (
+    CANONICAL_GENERAL_CATEGORIES,
+    category_aliases,
+    normalize_category,
+)
 from services.deduplication_service import content_hash, url_fingerprint
 from services.importance_service import score_importance
 from utils.date_utils import parse_date, utc_now
@@ -17,65 +22,16 @@ LOG = logging.getLogger(__name__)
 # The GitHub Actions monitor timeout is 12 minutes; retain an 8-minute crash margin.
 EXECUTION_LOCK_LEASE_SECONDS = 20 * 60
 QUEUE_CATEGORY_ORDER = (
-    "Artificial Intelligence",
-    "Technology",
-    "Automation & Robotics",
-    "Astronomy and Space",
+    *CANONICAL_GENERAL_CATEGORIES,
 )
 
 
 def _category_for_notification(category: object) -> str:
-    normalized = str(category or "").strip().casefold()
-    return {
-        "ai": "AI",
-        "artificial intelligence": "AI",
-        "technology": "Technology",
-        "automation": "Automation & Robotics",
-        "automation & robotics": "Automation & Robotics",
-        "automation and robotics": "Automation & Robotics",
-        "astronomy": "Astronomy & Space",
-        "astronomy & space": "Astronomy & Space",
-        "astronomy and space": "Astronomy & Space",
-    }.get(normalized, str(category or "unknown"))
+    return normalize_category(category) or str(category or "unknown")
 
 
 def _category_aliases(category: object) -> list[str]:
-    value = str(category or "").strip().casefold()
-    aliases = {
-        "ai": ["AI", "Artificial Intelligence"],
-        "artificial intelligence": ["AI", "Artificial Intelligence"],
-        "automation": [
-            "Automation",
-            "Automation & Robotics",
-            "Automation and Robotics",
-        ],
-        "automation & robotics": [
-            "Automation",
-            "Automation & Robotics",
-            "Automation and Robotics",
-        ],
-        "automation and robotics": [
-            "Automation",
-            "Automation & Robotics",
-            "Automation and Robotics",
-        ],
-        "astronomy": [
-            "Astronomy",
-            "Astronomy & Space",
-            "Astronomy and Space",
-        ],
-        "astronomy & space": [
-            "Astronomy",
-            "Astronomy & Space",
-            "Astronomy and Space",
-        ],
-        "astronomy and space": [
-            "Astronomy",
-            "Astronomy & Space",
-            "Astronomy and Space",
-        ],
-    }
-    return aliases.get(value, [str(category or "")])
+    return category_aliases(category)
 
 
 class MongoDBService:
@@ -707,19 +663,9 @@ class MongoDBService:
             except ValueError:
                 rejected += 1
                 continue
-            category = str(article.get("category") or "").strip()
-            category_aliases = {
-                "AI": "Artificial Intelligence",
-                "Artificial Intelligence": "Artificial Intelligence",
-                "Automation": "Automation & Robotics",
-                "Automation & Robotics": "Automation & Robotics",
-                "Automation and Robotics": "Automation & Robotics",
-                "Astronomy": "Astronomy and Space",
-                "Astronomy & Space": "Astronomy and Space",
-                "Astronomy and Space": "Astronomy and Space",
-                "Technology": "Technology",
-            }
-            category = category_aliases.get(category, category)
+            category = normalize_category(article.get("category")) or str(
+                article.get("category") or ""
+            ).strip()
             ranking = score_importance({**article, "category": category})
             document = {
                 **article,
@@ -830,23 +776,16 @@ class MongoDBService:
                     "processing_attempts": {"$lt": max_attempts},
                 },
                 {
-                    "processing_status": "PROCESSING",
-                    **expired_or_missing_lease,
-                    "$or": [
-                        {"processing_attempts": {"$exists": False}},
-                        {"processing_attempts": {"$lt": max_attempts}},
+                    "$and": [
+                        {"processing_status": "PROCESSING"},
+                        expired_or_missing_lease,
+                        {
+                            "$or": [
+                                {"processing_attempts": {"$exists": False}},
+                                {"processing_attempts": {"$lt": max_attempts}},
+                            ]
+                        },
                     ],
-                },
-            ]
-        }
-        fresh_eligible = {
-            "$and": [
-                eligible,
-                {
-                    "published_at": {
-                        "$type": "date",
-                        "$gte": now - timedelta(hours=max_article_age_hours),
-                    }
                 },
             ]
         }
@@ -871,31 +810,17 @@ class MongoDBService:
                 category = category_order[
                     (category_cursor + offset) % len(category_order)
                 ]
-                if category == "Artificial Intelligence":
-                    category_variants = [
-                        "Artificial Intelligence",
-                        "AI",
-                    ]
-                elif category == "Automation & Robotics":
-                    category_variants = [
-                        "Automation",
-                        "Automation & Robotics",
-                        "Automation and Robotics",
-                    ]
-                elif category == "Astronomy and Space":
-                    category_variants = [
-                        "Astronomy",
-                        "Astronomy & Space",
-                        "Astronomy and Space",
-                        "Astronomy and  Space",
-                    ]
-                else:
-                    category_variants = [category]
+                category_variants = category_aliases(category)
                 article = self.article_queue.find_one_and_update(
-                    {**fresh_eligible, "category": {"$in": category_variants}},
+                    {
+                        "$and": [
+                            eligible,
+                            {"category": {"$in": category_variants}},
+                        ]
+                    },
                     claim_update,
                     sort=[
-                        ("queued_at", DESCENDING),
+                        ("queued_at", ASCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -911,13 +836,19 @@ class MongoDBService:
                 article = self.article_queue.find_one_and_update(
                     {
                         "$and": [
-                            fresh_eligible,
+                            eligible,
                             {
                                 "$or": [
                                     {"category": {"$exists": False}},
                                     {
                                         "category": {
-                                            "$nin": list(QUEUE_CATEGORY_ORDER)
+                                            "$nin": [
+                                                alias
+                                                for category in QUEUE_CATEGORY_ORDER
+                                                for alias in category_aliases(
+                                                    category
+                                                )
+                                            ]
                                         }
                                     },
                                 ]
@@ -926,7 +857,7 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("queued_at", DESCENDING),
+                        ("queued_at", ASCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -1005,19 +936,9 @@ class MongoDBService:
         }
 
     def get_article_queue_metrics_by_category(self) -> dict[str, dict[str, int]]:
-        categories = (
-            "Artificial Intelligence",
-            "Technology",
-            "Automation & Robotics",
-            "Astronomy and Space",
-        )
         result = {}
-        for category in categories:
-            variants = (
-                ["Automation", "Automation & Robotics", "Automation and Robotics"]
-                if category == "Automation & Robotics"
-                else [category]
-            )
+        for category in CANONICAL_GENERAL_CATEGORIES:
+            variants = category_aliases(category)
             result[category] = {
                 status.lower(): self.article_queue.count_documents(
                     {
@@ -2675,6 +2596,7 @@ class MongoDBService:
     def mark_digest_articles(
         self,
         article_ids: list[str],
+        digest_type: str = "daily",
     ) -> None:
 
         if article_ids:
@@ -2686,7 +2608,7 @@ class MongoDBService:
                 },
                 {
                     "$set": {
-                        "daily_digest_status": "sent",
+                        f"{digest_type}_digest_status": "sent",
                     }
                 },
             )

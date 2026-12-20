@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from services.category_service import CANONICAL_GENERAL_CATEGORIES, normalize_category
 from utils.date_utils import parse_date
 from utils.text_utils import truncate
 from utils.telegram_utils import (
@@ -15,12 +16,7 @@ from utils.telegram_utils import (
 from utils.url_utils import is_usable_source_url, normalize_url
 
 COLOMBO = ZoneInfo("Asia/Colombo")
-CATEGORIES = (
-    "Artificial Intelligence",
-    "Technology",
-    "Automation",
-    "Astronomy and Space",
-)
+CATEGORIES = CANONICAL_GENERAL_CATEGORIES
 TOP_STORY_LIMIT = 3
 MAX_ARTICLES = 20
 MAX_LINK_ATTRIBUTE_LENGTH = 1500
@@ -87,6 +83,12 @@ def _published_at(article: dict) -> datetime | None:
     return value.astimezone(timezone.utc)
 
 
+def _category(article: dict) -> str:
+    return normalize_category(article.get("category")) or str(
+        article.get("category") or "Category unavailable"
+    )
+
+
 def _select_articles(
     articles: list[dict],
     period_start: datetime,
@@ -95,6 +97,9 @@ def _select_articles(
 ) -> list[dict]:
     candidates = []
     for index, article in enumerate(articles):
+        decision = article.get("notification_decision")
+        if decision and decision != "DIGEST":
+            continue
         if article.get("importance") not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
             continue
         url = _article_url(article)
@@ -140,7 +145,7 @@ def _select_articles(
 def _top_story_block(article: dict, number: int) -> tuple[str, str]:
     source_url = str(article.get("original_url") or article.get("url") or "").strip()
     title = _plain(article.get("title"), 150, "Headline unavailable in collected metadata.")
-    category = _plain(article.get("category"), 80, "Category unavailable")
+    category = _plain(_category(article), 80, "Category unavailable")
     source = _plain(article.get("publisher"), 100, "Source name unavailable")
     summary = _plain(
         article.get("english_summary"),
@@ -180,7 +185,7 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
             )
     escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
-    escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
+    escaped_category = _escaped(_category(article), 80, 100, "Category unavailable")
     escaped_source = _escaped(article.get("publisher"), 100, 120, "Source name unavailable")
     escaped_summary = _escaped(
         article.get("english_summary"),
@@ -252,7 +257,7 @@ def _top_story_block(article: dict, number: int) -> tuple[str, str]:
 def _more_news_block(article: dict) -> tuple[str, str]:
     source_url = str(article.get("original_url") or article.get("url") or "").strip()
     title = _plain(article.get("title"), 150, "Headline unavailable in collected metadata.")
-    category = _plain(article.get("category"), 80, "Category unavailable")
+    category = _plain(_category(article), 80, "Category unavailable")
     summary = _plain(
         article.get("english_summary"),
         220,
@@ -265,7 +270,7 @@ def _more_news_block(article: dict) -> tuple[str, str]:
     )
     escaped_url = escape_telegram_html(source_url)
     escaped_title = _escaped(article.get("title"), 150, 180, "Headline unavailable in collected metadata.")
-    escaped_category = _escaped(article.get("category"), 80, 100, "Category unavailable")
+    escaped_category = _escaped(_category(article), 80, 100, "Category unavailable")
     escaped_summary = _escaped(
         article.get("english_summary"),
         220,
@@ -396,7 +401,7 @@ def format_daily_digest(
     local_start = period_start.astimezone(COLOMBO)
     local_end = period_end.astimezone(COLOMBO)
     categories = {
-        category: sum(article.get("category") == category for article in selected)
+        category: sum(_category(article) == category for article in selected)
         for category in CATEGORIES
     }
     header_html = (
@@ -409,8 +414,8 @@ def format_daily_digest(
         f"Total new articles: {len(selected)}\n"
         f"Artificial Intelligence: {categories['Artificial Intelligence']}\n"
         f"Technology: {categories['Technology']}\n"
-        f"Automation: {categories['Automation']}\n"
-        f"Astronomy and Space: {categories['Astronomy and Space']}\n"
+        f"Automation & Robotics: {categories['Automation & Robotics']}\n"
+        f"Astronomy & Space: {categories['Astronomy & Space']}\n"
         f"Cybersecurity developments: {len(security_events)}\n\n"
         "<b>🔥 TOP STORIES</b>"
     )
@@ -424,8 +429,8 @@ def format_daily_digest(
         f"Total new articles: {len(selected)}\n"
         f"Artificial Intelligence: {categories['Artificial Intelligence']}\n"
         f"Technology: {categories['Technology']}\n"
-        f"Automation: {categories['Automation']}\n"
-        f"Astronomy and Space: {categories['Astronomy and Space']}\n"
+        f"Automation & Robotics: {categories['Automation & Robotics']}\n"
+        f"Astronomy & Space: {categories['Astronomy & Space']}\n"
         f"Cybersecurity developments: {len(security_events)}\n\n"
         "🔥 TOP STORIES"
     )

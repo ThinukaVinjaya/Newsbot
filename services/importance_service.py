@@ -2,18 +2,7 @@ from __future__ import annotations
 
 import re
 
-CATEGORY_ALIASES = {
-    "ai": "Artificial Intelligence",
-    "artificial intelligence": "Artificial Intelligence",
-    "technology": "Technology",
-    "automation": "Automation",
-    "automation & robotics": "Automation",
-    "automation and robotics": "Automation",
-    "astronomy": "Astronomy and Space",
-    "astronomy & space": "Astronomy and Space",
-    "astronomy and space": "Astronomy and Space",
-    "cybersecurity": "Cybersecurity",
-}
+from services.category_service import normalize_category
 
 CATEGORY_RELEVANCE_PATTERNS = {
     "Artificial Intelligence": re.compile(
@@ -28,12 +17,12 @@ CATEGORY_RELEVANCE_PATTERNS = {
         r"quantum computing|data center|cloud platform)\b",
         re.I,
     ),
-    "Automation": re.compile(
+    "Automation & Robotics": re.compile(
         r"\b(robot|robotics|automation|autonomous|industrial system|"
         r"factory|ros 2|ros2|humanoid|robotic arm)\b",
         re.I,
     ),
-    "Astronomy and Space": re.compile(
+    "Astronomy & Space": re.compile(
         r"\b(astronomy|astronomical|space|nasa|esa|jwst|telescope|"
         r"exoplanet|planet|asteroid|lunar|moon|mars|orbit|spacecraft|"
         r"rocket|satellite|cosmic|galaxy)\b",
@@ -66,14 +55,14 @@ CATEGORY_MAJOR_PATTERNS = {
         r"(?:its\s+)?(?:new\s+)?(?:chip|processor|platform|operating system)\b)",
         re.I,
     ),
-    "Automation": re.compile(
+    "Automation & Robotics": re.compile(
         r"\b(robotics breakthrough|autonomous system deployment|"
         r"industrial deployment|commercial deployment|"
         r"humanoid robot|factory deployment|"
         r"(?:first|large[- ]scale)\s+(?:commercial\s+)?deployment)\b",
         re.I,
     ),
-    "Astronomy and Space": re.compile(
+    "Astronomy & Space": re.compile(
         r"\b(confirmed discovery|first detection|mission success|"
         r"mission failure|planetary defense|lunar landing|"
         r"asteroid interception|"
@@ -138,7 +127,7 @@ def priority_rank(priority: object) -> int:
 
 
 def _category_name(value: object) -> str | None:
-    return CATEGORY_ALIASES.get(str(value or "").strip().casefold())
+    return normalize_category(value)
 
 
 def score_importance(article: dict) -> dict:
@@ -256,87 +245,176 @@ def score_importance(article: dict) -> dict:
     }
 
 
+def _classification_assessments(
+    article: dict,
+    category: str | None,
+    result: dict[str, object],
+    relevant: bool,
+) -> dict[str, object]:
+    try:
+        source_tier = min(max(int(article.get("source_tier", 4)), 1), 4)
+    except (TypeError, ValueError):
+        source_tier = 4
+    verification = str(
+        article.get("verification_status") or "UNKNOWN"
+    ).upper()
+    evidence = " ".join(
+        str(article.get(field) or "")
+        for field in ("description", "content")
+    ).strip()
+    importance = str(article.get("importance") or "UNKNOWN").upper()
+    raw_score = article.get("importance_score")
+    try:
+        importance_score = int(raw_score) if raw_score is not None else None
+    except (TypeError, ValueError):
+        importance_score = None
+
+    if source_tier == 1:
+        trust = "VERIFIED_PRIMARY"
+    elif source_tier == 2:
+        trust = "CONFIGURED_TRUSTED"
+    elif source_tier == 3:
+        trust = "CONFIGURED_SPECIALIST"
+    else:
+        trust = "UNRATED"
+
+    confidence = str(
+        result.get("classification_confidence") or "LOW"
+    ).upper()
+    if verification in {"UNVERIFIED", "INSUFFICIENT_CONTENT"} or source_tier == 4:
+        evidence_confidence = "LOW"
+    elif (
+        verification == "INDEPENDENTLY_CORROBORATED"
+        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
+    ):
+        evidence_confidence = "HIGH"
+    elif len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH:
+        evidence_confidence = "MEDIUM"
+    else:
+        evidence_confidence = "LOW"
+
+    secondary_tags = []
+    for candidate in article.get("secondary_tags") or []:
+        normalized = normalize_category(candidate)
+        if normalized and normalized != category and normalized not in secondary_tags:
+            secondary_tags.append(normalized)
+    for reference in article.get("source_references") or []:
+        if not isinstance(reference, dict):
+            continue
+        normalized = normalize_category(reference.get("category"))
+        if normalized and normalized != category and normalized not in secondary_tags:
+            secondary_tags.append(normalized)
+
+    return {
+        **result,
+        "category": category or str(article.get("category") or "unknown"),
+        "primary_category": category,
+        "secondary_tags": secondary_tags,
+        "relevance_assessment": {
+            "relevant": relevant,
+            "basis": "category_content_match" if relevant else "no_category_match",
+        },
+        "source_trust_assessment": {
+            "tier": source_tier,
+            "level": trust,
+            "verification_status": verification,
+        },
+        "evidence_confidence": evidence_confidence,
+        "importance_assessment": {
+            "level": importance,
+            "score": importance_score,
+        },
+        "classification_confidence": confidence,
+    }
+
+
 def classify_notification(article: dict) -> dict[str, object]:
     """Classify an analyzed article without conflating news and security alerts."""
     category = _category_name(article.get("category"))
-    if category is None:
-        return {
-            "decision": "SKIP",
-            "reason": "unsupported_category",
-            "category": str(article.get("category") or "unknown"),
-            "priority": "SKIP",
-            "priority_rank": 0,
-            "intelligence_classification": "LOW_VALUE",
-            "classification_confidence": "LOW",
-        }
-    if category == "Cybersecurity":
-        if (
-            article.get("alert_id") or article.get("incident_id")
-        ) and str(article.get("severity") or "").upper() in {
-            "RED",
-            "ORANGE",
-            "BLUE",
-            "GREEN",
-        }:
-            return {
-                "decision": "IMMEDIATE",
-                "reason": "security_alert_uses_dedicated_delivery",
-                "category": category,
-                "priority": "P0" if str(article.get("severity")).upper() == "RED" else "P1",
-                "priority_rank": 40 if str(article.get("severity")).upper() == "RED" else 30,
-            }
-
-    freshness = article.get("freshness_status")
-    if freshness and freshness != "fresh":
-        return {
-            "decision": "SKIP",
-            "reason": f"article_{freshness}",
-            "category": category,
-            "priority": "SKIP",
-            "priority_rank": 0,
-            "intelligence_classification": "LOW_VALUE",
-            "classification_confidence": "HIGH",
-        }
-
     text = " ".join(
         str(article.get(field) or "")
         for field in ("title", "description", "content")
     )
-    if not CATEGORY_RELEVANCE_PATTERNS[category].search(text):
-        return {
-            "decision": "SKIP",
-            "reason": "category_content_mismatch",
-            "category": category,
-            "priority": "SKIP",
-            "priority_rank": 0,
-            "intelligence_classification": "LOW_VALUE",
-            "classification_confidence": "HIGH",
-        }
-
-    try:
-        source_tier = int(article.get("source_tier", 4))
-    except (TypeError, ValueError):
-        source_tier = 4
+    relevant = bool(
+        category
+        and category in CATEGORY_RELEVANCE_PATTERNS
+        and CATEGORY_RELEVANCE_PATTERNS[category].search(text)
+    )
+    verification = str(
+        article.get("verification_status") or "UNKNOWN"
+    ).upper()
     content_status = article.get("content_status")
     evidence = " ".join(
         str(article.get(field) or "")
         for field in ("description", "content")
     ).strip()
-    has_sufficient_evidence = (
-        source_tier <= 2
-        and content_status in {"full", "partial", "research_abstract"}
-        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
-        and article.get("verification_status") not in {
-            "INSUFFICIENT_CONTENT",
-            "UNVERIFIED",
+    try:
+        source_tier = min(max(int(article.get("source_tier", 4)), 1), 4)
+    except (TypeError, ValueError):
+        source_tier = 4
+
+    def finish(result: dict[str, object]) -> dict[str, object]:
+        return _classification_assessments(article, category, result, relevant)
+
+    if category is None:
+        return finish({
+            "decision": "SKIP",
+            "reason": "unsupported_category",
+            "priority": "SKIP",
+            "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "LOW",
+        })
+
+    if category == "Cybersecurity" and (
+        article.get("alert_id") or article.get("incident_id")
+    ) and str(article.get("severity") or "").upper() in {
+        "RED",
+        "ORANGE",
+        "BLUE",
+        "GREEN",
+    }:
+        severity = str(article.get("severity")).upper()
+        return {
+            "decision": "IMMEDIATE",
+            "reason": "security_alert_uses_dedicated_delivery",
+            "priority": "P0" if severity == "RED" else "P1",
+            "priority_rank": 40 if severity == "RED" else 30,
+            "category": "Cybersecurity",
         }
-        and article.get("source_type") != "arxiv"
-    )
+
+    freshness = article.get("freshness_status")
+    if freshness and freshness != "fresh":
+        return finish({
+            "decision": "SKIP",
+            "reason": f"article_{freshness}",
+            "priority": "SKIP",
+            "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
+        })
+
+    if not relevant:
+        return finish({
+            "decision": "SKIP",
+            "reason": "category_content_mismatch",
+            "priority": "SKIP",
+            "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
+        })
 
     importance = str(article.get("importance") or "").upper()
     major_signal = bool(
         CATEGORY_MAJOR_PATTERNS[category].search(text)
         or article.get("major_development")
+    )
+    has_sufficient_evidence = (
+        source_tier <= 2
+        and content_status in {"full", "partial", "research_abstract"}
+        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
+        and verification not in {"INSUFFICIENT_CONTENT", "UNVERIFIED"}
+        and article.get("source_type") != "arxiv"
     )
     if has_sufficient_evidence and (
         major_signal or importance in {"HIGH", "CRITICAL"}
@@ -345,8 +423,7 @@ def classify_notification(article: dict) -> dict[str, object]:
             "HIGH"
             if source_tier == 1
             and len(evidence) >= 500
-            and article.get("verification_status")
-            in {"PRIMARY_SOURCE", "INDEPENDENTLY_CORROBORATED"}
+            and verification in {"PRIMARY_SOURCE", "INDEPENDENTLY_CORROBORATED"}
             else "MEDIUM"
         )
         urgent_signal = bool(
@@ -356,52 +433,60 @@ def classify_notification(article: dict) -> dict[str, object]:
                 re.I,
             )
         )
-        return {
+        return finish({
             "decision": "IMMEDIATE",
             "reason": (
                 "evidence_backed_urgent_development"
                 if urgent_signal
                 else "evidence_backed_important_development"
             ),
-            "category": category,
             "priority": priority_for_importance(importance),
             "priority_rank": priority_rank(priority_for_importance(importance)),
             "intelligence_classification": (
                 "BREAKING" if urgent_signal else "IMPORTANT"
             ),
             "classification_confidence": confidence,
-        }
-    priority = "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
+        })
+
+    digest_evidence_status = verification not in {"UNVERIFIED", "DISPUTED"}
     relevant_digest_article = (
         article.get("freshness_status") == "fresh"
-        and article.get("verification_status") not in {
-            "INSUFFICIENT_CONTENT",
-            "UNVERIFIED",
-        }
-        and source_tier <= 3
+        and digest_evidence_status
         and len(evidence) >= 50
     )
     if relevant_digest_article:
-        return {
+        confidence = (
+            "MEDIUM"
+            if source_tier <= 2
+            and content_status in {"full", "partial", "research_abstract"}
+            and len(evidence) >= 200
+            and verification != "INSUFFICIENT_CONTENT"
+            else "LOW"
+        )
+        return finish({
             "decision": "DIGEST",
-            "reason": "relevant_routine_development",
-            "category": category,
-            "priority": priority,
-            "priority_rank": priority_rank(priority),
-            "intelligence_classification": "STANDARD",
-            "classification_confidence": (
-                "MEDIUM" if source_tier <= 2 and len(evidence) >= 200 else "LOW"
+            "reason": (
+                "relevant_single_source_metadata"
+                if source_tier == 4 or verification == "INSUFFICIENT_CONTENT"
+                else "relevant_routine_development"
             ),
-        }
-    return {
+            "priority": (
+                "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
+            ),
+            "priority_rank": priority_rank(
+                "P2" if importance in {"MEDIUM", "HIGH"} else "P3"
+            ),
+            "intelligence_classification": "STANDARD",
+            "classification_confidence": confidence,
+        })
+    return finish({
         "decision": "SKIP",
         "reason": "insufficient_evidence_or_source_trust",
-        "category": category,
         "priority": "SKIP",
         "priority_rank": 0,
         "intelligence_classification": "LOW_VALUE",
         "classification_confidence": "LOW",
-    }
+    })
 
 
 def should_notify_immediately(article: dict) -> bool:

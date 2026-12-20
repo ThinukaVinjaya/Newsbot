@@ -70,8 +70,8 @@ def test_daily_digest_has_required_sections_and_real_category_counts():
     for category in (
         "Artificial Intelligence: 1",
         "Technology: 1",
-        "Automation: 1",
-        "Astronomy and Space: 1",
+        "Automation & Robotics: 1",
+        "Astronomy & Space: 1",
     ):
         assert category in text
     assert "Cybersecurity developments: 0" in text

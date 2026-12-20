@@ -62,7 +62,7 @@ def test_sources_command_reports_registry_counts_and_health():
 
     assert "NEWSBOT — SOURCE COVERAGE" in response
     assert "Registered: 1 | Enabled: 1 | Verified: 1 (1 active)" in response
-    assert "Astronomy and Space 1" in response
+    assert "Astronomy & Space 1" in response
     assert "NASA — HEALTHY" in response
     assert "4 new articles; 2 duplicates rejected" in response
 

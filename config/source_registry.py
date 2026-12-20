@@ -3,15 +3,13 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
+from services.category_service import (
+    CANONICAL_CATEGORIES,
+    normalize_category,
+)
 from utils.url_utils import normalize_url
 
-SUPPORTED_CATEGORIES = {
-    "Artificial Intelligence",
-    "Technology",
-    "Automation",
-    "Astronomy and Space",
-    "Cybersecurity",
-}
+SUPPORTED_CATEGORIES = set(CANONICAL_CATEGORIES)
 SUPPORTED_SOURCE_TYPES = {
     "rss",
     "atom",
@@ -75,13 +73,20 @@ def normalize_source(source: dict) -> dict:
     supported_categories = source.get("supported_categories")
     if not isinstance(supported_categories, list):
         supported_categories = [category] if category else []
-    supported_categories = list(dict.fromkeys(supported_categories))
-    invalid_categories = set(supported_categories) - SUPPORTED_CATEGORIES
+    normalized_categories = [
+        normalize_category(category) for category in supported_categories
+    ]
+    invalid_categories = {
+        category
+        for category, normalized in zip(supported_categories, normalized_categories)
+        if normalized is None
+    }
     if invalid_categories:
         raise ValueError(
             "Unsupported source categories: "
             + ", ".join(sorted(invalid_categories))
         )
+    supported_categories = list(dict.fromkeys(normalized_categories))
     if source.get("enabled") and not supported_categories:
         raise ValueError("An enabled source must support at least one category")
 
@@ -116,7 +121,8 @@ def normalize_source(source: dict) -> dict:
         "source_url": source_url,
         "source_type": source_type,
         "supported_categories": supported_categories,
-        "category": category or (supported_categories[0] if supported_categories else None),
+        "category": normalize_category(category)
+        or (supported_categories[0] if supported_categories else None),
         "country": str(source.get("country") or "Unknown"),
         "region": str(source.get("region") or "Unknown"),
         "language": str(source.get("language") or "Unknown"),

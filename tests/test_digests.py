@@ -43,6 +43,45 @@ def test_weekly_digest_does_not_repeat_immediate_alerts():
     assert "Why it matters:" in text
 
 
+def test_digest_formatters_only_include_classified_digest_articles():
+    from reports.daily_digest_formatter import format_daily_digest
+    from reports.weekly_digest_formatter import format_weekly_digest
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    end = start + timedelta(days=7)
+    articles = [
+        {
+            "title": "Digest story",
+            "category": "Automation",
+            "importance": "LOW",
+            "notification_decision": "DIGEST",
+            "url": "https://example.com/digest",
+        },
+        {
+            "title": "Skipped story",
+            "category": "Automation",
+            "importance": "LOW",
+            "notification_decision": "SKIP",
+            "url": "https://example.com/skipped",
+        },
+        {
+            "title": "Immediate story",
+            "category": "Automation",
+            "importance": "HIGH",
+            "notification_decision": "IMMEDIATE",
+            "url": "https://example.com/immediate",
+        },
+    ]
+
+    daily = format_daily_digest(articles, start, end, filter_by_period=False)
+    weekly = format_weekly_digest(articles, start, end)
+
+    assert len(daily.articles) == 1
+    assert daily.articles[0]["title"] == "Digest story"
+    assert len(weekly.articles) == 1
+    assert weekly.articles[0]["title"] == "Digest story"
+
+
 def test_weekly_digest_formats_html_and_splits_without_duplicate_stories():
     from reports.weekly_digest_formatter import format_weekly_digest
 

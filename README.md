@@ -257,14 +257,14 @@ Example daily briefing layout:
 📅 Date: Friday, 18 December 2026
 🕘 Reporting period: 17 Dec 2026, 21:00 – 18 Dec 2026, 21:00 (Asia/Colombo)
 
-Your daily briefing on AI, Technology, Automation and Space.
+Your daily briefing on AI, Technology, Automation & Robotics, and Astronomy & Space.
 
 📊 TODAY'S OVERVIEW
 Total new articles: 4
 Artificial Intelligence: 1
 Technology: 1
-Automation: 1
-Astronomy and Space: 1
+Automation & Robotics: 1
+Astronomy & Space: 1
 
 🔥 TOP STORIES
 1. [Collected article headline]

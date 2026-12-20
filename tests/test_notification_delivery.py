@@ -1,3 +1,4 @@
+from datetime import timedelta
 from types import SimpleNamespace
 
 import main
@@ -479,6 +480,38 @@ def test_duplicate_is_rejected_before_article_extraction(monkeypatch):
     }
 
     assert main.process_article(article, Database(), object()) is False
+
+
+def test_stale_pending_article_is_persisted_without_expensive_extraction(monkeypatch):
+    class Database:
+        def __init__(self):
+            self.saved = []
+
+        def find_similar_articles(self, _article):
+            return []
+
+        def save_article(self, article):
+            self.saved.append(dict(article))
+            return None, True
+
+    def unexpected_extraction(_article):
+        raise AssertionError("Stale queue work must not trigger extraction")
+
+    monkeypatch.setattr(main, "_extract_if_needed", unexpected_extraction)
+    article = {
+        "article_id": "old-queue-item",
+        "url": "https://example.com/old",
+        "title": "Old robotics story",
+        "category": "Automation",
+        "published_at": utc_now() - timedelta(days=5),
+        "description": "A previously collected robotics development.",
+    }
+    database = Database()
+
+    assert main.process_article(article, database, object()) is False
+    assert len(database.saved) == 1
+    assert database.saved[0]["notification_decision"] == "SKIP"
+    assert database.saved[0]["notification_decision_reason"] == "article_stale"
 
 
 @pytest.mark.parametrize("decision", ["DIGEST", "SKIP"])
