@@ -854,11 +854,12 @@ def test_pending_notification_count_uses_same_eligibility_filter():
     assert service.get_pending_notification_count() == 7
     assert "$and" in notifications.query
     assert {"notification_type": "immediate"} in notifications.query["$and"]
-    assert {
+    pending_status_clause = {
         "delivery_status": {
             "$in": ["pending", "retry_pending", "failed"]
         }
-    } in notifications.query["$and"]
+    }
+    assert pending_status_clause in notifications.query["$and"][1]["$or"]
 
 
 def test_source_registration_upserts_metadata_without_touching_health_fields():
@@ -987,9 +988,86 @@ def test_notification_reservation_is_an_atomic_lease_claim():
         }
     }
     lease_until = service.notifications.claim_update["$set"]["lease_until"]
-    assert filters[1]["delivery_status"] == {"$in": ["sending", "processing"]}
-    assert filters[1]["lease_until"]["$lt"] + timedelta(seconds=600) == lease_until
+    expired_processing = filters[1]["$and"]
+    assert expired_processing[0]["delivery_status"] == {
+        "$in": ["sending", "processing"]
+    }
+    assert expired_processing[1]["$or"][0]["lease_until"]["$lte"] + timedelta(
+        seconds=600
+    ) == lease_until
+    assert {"lease_until": {"$exists": False}} in expired_processing[1]["$or"]
     assert service.notifications.claim_update["$inc"] == {"attempts": 1}
+
+
+def test_pending_notification_query_recovers_expired_processing_leases():
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    query = MongoDBService._pending_notification_query(now=now)
+
+    expired_processing = query["$and"][1]["$or"][1]["$and"]
+    assert expired_processing[0]["delivery_status"] == {
+        "$in": ["processing", "sending"]
+    }
+    assert {"lease_until": {"$lte": now}} in expired_processing[1]["$or"]
+    assert {"lease_until": {"$exists": False}} in expired_processing[1]["$or"]
+
+
+def test_immediate_notification_moves_from_created_to_pending_before_returning():
+    class Notifications:
+        def __init__(self):
+            self.document = None
+            self.states = []
+
+        def update_one(self, query, update, upsert=False):
+            if self.document is None and upsert:
+                self.document = dict(update["$setOnInsert"])
+            elif query.get("delivery_status") and (
+                self.document.get("delivery_status") != query["delivery_status"]
+            ):
+                return SimpleNamespace(acknowledged=True, matched_count=0)
+            self.document.update(update.get("$set", {}))
+            self.states.append(self.document["delivery_status"])
+            return SimpleNamespace(
+                acknowledged=True,
+                upserted_id="new" if upsert else None,
+                matched_count=0 if upsert else 1,
+            )
+
+        def find_one(self, _query):
+            return self.document
+
+    service = MongoDBService("", "test", client=Client())
+    notifications = Notifications()
+    service.notifications = notifications
+
+    notification, created = service.persist_immediate_notification({
+        "article_id": "article-created",
+        "category": "Technology",
+    })
+
+    assert created is True
+    assert notification["delivery_status"] == "pending"
+    assert notifications.states == ["created", "pending"]
+
+
+def test_exhausted_expired_notification_lease_becomes_terminal_failed():
+    class Notifications:
+        update = None
+
+        def update_many(self, query, update):
+            self.query = query
+            self.update = update
+            return SimpleNamespace(acknowledged=True)
+
+    service = MongoDBService("", "test", client=Client())
+    notifications = Notifications()
+    service.notifications = notifications
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+    service._fail_exhausted_notification_leases(now=now)
+
+    assert {"attempts": {"$gte": 5}} in notifications.query["$and"]
+    assert notifications.update["$set"]["delivery_status"] == "failed"
+    assert "lease_until" in notifications.update["$unset"]
 
 
 def test_notification_delivery_status_records_errors_without_conflicting_updates():
@@ -1012,6 +1090,10 @@ def test_notification_delivery_status_records_errors_without_conflicting_updates
         "immediate",
         "failed",
         error="TelegramError",
+    )
+    assert service.notifications.update["$set"]["delivery_status"] == "retry_pending"
+    assert service.notifications.update["$set"]["next_retry_at"] > datetime.now(
+        timezone.utc
     )
     assert service.notifications.update["$set"]["last_error"] == "TelegramError"
     assert "last_error" not in service.notifications.update["$unset"]

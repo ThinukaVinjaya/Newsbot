@@ -6,7 +6,7 @@ from services.deduplication_service import (
     title_similarity,
     url_fingerprint,
 )
-from utils.url_utils import normalize_url
+from utils.url_utils import article_id, normalize_url
 
 
 def test_normalize_url_drops_tracking_and_fragment():
@@ -44,6 +44,25 @@ def test_duplicate_matches_compact_persisted_url_fingerprint():
 def test_empty_or_short_content_does_not_produce_a_shared_duplicate_hash():
     assert content_hash({"title": "Different story", "content": ""}) is None
     assert content_hash({"content": "short"}) is None
+
+
+def test_queue_fingerprint_does_not_mark_its_own_article_as_duplicate():
+    url = "https://example.com/already-queued?utm_source=rss"
+    normalized = normalize_url(url)
+    article = {
+        "article_id": article_id(normalized),
+        "url": url,
+        "title": "A newly queued article",
+        "category": "Technology",
+    }
+    own_fingerprint = {
+        "_id": article["article_id"],
+        "url_hash": url_fingerprint(normalized),
+        "category": "Technology",
+        "title": article["title"],
+    }
+
+    assert find_duplicate(article, [own_fingerprint]) is None
 
 
 def test_identical_extracted_text_does_not_merge_unrelated_headlines():

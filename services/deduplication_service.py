@@ -38,6 +38,16 @@ def find_duplicate(article: dict, existing: list[dict], threshold: float = 0.88)
     digest = content_hash(article)
     for candidate in existing:
         if (
+            article.get("article_id")
+            and candidate.get("article_id") == article.get("article_id")
+        ):
+            continue
+        if (
+            article.get("article_id")
+            and candidate.get("_id") == article.get("article_id")
+        ):
+            continue
+        if (
             candidate.get("normalized_url") == normalized
             or candidate.get("url_hash") == url_hash
             or candidate.get("discovery_url_hash") == url_hash

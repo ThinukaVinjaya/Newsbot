@@ -1,6 +1,11 @@
+from types import SimpleNamespace
+
 import main
+import pytest
 from main import deliver_pending_notifications
 from services.importance_service import classify_notification
+from services.mongodb_service import MongoDBService
+from utils.date_utils import utc_now
 
 
 class FakeDB:
@@ -156,6 +161,361 @@ def test_eight_immediate_classifications_persist_eight_notifications(monkeypatch
         assert main.process_article(article, Database(), Gemini(), 48) is True
 
     assert len(persisted) == 8
+
+
+def test_six_persisted_notifications_are_claimed_sent_and_removed_from_pending():
+    class Cursor(list):
+        def sort(self, *_args, **_kwargs):
+            return self
+
+        def limit(self, limit):
+            return Cursor(self[:limit])
+
+    class NotificationStore:
+        def __init__(self):
+            self.documents = {}
+            self.last_query = None
+
+        def update_one(self, query, update, upsert=False):
+            key = (query["article_id"], query["notification_type"])
+            document = self.documents.get(key)
+            inserted = document is None and upsert
+            if inserted:
+                document = dict(update.get("$setOnInsert", {}))
+                self.documents[key] = document
+            if document is not None:
+                document.update(update.get("$set", {}))
+                return SimpleNamespace(
+                    acknowledged=True,
+                    upserted_id=key if inserted else None,
+                    matched_count=0 if inserted else 1,
+                )
+            return SimpleNamespace(acknowledged=True, upserted_id=None, matched_count=0)
+
+        def find_one(self, query, *_args):
+            for document in self.documents.values():
+                if all(document.get(key) == value for key, value in query.items()):
+                    return document
+            return None
+
+        def find(self, query):
+            self.last_query = query
+            now = utc_now()
+            return Cursor([
+                document
+                for document in self.documents.values()
+                if document.get("notification_type") == "immediate"
+                and document.get("delivery_status") in {"pending", "retry_pending", "failed"}
+                and int(document.get("attempts", 0)) < 5
+                and (
+                    not document.get("next_retry_at")
+                    or document["next_retry_at"] <= now
+                )
+            ])
+
+        def count_documents(self, _query):
+            return sum(
+                document.get("notification_type") == "immediate"
+                and document.get("delivery_status") in {
+                    "pending",
+                    "retry_pending",
+                    "failed",
+                }
+                and int(document.get("attempts", 0)) < 5
+                for document in self.documents.values()
+            )
+
+        def find_one_and_update(self, query, update, **_kwargs):
+            key = (query["article_id"], query["notification_type"])
+            document = self.documents.get(key)
+            if (
+                document is None
+                or document.get("delivery_status") not in {
+                    "pending",
+                    "retry_pending",
+                    "failed",
+                }
+                or int(document.get("attempts", 0)) >= 5
+            ):
+                return None
+            document.update(update["$set"])
+            for field, amount in update.get("$inc", {}).items():
+                document[field] = document.get(field, 0) + amount
+            return document
+
+    class ArticleStore:
+        def __init__(self):
+            self.documents = {}
+
+        def find(self, query, *_args):
+            article_ids = query["article_id"]["$in"]
+            return [
+                self.documents[article_id]
+                for article_id in article_ids
+                if article_id in self.documents
+            ]
+
+        def update_one(self, *_args, **_kwargs):
+            return SimpleNamespace(acknowledged=True, matched_count=1)
+
+    class Client:
+        def __init__(self):
+            self.database = {}
+
+        def __getitem__(self, _name):
+            return self.database
+
+    client = Client()
+    for collection_name in (
+        "articles",
+        "article_queue",
+        "notifications",
+        "security_alerts",
+        "digests",
+        "sources",
+        "bot_state",
+        "telegram_webhook_updates",
+        "dedup_fingerprints",
+    ):
+        client.database[collection_name] = object()
+
+    service = MongoDBService("", "test", client=client)
+    notifications = NotificationStore()
+    articles = ArticleStore()
+    service.notifications = notifications
+    service.articles = articles
+    service.set_state = lambda *_args: None
+    service.record_source_health = lambda *_args, **_kwargs: None
+    for index in range(6):
+        article = {
+            "article_id": f"article-{index}",
+            "category": "Technology",
+            "priority": "P3",
+            "priority_rank": 0,
+            "title": f"News {index}",
+        }
+        articles.documents[article["article_id"]] = article
+        notification, created = service.persist_immediate_notification(article)
+        assert notification is not None
+        assert created is True
+
+    existing, created = service.persist_immediate_notification(
+        articles.documents["article-0"]
+    )
+    assert existing is not None
+    assert created is False
+    assert len(notifications.documents) == 6
+
+    pending = service.get_pending_notifications(10)
+    assert len(pending) == 6
+    assert notifications.last_query["$and"][0] == {
+        "notification_type": "immediate"
+    }
+    assert notifications.last_query["$and"][1]["$or"][0]["delivery_status"]["$in"] == [
+        "pending",
+        "retry_pending",
+        "failed",
+    ]
+
+    class Telegram:
+        def __init__(self):
+            self.sent = []
+
+        def send_article(self, article):
+            self.sent.append(article["article_id"])
+            return [100 + len(self.sent)]
+
+    telegram = Telegram()
+    assert deliver_pending_notifications(service, telegram) == 6
+    assert len(telegram.sent) == 6
+    assert notifications.documents[("article-0", "immediate")][
+        "delivery_status"
+    ] == "sent"
+    assert notifications.documents[("article-0", "immediate")][
+        "telegram_message_ids"
+    ] == [101]
+    assert all(
+        notification["delivery_status"] == "sent"
+        for notification in notifications.documents.values()
+    )
+
+
+def test_reclaimed_analyzed_queue_article_reuses_its_own_stored_record():
+    existing = {
+        "article_id": "stored-article",
+        "category": "Astronomy & Space",
+        "analysis_status": "analyzed",
+        "notification_decision": "IMMEDIATE",
+        "english_summary": "A verified astronomy finding.",
+        "sinhala_summary": "තහවුරු කළ තාරකා විද්‍යාත්මක සොයාගැනීමක්.",
+    }
+
+    class Database:
+        persisted = []
+
+        def get_article_by_id(self, _article_id):
+            return existing
+
+        def persist_immediate_notification(self, article):
+            record = {
+                "notification_id": f"immediate:{article['article_id']}",
+                "delivery_status": "pending",
+            }
+            self.persisted.append(record)
+            return record, True
+
+    class Gemini:
+        def analyze(self, *_args):
+            raise AssertionError("Stored analysis must be reused")
+
+    article = {"article_id": "stored-article"}
+    database = Database()
+
+    assert main.process_article(article, database, Gemini()) is True
+    assert article["notification_persisted"] is True
+    assert database.persisted == [{
+        "notification_id": "immediate:stored-article",
+        "delivery_status": "pending",
+    }]
+
+
+def test_duplicate_is_rejected_before_article_extraction(monkeypatch):
+    class Database:
+        def find_similar_articles(self, _article):
+            return [{
+                "article_id": "earlier-article",
+                "normalized_url": "https://example.com/repeated",
+                "category": "Technology",
+                "title": "Repeated technology story",
+            }]
+
+    def unexpected_extraction(_article):
+        raise AssertionError("Duplicate articles must be rejected before extraction")
+
+    monkeypatch.setattr(main, "_extract_if_needed", unexpected_extraction)
+    article = {
+        "url": "https://example.com/repeated?utm_source=feed",
+        "title": "Repeated technology story",
+        "category": "Technology",
+    }
+
+    assert main.process_article(article, Database(), object()) is False
+
+
+@pytest.mark.parametrize("decision", ["DIGEST", "SKIP"])
+def test_non_immediate_classifications_do_not_persist_immediate_notifications(
+    monkeypatch,
+    decision,
+):
+    class Database:
+        def find_similar_articles(self, _article):
+            return []
+
+        def save_article(self, article):
+            saved = dict(article)
+            saved["article_id"] = "non-immediate"
+            return saved, True
+
+        def persist_immediate_notification(self, _article):
+            raise AssertionError("Only IMMEDIATE classifications create notifications")
+
+        def set_state(self, *_args):
+            pass
+
+    class Gemini:
+        def analyze(self, *_args):
+            return {
+                "importance": "MEDIUM",
+                "english_summary": "A verified technology update.",
+                "sinhala_summary": "තහවුරු කළ තාක්ෂණික යාවත්කාලීනයක්.",
+                "why_it_matters_en": "It may affect users.",
+                "why_it_matters_si": "එය පරිශීලකයින්ට බලපායි.",
+            }
+
+    monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
+    monkeypatch.setattr(
+        main,
+        "classify_notification",
+        lambda *_args: {
+            "decision": decision,
+            "reason": "test decision",
+            "priority": "P3",
+            "priority_rank": 0,
+        },
+    )
+    article = {
+        "title": "A documented technology update",
+        "description": "Detailed release notes describe a new software platform.",
+        "content": (
+            "Detailed source information explains the new software platform and "
+            "its documented capabilities for current users."
+        ),
+        "category": "Technology",
+        "source_tier": 1,
+        "source_type": "rss",
+        "content_status": "full",
+        "published_at": utc_now(),
+        "url": "https://example.com/non-immediate",
+    }
+
+    assert main.process_article(article, Database(), Gemini()) is True
+    assert article["notification_decision"] == decision
+
+
+def test_immediate_notification_persistence_errors_are_not_silenced(monkeypatch):
+    class Database:
+        def find_similar_articles(self, _article):
+            return []
+
+        def save_article(self, article):
+            saved = dict(article)
+            saved["article_id"] = "persist-failure"
+            return saved, True
+
+        def persist_immediate_notification(self, _article):
+            raise RuntimeError("notification database write failed")
+
+        def set_state(self, *_args):
+            pass
+
+    class Gemini:
+        def analyze(self, *_args):
+            return {
+                "importance": "MEDIUM",
+                "english_summary": "A verified technology update.",
+                "sinhala_summary": "තහවුරු කළ තාක්ෂණික යාවත්කාලීනයක්.",
+                "why_it_matters_en": "It may affect users.",
+                "why_it_matters_si": "එය පරිශීලකයින්ට බලපායි.",
+            }
+
+    monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
+    monkeypatch.setattr(
+        main,
+        "classify_notification",
+        lambda *_args: {
+            "decision": "IMMEDIATE",
+            "reason": "test immediate",
+            "priority": "P3",
+            "priority_rank": 0,
+        },
+    )
+    article = {
+        "title": "A documented technology update",
+        "description": "Detailed release notes describe a new software platform.",
+        "content": (
+            "Detailed source information explains the new software platform and "
+            "its documented capabilities for current users."
+        ),
+        "category": "Technology",
+        "source_tier": 1,
+        "source_type": "rss",
+        "content_status": "full",
+        "published_at": utc_now(),
+        "url": "https://example.com/notification-write-failure",
+    }
+
+    with pytest.raises(RuntimeError, match="notification database write failed"):
+        main.process_article(article, Database(), Gemini())
 
 
 def test_process_article_queues_eligible_category_major_news(monkeypatch):

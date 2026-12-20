@@ -30,7 +30,7 @@ from config.settings import Settings
 from reports.digests import digest_period
 from reports.daily_digest_formatter import format_daily_digest
 from reports.weekly_digest_formatter import format_weekly_digest
-from services.deduplication_service import find_duplicate
+from services.deduplication_service import find_duplicate, url_fingerprint
 from services.gemini_service import GeminiService
 from services.importance_service import (
     classify_notification,
@@ -683,14 +683,16 @@ def collect_news(
     config: dict,
     settings: Settings,
     db: MongoDBService,
+    execution_id: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Collect, validate, deduplicate, select, and persist general candidates."""
     collect_started = time.perf_counter()
     selected: list[dict] = []
     selected_by_url: dict[str, dict] = {}
     LOG.info(
-        "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_STARTED "
-        "input_count=0 output_count=0 rejected_count=0"
+        "[GENERAL_STAGE] execution_id=%s stage=RSS_COLLECTION_STARTED "
+        "input_count=0 output_count=0 rejected_count=0",
+        execution_id or "unknown",
     )
 
     configured_sources = config.get("sources", [])
@@ -718,15 +720,17 @@ def collect_news(
         articles, health = collect_all(sources)
     except Exception as exc:
         LOG.exception(
-            "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_FAILED "
+            "[GENERAL_STAGE] execution_id=%s stage=RSS_COLLECTION_FAILED "
             "duration_seconds=%.2f error=%s",
+            execution_id or "unknown",
             time.perf_counter() - collect_started,
             type(exc).__name__,
         )
         articles, health = [], []
     LOG.info(
-        "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_COMPLETED "
+        "[GENERAL_STAGE] execution_id=%s stage=RSS_COLLECTION_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        execution_id or "unknown",
         time.perf_counter() - collect_started,
         len(sources),
         len(articles),
@@ -930,8 +934,9 @@ def collect_news(
             continue
         unique.setdefault(normalized, article)
     LOG.info(
-        "[GENERAL_STAGE] execution_id=collect_news stage=ARTICLE_NORMALIZATION_COMPLETED "
+        "[GENERAL_STAGE] execution_id=%s stage=ARTICLE_NORMALIZATION_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        execution_id or "unknown",
         time.perf_counter() - normalized_started,
         len(articles),
         len(unique),
@@ -963,8 +968,9 @@ def collect_news(
         settings.max_articles_per_run,
     )
     LOG.info(
-        "[GENERAL_STAGE] execution_id=collect_news stage=CATEGORY_SELECTION_COMPLETED "
+        "[GENERAL_STAGE] execution_id=%s stage=CATEGORY_SELECTION_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        execution_id or "unknown",
         time.perf_counter() - dedup_started,
         len(unseen),
         len(selected),
@@ -991,8 +997,9 @@ def collect_news(
     persistence_started = time.perf_counter()
     queue_result = db.enqueue_articles(list(qualified_by_url.values()))
     LOG.info(
-        "[GENERAL_STAGE] execution_id=collect_news stage=MONGODB_PERSISTENCE_COMPLETED "
+        "[GENERAL_STAGE] execution_id=%s stage=MONGODB_PERSISTENCE_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        execution_id or "unknown",
         time.perf_counter() - persistence_started,
         len(qualified_by_url),
         queue_result.get("enqueued", 0),
@@ -1074,7 +1081,97 @@ def process_article(
     db: MongoDBService,
     gemini: GeminiService,
     max_age_hours: int = 48,
+    execution_id: str | None = None,
 ) -> bool:
+
+    queued_article = article
+    existing_reader = getattr(db, "get_article_by_id", None)
+    existing = (
+        existing_reader(str(article["article_id"]))
+        if existing_reader and article.get("article_id")
+        else None
+    )
+    if (
+        existing
+        and existing.get("analysis_status") == "analyzed"
+        and existing.get("english_summary")
+        and existing.get("sinhala_summary")
+    ):
+        article.update(existing)
+        if article.get("notification_decision") == "IMMEDIATE":
+            notification_writer = getattr(
+                db,
+                "persist_immediate_notification",
+                None,
+            )
+            if notification_writer is None:
+                raise RuntimeError(
+                    "Notification repository does not support immediate persistence"
+                )
+            notification, created = notification_writer(article)
+            if notification is None:
+                raise RuntimeError(
+                    "Immediate notification persistence failed for existing article"
+                )
+            article["notification_id"] = notification.get(
+                "notification_id",
+                f"immediate:{article.get('article_id')}",
+            )
+            article["notification_persisted"] = True
+            article["notification_created"] = created
+            LOG.info(
+                "[NOTIFICATION] Recovered persisted analysis execution_id=%s "
+                "article_id=%s notification_id=%s category=%s created=%s",
+                execution_id or "unknown",
+                article.get("article_id"),
+                article["notification_id"],
+                _metric_category(article.get("category")),
+                created,
+            )
+        LOG.info(
+            "[ARTICLE] Reused persisted analysis execution_id=%s article_id=%s "
+            "category=%s decision=%s",
+            execution_id or "unknown",
+            article.get("article_id"),
+            _metric_category(article.get("category")),
+            article.get("notification_decision"),
+        )
+        return True
+
+    similar = db.find_similar_articles(article)
+    duplicate = find_duplicate(article, similar)
+    if duplicate:
+        duplicate_url = duplicate.get("normalized_url")
+        reason = "same_category_title_similarity"
+        try:
+            same_url = duplicate_url == normalize_url(str(article.get("url") or ""))
+            same_fingerprint = duplicate.get("url_hash") == url_fingerprint(
+                str(article.get("url") or "")
+            )
+            discovery_url = article.get("discovery_url") or article.get("url")
+            same_discovery = duplicate.get("discovery_url_hash") == url_fingerprint(
+                str(discovery_url or "")
+            )
+        except ValueError:
+            same_url = False
+            same_fingerprint = False
+            same_discovery = False
+        if same_url:
+            reason = "normalized_url"
+        elif same_fingerprint:
+            reason = "url_fingerprint"
+        elif same_discovery:
+            reason = "discovery_url_fingerprint"
+        LOG.info(
+            "[DUPLICATE] Rejected execution_id=%s article_id=%s "
+            "matched_article_id=%s reason=%s category=%s",
+            execution_id or "unknown",
+            article.get("article_id"),
+            duplicate.get("article_id") or duplicate.get("_id") or "unknown",
+            reason,
+            _metric_category(article.get("category")),
+        )
+        return False
 
     article = _extract_if_needed(article)
 
@@ -1137,38 +1234,13 @@ def process_article(
 
         article.pop("_extraction_attempted", None)
 
-        db.save_article(article)
+        _, inserted = db.save_article(article)
+        article["article_persisted"] = bool(inserted)
+        queued_article["article_persisted"] = bool(inserted)
 
         LOG.info(
             "Saved article with insufficient content: %s",
             article.get("title", "untitled"),
-        )
-
-        return False
-
-    similar = db.find_similar_articles(article)
-
-    duplicate = find_duplicate(
-        article,
-        similar,
-    )
-
-    if duplicate:
-
-        record_fingerprint = getattr(
-            db,
-            "record_article_fingerprint",
-            None,
-        )
-        if record_fingerprint:
-            record_fingerprint(
-                article,
-                refresh_expiry=True,
-            )
-
-        LOG.info(
-            "Skipping duplicate story: %s",
-            article.get("title", ""),
         )
 
         return False
@@ -1197,7 +1269,9 @@ def process_article(
 
         article.pop("_extraction_attempted", None)
 
-        db.save_article(article)
+        _, inserted = db.save_article(article)
+        article["article_persisted"] = bool(inserted)
+        queued_article["article_persisted"] = bool(inserted)
 
         LOG.info(
             "Skipping Gemini and immediate delivery for %s article: %s",
@@ -1294,38 +1368,89 @@ def process_article(
 
     if not inserted:
         LOG.info(
-            "Article already exists in MongoDB: %s",
-            article.get("title", "untitled"),
+            "[ARTICLE] Updating existing record execution_id=%s article_id=%s",
+            execution_id or "unknown",
+            saved_article.get("article_id"),
         )
+        updater = getattr(db, "update_article_analysis", None)
+        if updater is None:
+            raise RuntimeError("Article repository cannot update an existing analysis")
+        update_fields = {
+            key: value
+            for key, value in article.items()
+            if key not in {
+                "_id",
+                "article_id",
+                "normalized_url",
+                "discovery_url",
+                "created_at",
+                "discovered_at",
+            }
+            and not key.startswith("_")
+        }
+        if not updater(str(saved_article["article_id"]), update_fields):
+            raise RuntimeError(
+                f"Existing article update was not acknowledged: {saved_article['article_id']}"
+            )
+        saved_article.update(update_fields)
+    article["article_persisted"] = True
+    queued_article["article_persisted"] = True
+    saved_article["article_persisted"] = True
+    LOG.info(
+        "[ARTICLE] Persisted execution_id=%s article_id=%s category=%s "
+        "inserted=%s updated=%s",
+        execution_id or "unknown",
+        saved_article.get("article_id"),
+        _metric_category(saved_article.get("category")),
+        inserted,
+        not inserted,
+    )
     if decision == "IMMEDIATE":
+        LOG.info(
+            "[NOTIFICATION] Classification completed execution_id=%s "
+            "article_id=%s category=%s decision=IMMEDIATE",
+            execution_id or "unknown",
+            saved_article.get("article_id"),
+            _metric_category(saved_article.get("category")),
+        )
         persist_notification = getattr(db, "persist_immediate_notification", None)
         if persist_notification is None:
             raise RuntimeError("Notification repository does not support immediate persistence")
         LOG.info(
-            "[NOTIFICATION] Document creation started article_id=%s category=%s",
+            "[NOTIFICATION] Document creation started execution_id=%s "
+            "article_id=%s category=%s",
+            execution_id or "unknown",
             saved_article.get("article_id"),
             _metric_category(saved_article.get("category")),
         )
         notification, notification_inserted = persist_notification(saved_article)
         if notification is None:
             raise RuntimeError("Immediate notification persistence failed")
-        LOG.info(
-            "[NOTIFICATION] Classification completed article_id=%s category=%s "
-            "decision=IMMEDIATE",
-            saved_article.get("article_id"),
-            _metric_category(saved_article.get("category")),
+        article["notification_id"] = notification.get(
+            "notification_id",
+            f"immediate:{saved_article.get('article_id')}",
         )
+        article["notification_persisted"] = True
+        article["notification_created"] = notification_inserted
         LOG.info(
-            "[NOTIFICATION] Document persisted article_id=%s "
+            "[NOTIFICATION] Document persisted execution_id=%s article_id=%s "
             "notification_id=%s category=%s inserted=%s",
+            execution_id or "unknown",
             saved_article.get("article_id"),
             notification.get("notification_id"),
             notification.get("category"),
             notification_inserted,
         )
-
-    if not inserted:
-        return False
+    elif decision != "IMMEDIATE":
+        LOG.info(
+            "[NOTIFICATION] Classification completed execution_id=%s "
+            "article_id=%s category=%s decision=%s reason=%s",
+            execution_id or "unknown",
+            saved_article.get("article_id"),
+            _metric_category(saved_article.get("category")),
+            decision,
+            classification["reason"],
+        )
 
     db.set_state(
         "last_gemini_success",
@@ -1351,25 +1476,30 @@ def deliver_pending_notifications(
     db: MongoDBService,
     telegram: TelegramService,
     limit: int = 40,
+    execution_id: str | None = None,
 ) -> int:
 
     delivered = 0
     failed = 0
     attempts = 0
+    claimed = 0
     retried = 0
     messages_sent = 0
+    state_update_failures = 0
     by_category: dict[str, dict[str, int]] = {}
 
     pending = db.get_pending_notifications(limit)
 
     LOG.info(
-        "[TELEGRAM] Found %d pending immediate notifications",
+        "[NOTIFICATION] Pending query matched execution_id=%s count=%d",
+        execution_id or "unknown",
         len(pending),
     )
     for article in pending:
         LOG.info(
-            "[NOTIFICATION] Pending query matched article_id=%s "
+            "[NOTIFICATION] Pending query matched execution_id=%s article_id=%s "
             "notification_id=%s category=%s",
+            execution_id or "unknown",
             article.get("article_id"),
             f"immediate:{article.get('article_id')}",
             _metric_category(article.get("category")),
@@ -1402,13 +1532,15 @@ def deliver_pending_notifications(
 
             continue
         LOG.info(
-            "[NOTIFICATION] Atomic claim successful article_id=%s "
+            "[NOTIFICATION] Atomic claim successful execution_id=%s article_id=%s "
             "notification_id=%s category=%s",
+            execution_id or "unknown",
             article_id_value,
             f"immediate:{article_id_value}",
             category,
         )
 
+        claimed += 1
         attempts += 1
         category_metrics["attempted"] += 1
         if previous_attempts:
@@ -1416,35 +1548,90 @@ def deliver_pending_notifications(
 
         try:
             LOG.info(
-                "[NOTIFICATION] Telegram send started article_id=%s "
+                "[NOTIFICATION] Telegram send started execution_id=%s article_id=%s "
                 "notification_id=%s category=%s",
+                execution_id or "unknown",
                 article_id_value,
                 f"immediate:{article_id_value}",
                 category,
             )
             message_ids = telegram.send_article(article)
+            LOG.info(
+                "[NOTIFICATION] Telegram send confirmed execution_id=%s article_id=%s "
+                "notification_id=%s category=%s message_ids=%s",
+                execution_id or "unknown",
+                article_id_value,
+                f"immediate:{article_id_value}",
+                category,
+                message_ids,
+            )
+        except Exception as exc:
+            failed += 1
+            category_metrics["failed"] += 1
+            try:
+                db.update_notification(
+                    article_id_value,
+                    "immediate",
+                    "failed",
+                    error=type(exc).__name__,
+                )
+            except Exception:
+                LOG.exception(
+                    "[NOTIFICATION] Failed to persist retry state execution_id=%s "
+                    "article_id=%s notification_id=%s",
+                    execution_id or "unknown",
+                    article_id_value,
+                    f"immediate:{article_id_value}",
+                )
+            _record_health(
+                db,
+                "telegram",
+                "Telegram",
+                False,
+                error=type(exc).__name__,
+            )
+            LOG.error(
+                "[TELEGRAM] Delivery failed execution_id=%s article_id=%s error=%s",
+                execution_id or "unknown",
+                article_id_value,
+                type(exc).__name__,
+            )
+            continue
 
+        try:
             db.update_notification(
                 article_id_value,
                 "immediate",
                 "sent",
                 message_ids,
             )
-            LOG.info(
-                "[NOTIFICATION] Telegram send confirmed article_id=%s "
-                "notification_id=%s category=%s message_ids=%s",
+        except Exception:
+            state_update_failures += 1
+            failed += 1
+            category_metrics["failed"] += 1
+            LOG.exception(
+                "[NOTIFICATION] Telegram confirmed but SENT persistence failed "
+                "execution_id=%s article_id=%s notification_id=%s; lease retained",
+                execution_id or "unknown",
                 article_id_value,
                 f"immediate:{article_id_value}",
-                category,
-                message_ids,
             )
+            continue
+
+        try:
             LOG.info(
-                "[NOTIFICATION] Marked SENT article_id=%s "
+                "[NOTIFICATION] Marked SENT execution_id=%s article_id=%s "
                 "notification_id=%s category=%s",
+                execution_id or "unknown",
                 article_id_value,
                 f"immediate:{article_id_value}",
                 category,
             )
+
+            delivered += 1
+            messages_sent += len(message_ids)
+            category_metrics["sent"] += 1
+            category_metrics["messages_sent"] += len(message_ids)
 
             _record_health(
                 db,
@@ -1460,57 +1647,37 @@ def deliver_pending_notifications(
                 utc_now(),
             )
 
-            delivered += 1
-            messages_sent += len(message_ids)
-            category_metrics["sent"] += 1
-            category_metrics["messages_sent"] += len(message_ids)
-
             LOG.info(
                 "[TELEGRAM] Successfully sent %s alert: %s",
                 article.get("importance", "UNKNOWN"),
                 article.get("title", "untitled")[:100],
             )
-
-        except Exception as exc:
-
-            failed += 1
-
-            db.update_notification(
+        except Exception:
+            LOG.exception(
+                "[NOTIFICATION] Post-send bookkeeping failed execution_id=%s "
+                "article_id=%s",
+                execution_id or "unknown",
                 article_id_value,
-                "immediate",
-                "failed",
-                error=type(exc).__name__,
-            )
-            category_metrics["failed"] += 1
-
-            _record_health(
-                db,
-                "telegram",
-                "Telegram",
-                False,
-                error=type(exc).__name__,
-            )
-
-            LOG.error(
-                "[TELEGRAM] Delivery failed for %s (%s)",
-                article.get("title", "untitled"),
-                type(exc).__name__,
             )
 
     LOG.info(
-        "[TELEGRAM] Article delivery summary: attempted=%d sent=%d "
-        "messages_sent=%d failed=%d retried=%d categories=%s",
+        "[TELEGRAM] Article delivery summary: claimed=%d attempted=%d sent=%d "
+        "messages_sent=%d failed=%d retried=%d state_update_failures=%d categories=%s",
+        claimed,
         attempts,
         delivered,
         messages_sent,
         failed,
         retried,
+        state_update_failures,
         by_category,
     )
 
     db.set_state("last_notification_delivery_sent", delivered)
     db.set_state("last_notification_delivery_failed", failed)
     db.set_state("last_notification_delivery_attempts", attempts)
+    db.set_state("last_notification_delivery_claimed", claimed)
+    db.set_state("last_notification_delivery_state_update_failures", state_update_failures)
     db.set_state("last_notification_delivery_retried", retried)
     db.set_state("last_notification_delivery_messages_sent", messages_sent)
     db.set_state("last_notification_delivery_by_category", by_category)
@@ -1550,12 +1717,14 @@ def run_general_news_pipeline(
     settings: Settings,
     db: MongoDBService,
     telegram: TelegramService,
+    execution_id: str | None = None,
 ) -> dict:
     """Bounded general-news pipeline with an independent error boundary."""
     pipeline_started = time.perf_counter()
     LOG.info(
-        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
-        "stage=GENERAL_PIPELINE_STARTED"
+        "[GENERAL_STAGE] execution_id=%s "
+        "stage=GENERAL_PIPELINE_STARTED",
+        execution_id or "unknown",
     )
     gemini = GeminiService(
         settings.gemini_api_key,
@@ -1567,11 +1736,20 @@ def run_general_news_pipeline(
     )
 
     try:
-        new_candidates, health = collect_news(config, settings, db)
+        new_candidates, health = collect_news(
+            config,
+            settings,
+            db,
+            execution_id=execution_id,
+        )
+        candidates_persisted_to_queue = int(
+            db.get_state("last_collection_articles_enqueued", 0)
+        )
         LOG.info(
-            "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+            "[GENERAL_STAGE] execution_id=%s "
             "stage=SOURCE_VALIDATION_COMPLETED duration_seconds=%.2f "
             "input_count=%d output_count=%d rejected_count=%d",
+            execution_id or "unknown",
             time.perf_counter() - pipeline_started,
             len(health),
             sum(1 for item in health if item.get("ok") is True),
@@ -1579,8 +1757,9 @@ def run_general_news_pipeline(
         )
     except Exception as exc:
         LOG.exception(
-            "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+            "[GENERAL_STAGE] execution_id=%s "
             "stage=GENERAL_PIPELINE_FAILED duration_seconds=%.2f error=%s",
+            execution_id or "unknown",
             time.perf_counter() - pipeline_started,
             type(exc).__name__,
         )
@@ -1596,6 +1775,12 @@ def run_general_news_pipeline(
             "stale_rejected": 0,
             "classification_counts": {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0},
             "classification_by_category": {},
+            "candidates_persisted_to_queue": 0,
+            "articles_claimed": 0,
+            "articles_persisted": 0,
+            "articles_processing_attempted": 0,
+            "articles_processing_succeeded": 0,
+            "articles_processing_failed": 0,
             "delivered": 0,
         }
     circuit_checker = getattr(db, "is_gemini_circuit_open", None)
@@ -1607,8 +1792,9 @@ def run_general_news_pipeline(
     except (TypeError, ValueError):
         category_start = 0
     LOG.info(
-        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+        "[GENERAL_STAGE] execution_id=%s "
         "stage=QUEUE_PROCESSING_STARTED category_start=%s",
+        execution_id or "unknown",
         QUEUE_CATEGORY_ORDER[category_start]
         if category_start < len(QUEUE_CATEGORY_ORDER)
         else "unknown",
@@ -1674,17 +1860,12 @@ def run_general_news_pipeline(
         for item in queue_items
     ]
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(collected)))) as executor:
-        collected = [
-            future.result()
-            for future in (
-                executor.submit(_extract_if_needed, article)
-                for article in collected
-            )
-        ]
-
     successful = 0
     stale_rejected = 0
+    articles_persisted = 0
+    notification_documents_created = 0
+    notification_documents_persisted = 0
+    notification_persistence_failed = 0
     classification_counts = {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0}
     classification_by_category: dict[str, dict[str, int]] = {}
 
@@ -1706,6 +1887,7 @@ def run_general_news_pipeline(
                 db,
                 gemini,
                 settings.max_article_age_hours,
+                execution_id=execution_id,
             )
         except Exception as exc:
             return article, False, type(exc).__name__
@@ -1730,6 +1912,9 @@ def run_general_news_pipeline(
                         "processing_attempted": 0,
                         "processing_succeeded": 0,
                         "processing_failed": 0,
+                        "notifications_created": 0,
+                        "notifications_persisted": 0,
+                        "notification_persistence_failed": 0,
                         "IMMEDIATE": 0,
                         "DIGEST": 0,
                         "SKIP": 0,
@@ -1744,6 +1929,19 @@ def run_general_news_pipeline(
                     error = type(exc).__name__
                 if error:
                     category_counts["processing_failed"] += 1
+                    articles_persisted += int(
+                        bool(processed_article.get("article_persisted"))
+                    )
+                    decision = processed_article.get("notification_decision")
+                    if decision in classification_counts:
+                        classification_counts[decision] += 1
+                        category_counts[decision] += 1
+                    if (
+                        article.get("notification_decision") == "IMMEDIATE"
+                        and not article.get("notification_persisted")
+                    ):
+                        notification_persistence_failed += 1
+                        category_counts["notification_persistence_failed"] += 1
                     db.finish_queued_article(
                         article_id_value,
                         succeeded=False,
@@ -1752,11 +1950,20 @@ def run_general_news_pipeline(
                     )
                     continue
                 successful += int(processed)
+                articles_persisted += int(
+                    bool(processed_article.get("article_persisted"))
+                )
                 category_counts["processing_succeeded"] += int(processed)
                 decision = processed_article.get("notification_decision")
                 if decision in classification_counts:
                     classification_counts[decision] += 1
                     category_counts[decision] += 1
+                if processed_article.get("notification_created"):
+                    notification_documents_created += 1
+                    category_counts["notifications_created"] += 1
+                if processed_article.get("notification_persisted"):
+                    notification_documents_persisted += 1
+                    category_counts["notifications_persisted"] += 1
                 stale_rejected += int(
                     processed_article.get("freshness_status")
                     in {"stale", "undated", "future_dated"}
@@ -1781,25 +1988,44 @@ def run_general_news_pipeline(
         "last_notification_classification_by_category",
         classification_by_category,
     )
-    delivered = deliver_pending_notifications(
-        db,
-        telegram,
-        max(40, settings.max_articles_per_run),
-    )
+    pending_reader = getattr(db, "get_pending_notification_count", None)
+    pending_notifications = pending_reader() if pending_reader else 0
     LOG.info(
-        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
-        "stage=GENERAL_PIPELINE_COMPLETED duration_seconds=%.2f "
-        "input_count=%d output_count=%d rejected_count=%d "
-        "classified=%s telegram_sent=%d",
+        "[GENERAL_STAGE] execution_id=%s "
+        "stage=GENERAL_PROCESSING_COMPLETED duration_seconds=%.2f "
+        "articles_claimed=%d articles_processed=%d "
+        "classified=%s notifications_created=%d "
+        "notifications_persisted=%d persistence_failures=%d "
+        "notifications_pending=%d candidates_persisted_to_queue=%d "
+        "articles_persisted=%d",
+        execution_id or "unknown",
         time.perf_counter() - pipeline_started,
         len(queue_items),
         successful,
-        stale_rejected,
         classification_counts,
-        delivered,
+        notification_documents_created,
+        notification_documents_persisted,
+        notification_persistence_failed,
+        pending_notifications,
+        candidates_persisted_to_queue,
+        articles_persisted,
+    )
+    has_processing_failures = any(
+        values.get("processing_failed", 0)
+        for values in classification_by_category.values()
+    )
+    terminal_status = (
+        "partial_failure"
+        if notification_persistence_failed or has_processing_failures
+        else "success"
     )
     return {
-        "status": "success",
+        "status": terminal_status,
+        "failure_reason": (
+            "notification_or_article_processing_failed"
+            if terminal_status != "success"
+            else None
+        ),
         "new_candidates": new_candidates,
         "health": health,
         "collected": collected,
@@ -1807,7 +2033,19 @@ def run_general_news_pipeline(
         "stale_rejected": stale_rejected,
         "classification_counts": classification_counts,
         "classification_by_category": classification_by_category,
-        "delivered": delivered,
+        "notification_documents_created": notification_documents_created,
+        "notification_documents_persisted": notification_documents_persisted,
+        "notification_persistence_failed": notification_persistence_failed,
+        "notifications_pending": pending_notifications,
+        "candidates_persisted_to_queue": candidates_persisted_to_queue,
+        "articles_claimed": len(queue_items),
+        "articles_persisted": articles_persisted,
+        "articles_processing_attempted": len(collected),
+        "articles_processing_succeeded": successful,
+        "articles_processing_failed": sum(
+            values.get("processing_failed", 0)
+            for values in classification_by_category.values()
+        ),
     }
 
 
@@ -1891,6 +2129,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 settings,
                 db,
                 telegram,
+                execution_id,
             )
             if (
                 getattr(settings, "general_news_parallel_enabled", True)
@@ -1902,6 +2141,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         stage_started = time.perf_counter()
 
         general_error = None
+        general_result = {"status": "failed"}
         try:
             general_result = (
                 general_future.result(timeout=240)
@@ -1914,10 +2154,19 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             )
             new_candidates = general_result["new_candidates"]
             health = general_result["health"]
-            general_pipeline_completed = (
-                general_result.get("status") == "success"
-            )
-            if not general_pipeline_completed:
+            general_pipeline_completed = general_result.get("status") in {
+                "success",
+                "partial_failure",
+                "disabled",
+            }
+            if general_result.get("status") == "partial_failure":
+                general_error = RuntimeError(
+                    str(
+                        general_result.get("failure_reason")
+                        or "general_pipeline_partial_failure"
+                    )
+                )
+            elif not general_pipeline_completed:
                 general_error = RuntimeError(
                     str(general_result.get("failure_reason") or "general_pipeline_failed")
                 )
@@ -1954,6 +2203,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
 
         security_error = None
+        raise_after_general_dispatch = False
         try:
             security_metrics = (
                 security_future.result(timeout=240)["metrics"]
@@ -1978,8 +2228,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                     "[MONITOR] Security pipeline timed out; cancellation requested "
                     "and lock held until worker completion"
                 )
-            if general_error is not None:
-                raise
+            raise_after_general_dispatch = general_error is not None
             security_metrics = {
                 "security_sources_attempted": 0,
                 "security_sources_failed": 1,
@@ -2013,7 +2262,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "green_alerts_delivered": 0,
             }
         LOG.info(
-            "[GENERAL] Pipeline completed"
+            "[GENERAL] Processing stage completed"
             if general_pipeline_completed
             else "[GENERAL] Pipeline terminal state: failed"
         )
@@ -2029,6 +2278,29 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             successful = int(general_result["successful"])
             collected = list(general_result["collected"])
             stale_rejected = int(general_result["stale_rejected"])
+            notification_documents_created = int(
+                general_result.get("notification_documents_created", 0)
+            )
+            notification_documents_persisted = int(
+                general_result.get("notification_documents_persisted", 0)
+            )
+            notification_persistence_failed = int(
+                general_result.get("notification_persistence_failed", 0)
+            )
+            candidates_persisted_to_queue = int(
+                general_result.get("candidates_persisted_to_queue", 0)
+            )
+            articles_claimed = int(general_result.get("articles_claimed", 0))
+            articles_persisted = int(general_result.get("articles_persisted", 0))
+            articles_processing_attempted = int(
+                general_result.get("articles_processing_attempted", 0)
+            )
+            articles_processing_succeeded = int(
+                general_result.get("articles_processing_succeeded", 0)
+            )
+            articles_processing_failed = int(
+                general_result.get("articles_processing_failed", 0)
+            )
             classification_counts = dict(
                 general_result["classification_counts"]
             )
@@ -2040,6 +2312,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             successful = 0
             collected = []
             stale_rejected = 0
+            notification_documents_created = 0
+            notification_documents_persisted = 0
+            notification_persistence_failed = 0
+            candidates_persisted_to_queue = 0
+            articles_claimed = 0
+            articles_persisted = 0
+            articles_processing_attempted = 0
+            articles_processing_succeeded = 0
+            articles_processing_failed = 0
             classification_counts = {
                 "IMMEDIATE": 0,
                 "DIGEST": 0,
@@ -2050,15 +2331,37 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         stage_started = time.perf_counter()
 
-        delivered = (
-            general_result["delivered"]
-            if general_pipeline_completed
-            else deliver_pending_notifications(
-                db,
-                telegram,
-                max(40, settings.max_articles_per_run),
-            )
+        LOG.info(
+            "[MONITOR] General notification dispatch started after pipeline "
+            "results collected execution_id=%s",
+            execution_id,
         )
+        delivered = deliver_pending_notifications(
+            db,
+            telegram,
+            max(40, settings.max_articles_per_run),
+            execution_id=execution_id,
+        )
+        pending_reader = getattr(db, "get_pending_notification_count", None)
+        pending_notifications = pending_reader() if pending_reader else 0
+        LOG.info(
+            "[MONITOR] General notification dispatch completed execution_id=%s "
+            "sent=%d pending=%d",
+            execution_id,
+            delivered,
+            pending_notifications,
+        )
+        LOG.info(
+            "[GENERAL] Pipeline completed execution_id=%s status=%s "
+            "notifications_persisted=%d notifications_sent=%d pending=%d",
+            execution_id,
+            general_result.get("status", "disabled"),
+            notification_documents_persisted,
+            delivered,
+            pending_notifications,
+        )
+        if raise_after_general_dispatch and security_error is not None:
+            raise security_error
 
         LOG.info(
             "[TIMING] Telegram notification delivery: %.2fs",
@@ -2182,6 +2485,13 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         }
         metrics = {
             **source_metrics,
+            "candidates_selected": len(new_candidates),
+            "candidates_persisted_to_queue": candidates_persisted_to_queue,
+            "articles_claimed": articles_claimed,
+            "articles_persisted": articles_persisted,
+            "articles_processing_attempted": articles_processing_attempted,
+            "articles_processing_succeeded": articles_processing_succeeded,
+            "articles_processing_failed": articles_processing_failed,
             "priority_qualification_counts": db.get_state(
                 "last_collection_priority_counts",
                 {},
@@ -2224,9 +2534,21 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "article_notification_classified_skip": classification_counts[
                 "SKIP"
             ],
-            "article_notifications_queued": classification_counts["IMMEDIATE"],
+            "article_notifications_created": notification_documents_created,
+            "article_notifications_persisted": notification_documents_persisted,
+            "article_notification_persistence_failures": notification_persistence_failed,
+            "article_notifications_queued": notification_documents_persisted,
+            "article_notifications_sent": delivered,
             "article_notifications_attempted": db.get_state(
                 "last_notification_delivery_attempts",
+                0,
+            ),
+            "article_notifications_claimed": db.get_state(
+                "last_notification_delivery_claimed",
+                0,
+            ),
+            "article_notification_state_update_failures": db.get_state(
+                "last_notification_delivery_state_update_failures",
                 0,
             ),
             "article_notifications_retried": db.get_state(

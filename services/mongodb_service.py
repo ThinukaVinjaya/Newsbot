@@ -1503,7 +1503,18 @@ class MongoDBService:
             {"article_id": article_id_value},
             {"$set": updates},
         )
-        return int(getattr(result, "modified_count", 0)) > 0
+        if not getattr(result, "acknowledged", True):
+            return False
+        return int(
+            getattr(
+                result,
+                "matched_count",
+                getattr(result, "modified_count", 0),
+            )
+        ) > 0
+
+    def get_article_by_id(self, article_id_value: str) -> dict | None:
+        return self.articles.find_one({"article_id": article_id_value})
 
     def get_security_alerts_for_period(
         self,
@@ -1534,9 +1545,10 @@ class MongoDBService:
         self,
         limit: int = 40,
     ) -> list[dict]:
+        self._fail_exhausted_notification_leases()
         notifications = list(
             self.notifications.find(
-                self._pending_notification_query()
+                self._pending_notification_query(now=utc_now())
             )
             .sort([
                 ("priority_rank", DESCENDING),
@@ -1567,14 +1579,43 @@ class MongoDBService:
         ]
 
     @staticmethod
-    def _pending_notification_query(max_attempts: int = 5) -> dict:
+    def _pending_notification_query(
+        max_attempts: int = 5,
+        now: datetime | None = None,
+    ) -> dict:
+        now = now or utc_now()
         return {
             "$and": [
                 {"notification_type": "immediate"},
                 {
-                    "delivery_status": {
-                        "$in": ["pending", "retry_pending", "failed"]
-                    }
+                    "$or": [
+                        {
+                            "delivery_status": {
+                                "$in": ["pending", "retry_pending", "failed"]
+                            }
+                        },
+                        {
+                            "$and": [
+                                {
+                                    "delivery_status": {
+                                        "$in": ["processing", "sending"]
+                                    }
+                                },
+                                {
+                                    "$or": [
+                                        {"lease_until": {"$lte": now}},
+                                        {"lease_until": {"$exists": False}},
+                                        {"lease_until": None},
+                                        {
+                                            "lease_until": {
+                                                "$not": {"$type": "date"}
+                                            }
+                                        },
+                                    ]
+                                },
+                            ]
+                        },
+                    ]
                 },
                 {
                     "$or": [
@@ -1582,12 +1623,59 @@ class MongoDBService:
                         {"attempts": {"$lt": max_attempts}},
                     ]
                 },
+                {
+                    "$or": [
+                        {"next_retry_at": {"$exists": False}},
+                        {"next_retry_at": None},
+                        {"next_retry_at": {"$lte": now}},
+                    ]
+                },
             ],
         }
 
+    def _fail_exhausted_notification_leases(
+        self,
+        max_attempts: int = 5,
+        now: datetime | None = None,
+    ) -> None:
+        update_many = getattr(self.notifications, "update_many", None)
+        if update_many is None:
+            return
+        now = now or utc_now()
+        result = update_many(
+            {
+                "$and": [
+                    {"notification_type": "immediate"},
+                    {"delivery_status": {"$in": ["processing", "sending"]}},
+                    {"attempts": {"$gte": max_attempts}},
+                    {
+                        "$or": [
+                            {"lease_until": {"$lte": now}},
+                            {"lease_until": {"$exists": False}},
+                            {"lease_until": None},
+                            {"lease_until": {"$not": {"$type": "date"}}},
+                        ]
+                    },
+                ]
+            },
+            {
+                "$set": {
+                    "delivery_status": "failed",
+                    "last_error": "processing lease expired after retry limit",
+                    "last_failed_at": now,
+                    "updated_at": now,
+                },
+                "$unset": {"lease_until": ""},
+            },
+        )
+        if not getattr(result, "acknowledged", True):
+            raise RuntimeError(
+                "MongoDB did not acknowledge exhausted notification recovery"
+            )
+
     def get_pending_notification_count(self) -> int:
         return self.notifications.count_documents(
-            self._pending_notification_query()
+            self._pending_notification_query(now=utc_now())
         )
 
 
@@ -1602,6 +1690,7 @@ class MongoDBService:
         }
 
         projection = {
+            "article_id": 1,
             "title": 1,
             "category": 1,
             "normalized_url": 1,
@@ -1731,10 +1820,9 @@ class MongoDBService:
         notification_id = f"immediate:{article_id_value}"
         document = {
             "_id": notification_id,
-            "notification_id": notification_id,
             "article_id": article_id_value,
             "notification_type": "immediate",
-            "delivery_status": "pending",
+            "delivery_status": "created",
             "category": _category_for_notification(article.get("category")),
             "priority": str(article.get("priority") or "P3").upper(),
             "priority_rank": int(article.get("priority_rank") or 0),
@@ -1742,22 +1830,101 @@ class MongoDBService:
             "updated_at": now,
             "attempts": 0,
         }
+
+        def ensure_pending(persisted: dict | None) -> dict:
+            if persisted is None:
+                raise RuntimeError(
+                    f"Notification document was not visible after persistence: {article_id_value}"
+                )
+            status = persisted.get("delivery_status")
+            normalized_status = (
+                str(status).strip().lower()
+                if status is not None
+                else None
+            )
+            valid_statuses = {
+                "created",
+                "pending",
+                "processing",
+                "sending",
+                "retry_pending",
+                "sent",
+                "failed",
+            }
+            if status is None or normalized_status not in valid_statuses:
+                if status is not None:
+                    raise RuntimeError(
+                        f"Invalid notification state for {article_id_value}: {status}"
+                    )
+                target_status = "pending"
+            elif normalized_status == "created":
+                target_status = "pending"
+            elif status != normalized_status:
+                target_status = normalized_status
+            else:
+                target_status = None
+
+            if target_status:
+                transition_result = self.notifications.update_one(
+                    ({
+                        "article_id": article_id_value,
+                        "notification_type": "immediate",
+                        "delivery_status": status,
+                    } if status is not None else {
+                        "article_id": article_id_value,
+                        "notification_type": "immediate",
+                        "delivery_status": None,
+                    }),
+                    {
+                        "$set": {
+                            "delivery_status": target_status,
+                            "updated_at": utc_now(),
+                        }
+                    },
+                )
+                if not getattr(transition_result, "acknowledged", True):
+                    raise RuntimeError(
+                        "MongoDB did not acknowledge notification PENDING transition"
+                    )
+                persisted = self.notifications.find_one(
+                    {
+                        "article_id": article_id_value,
+                        "notification_type": "immediate",
+                    }
+                )
+            final_status = str(
+                (persisted or {}).get("delivery_status") or ""
+            ).strip().lower()
+            if final_status not in valid_statuses - {"created"}:
+                raise RuntimeError(
+                    f"Notification did not reach PENDING state: {article_id_value}"
+                )
+            return persisted
+
         try:
             result = self.notifications.update_one(
                 {
-                    "notification_id": notification_id,
+                    "article_id": article_id_value,
                     "notification_type": "immediate",
                 },
                 {
                     "$setOnInsert": document,
+                    "$set": {
+                        "notification_id": notification_id,
+                    },
                 },
                 upsert=True,
             )
             acknowledged = getattr(result, "acknowledged", True)
             if not acknowledged:
                 raise RuntimeError("MongoDB did not acknowledge notification persistence")
-            persisted = self.notifications.find_one(
-                {"notification_id": notification_id}
+            persisted = ensure_pending(
+                self.notifications.find_one(
+                    {
+                        "article_id": article_id_value,
+                        "notification_type": "immediate",
+                    }
+                )
             )
             inserted = persisted is not None and (
                 getattr(result, "upserted_id", None) is not None
@@ -1766,9 +1933,12 @@ class MongoDBService:
             return persisted or document, bool(inserted)
         except DuplicateKeyError:
             persisted = self.notifications.find_one(
-                {"notification_id": notification_id}
+                {
+                    "article_id": article_id_value,
+                    "notification_type": "immediate",
+                }
             )
-            return persisted, False
+            return ensure_pending(persisted), False
 
     def reserve_notification(
         self,
@@ -1779,9 +1949,13 @@ class MongoDBService:
     ) -> bool:
 
         now = utc_now()
+        self._fail_exhausted_notification_leases(
+            max_attempts=max_attempts,
+            now=now,
+        )
 
         try:
-            self.notifications.update_one(
+            upsert_result = self.notifications.update_one(
                 {
                     "article_id": article_id_value,
                     "notification_type": notification_type,
@@ -1798,6 +1972,8 @@ class MongoDBService:
                 },
                 upsert=True,
             )
+            if not getattr(upsert_result, "acknowledged", True):
+                raise RuntimeError("MongoDB did not acknowledge notification claim setup")
 
         except DuplicateKeyError:
             pass
@@ -1821,9 +1997,33 @@ class MongoDBService:
                                 }
                             },
                             {
-                                "delivery_status": {"$in": ["sending", "processing"]},
-                                "lease_until": {"$lt": now},
+                                "$and": [
+                                    {
+                                        "delivery_status": {
+                                            "$in": ["sending", "processing"]
+                                        }
+                                    },
+                                    {
+                                        "$or": [
+                                            {"lease_until": {"$lte": now}},
+                                            {"lease_until": {"$exists": False}},
+                                            {"lease_until": None},
+                                            {
+                                                "lease_until": {
+                                                    "$not": {"$type": "date"}
+                                                }
+                                            },
+                                        ]
+                                    },
+                                ]
                             },
+                        ]
+                    },
+                    {
+                        "$or": [
+                            {"next_retry_at": {"$exists": False}},
+                            {"next_retry_at": None},
+                            {"next_retry_at": {"$lte": now}},
                         ]
                     },
                 ],
@@ -1917,25 +2117,50 @@ class MongoDBService:
         elif status == "sent":
             update["$unset"]["last_error"] = ""
 
-        self.notifications.update_one(
+        result = self.notifications.update_one(
             {
                 "article_id": article_id_value,
                 "notification_type": notification_type,
             },
             update,
         )
+        if not getattr(result, "acknowledged", True):
+            raise RuntimeError("MongoDB did not acknowledge notification status update")
+        if (
+            hasattr(result, "matched_count")
+            and int(result.matched_count) == 0
+        ):
+            raise RuntimeError(
+                f"Notification status update matched no record: {article_id_value}"
+            )
 
-        self.articles.update_one(
-            {
-                "article_id": article_id_value,
-            },
-            {
-                "$set": {
-                    "notification_status": persisted_status,
-                    "immediate_notification_status": persisted_status,
-                }
-            },
-        )
+        try:
+            article_result = self.articles.update_one(
+                {
+                    "article_id": article_id_value,
+                },
+                {
+                    "$set": {
+                        "notification_status": persisted_status,
+                        "immediate_notification_status": persisted_status,
+                    }
+                },
+            )
+            if not getattr(article_result, "acknowledged", True):
+                LOG.error(
+                    "[NOTIFICATION] Article status mirror was not acknowledged "
+                    "article_id=%s notification_status=%s",
+                    article_id_value,
+                    persisted_status,
+                )
+        except Exception as exc:
+            LOG.error(
+                "[NOTIFICATION] Article status mirror failed article_id=%s "
+                "notification_status=%s error=%s",
+                article_id_value,
+                persisted_status,
+                type(exc).__name__,
+            )
 
     # --------------------------------------------------
     # BOT STATE

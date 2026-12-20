@@ -270,11 +270,15 @@ def test_monitor_route_runs_existing_monitor_and_reports_no_new_articles(
         lambda _key, owner_id=None: "recovered-lock-token"
     )
     deliveries = []
-    monkeypatch.setattr(main, "collect_news", lambda *_args: ([], []))
+    monkeypatch.setattr(
+        main,
+        "collect_news",
+        lambda *_args, **_kwargs: ([], []),
+    )
     monkeypatch.setattr(
         main,
         "deliver_pending_notifications",
-        lambda *_args: deliveries.append("called") or 0,
+        lambda *_args, **_kwargs: deliveries.append("called") or 0,
     )
 
     status, body, _ = api_runtime.dispatch_request(
@@ -315,14 +319,22 @@ def test_monitor_route_reports_candidates_processed_by_existing_monitor(
     monkeypatch.setattr(
         main,
         "collect_news",
-        lambda *_args: (
+        lambda *_args, **_kwargs: (
             database.enqueue_articles([article]) and [article],
             [],
         ),
     )
     monkeypatch.setattr(main, "_extract_if_needed", lambda item: item)
-    monkeypatch.setattr(main, "process_article", lambda *_args: True)
-    monkeypatch.setattr(main, "deliver_pending_notifications", lambda *_args: 0)
+    monkeypatch.setattr(
+        main,
+        "process_article",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        main,
+        "deliver_pending_notifications",
+        lambda *_args, **_kwargs: 0,
+    )
 
     status, body, _ = api_runtime.dispatch_request(
         "monitor",
@@ -337,8 +349,58 @@ def test_monitor_route_reports_candidates_processed_by_existing_monitor(
     assert body["alert_count"] == 0
 
 
+def test_monitor_drains_general_notifications_after_both_pipelines_finish(
+    monkeypatch,
+):
+    database, _telegram = configure_task_fakes(monkeypatch)
+    events = []
+
+    def general_pipeline(*_args):
+        events.append("general-persisted")
+        return {
+            "status": "success",
+            "new_candidates": [],
+            "health": [],
+            "collected": [],
+            "successful": 0,
+            "stale_rejected": 0,
+            "classification_counts": {
+                "IMMEDIATE": 1,
+                "DIGEST": 0,
+                "SKIP": 0,
+            },
+            "classification_by_category": {},
+            "notification_documents_created": 1,
+            "notification_documents_persisted": 1,
+            "notification_persistence_failed": 0,
+        }
+
+    def security_pipeline(*_args):
+        events.append("security-finished")
+        return {
+            "status": "success",
+            "metrics": FakeSecurityMonitor(None, None).run(),
+        }
+
+    def drain(*_args, **_kwargs):
+        assert "general-persisted" in events
+        assert "security-finished" in events
+        events.append("general-drained")
+        return 1
+
+    monkeypatch.setattr(main, "run_general_news_pipeline", general_pipeline)
+    monkeypatch.setattr(main, "run_cybersecurity_pipeline", security_pipeline)
+    monkeypatch.setattr(main, "deliver_pending_notifications", drain)
+
+    result = main.run_monitor(Settings.from_env())
+
+    assert result["alert_count"] == 1
+    assert events[-1] == "general-drained"
+
+
 def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
     database, _telegram = configure_task_fakes(monkeypatch)
+    dispatches = []
 
     class FailedSecurityMonitor:
         def __init__(self, *_args):
@@ -348,6 +410,11 @@ def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
             raise RuntimeError("security source stage failed")
 
     monkeypatch.setattr(main, "SecurityMonitorService", FailedSecurityMonitor)
+    monkeypatch.setattr(
+        main,
+        "deliver_pending_notifications",
+        lambda *_args, **_kwargs: dispatches.append("drained") or 0,
+    )
 
     with pytest.raises(RuntimeError, match="security source stage failed"):
         main.run_monitor(Settings.from_env())
@@ -359,6 +426,7 @@ def test_monitor_releases_execution_lock_after_monitor_exception(monkeypatch):
             database.execution_lock_acquisitions[-1][1],
         )
     ]
+    assert dispatches == ["drained"]
 
 
 def test_monitor_route_returns_conflict_when_database_lock_is_held(monkeypatch):
