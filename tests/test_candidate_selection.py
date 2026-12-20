@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+import main
 from main import _merge_candidates, _select_diverse_candidates
 
 
@@ -76,4 +79,97 @@ def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap()
         for item in selected
     )
     assert ai_count == 4
+
+
+def test_collect_news_handles_empty_results_without_unbound_selected(monkeypatch):
+    class Database:
+        def __init__(self):
+            self.state = {}
+
+        def sync_source_registry(self, _sources):
+            pass
+
+        def get_source_cache(self, _source_id):
+            return {}
+
+        def known_article_urls(self, _urls):
+            return set()
+
+        def enqueue_articles(self, _articles):
+            return {"enqueued": 0, "duplicates": 0, "rejected": 0}
+
+        def record_source_health(self, _record):
+            pass
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+    monkeypatch.setattr(main, "collect_all", lambda _sources: ([], []))
+    monkeypatch.setattr(main, "collect_releases", lambda *_args: [])
+
+    settings = SimpleNamespace(
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_digest_candidate_max_count=100,
+        github_token="",
+    )
+    config = {
+        "sources": [],
+        "google_news": {"enabled": False},
+        "arxiv": {"enabled": False},
+    }
+
+    selected, health = main.collect_news(config, settings, Database())
+    assert selected == []
+    assert health == []
+
+
+def test_collect_news_ignores_malformed_article_urls(monkeypatch):
+    class Database:
+        def sync_source_registry(self, _sources):
+            pass
+
+        def get_source_cache(self, _source_id):
+            return {}
+
+        def known_article_urls(self, _urls):
+            return set()
+
+        def enqueue_articles(self, articles):
+            assert articles == []
+            return {"enqueued": 0, "duplicates": 0, "rejected": 0}
+
+        def record_source_health(self, _record):
+            pass
+
+        def set_state(self, _key, _value):
+            pass
+
+        def get_state(self, key, default=None):
+            return default
+
+    monkeypatch.setattr(
+        main,
+        "collect_all",
+        lambda _sources: ([{"title": "Bad", "url": "file:///tmp/news"}], []),
+    )
+    monkeypatch.setattr(main, "collect_releases", lambda *_args: [])
+
+    settings = SimpleNamespace(
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_digest_candidate_max_count=100,
+        github_token="",
+    )
+    config = {
+        "sources": [],
+        "google_news": {"enabled": False},
+        "arxiv": {"enabled": False},
+    }
+
+    selected, health = main.collect_news(config, settings, Database())
+    assert selected == []
 

@@ -684,6 +684,14 @@ def collect_news(
     settings: Settings,
     db: MongoDBService,
 ) -> tuple[list[dict], list[dict]]:
+    """Collect, validate, deduplicate, select, and persist general candidates."""
+    collect_started = time.perf_counter()
+    selected: list[dict] = []
+    selected_by_url: dict[str, dict] = {}
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_STARTED "
+        "input_count=0 output_count=0 rejected_count=0"
+    )
 
     configured_sources = config.get("sources", [])
 
@@ -706,7 +714,24 @@ def collect_news(
             db.get_source_cache(source_id)
         )
 
-    articles, health = collect_all(sources)
+    try:
+        articles, health = collect_all(sources)
+    except Exception as exc:
+        LOG.exception(
+            "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_FAILED "
+            "duration_seconds=%.2f error=%s",
+            time.perf_counter() - collect_started,
+            type(exc).__name__,
+        )
+        articles, health = [], []
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=collect_news stage=RSS_COLLECTION_COMPLETED "
+        "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        time.perf_counter() - collect_started,
+        len(sources),
+        len(articles),
+        sum(1 for item in health if item.get("ok") is False),
+    )
 
     google = config.get("google_news", {})
 
@@ -893,10 +918,25 @@ def collect_news(
                 exc,
             )
 
-    unique = {
-        normalize_url(article["url"]): article
-        for article in _merge_candidates(articles)
-    }
+    normalized_started = time.perf_counter()
+    unique: dict[str, dict] = {}
+    malformed_urls = 0
+    for article in _merge_candidates(articles):
+        try:
+            url = str(article.get("url") or "").strip()
+            normalized = normalize_url(url)
+        except (TypeError, ValueError):
+            malformed_urls += 1
+            continue
+        unique.setdefault(normalized, article)
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=collect_news stage=ARTICLE_NORMALIZATION_COMPLETED "
+        "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        time.perf_counter() - normalized_started,
+        len(articles),
+        len(unique),
+        malformed_urls,
+    )
 
     for item in health:
         db.record_source_health(item)
@@ -912,20 +952,52 @@ def collect_news(
         for url, article in unique.items()
         if url not in known_urls
     ]
+    dedup_started = time.perf_counter()
     qualified, priority_counts, priority_by_category = _priority_first_candidates(
         unseen,
         digest_max_count=settings.news_digest_candidate_max_count,
         max_age_hours=settings.max_article_age_hours,
     )
-    selected_urls = {normalize_url(article["url"]) for article in selected}
-    selected_by_url = {normalize_url(article["url"]): article for article in selected}
-    qualified_by_url = {
-        normalize_url(article["url"]): article
-        for article in qualified
-    }
+    selected = _select_diverse_candidates(
+        unseen,
+        settings.max_articles_per_run,
+    )
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=collect_news stage=CATEGORY_SELECTION_COMPLETED "
+        "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        time.perf_counter() - dedup_started,
+        len(unseen),
+        len(selected),
+        max(0, len(unseen) - len(selected)),
+    )
+    selected_urls: set[str] = set()
+    selected_by_url: dict[str, dict] = {}
+    for article in selected:
+        try:
+            selected_url = normalize_url(str(article.get("url") or ""))
+        except (TypeError, ValueError):
+            continue
+        selected_urls.add(selected_url)
+        selected_by_url[selected_url] = article
+    qualified_by_url: dict[str, dict] = {}
+    for article in qualified:
+        try:
+            qualified_url = normalize_url(str(article.get("url") or ""))
+        except (TypeError, ValueError):
+            continue
+        qualified_by_url[qualified_url] = article
     for url, article in selected_by_url.items():
         qualified_by_url.setdefault(url, article)
+    persistence_started = time.perf_counter()
     queue_result = db.enqueue_articles(list(qualified_by_url.values()))
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=collect_news stage=MONGODB_PERSISTENCE_COMPLETED "
+        "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
+        time.perf_counter() - persistence_started,
+        len(qualified_by_url),
+        queue_result.get("enqueued", 0),
+        queue_result.get("rejected", 0) + queue_result.get("duplicates", 0),
+    )
     duplicates_rejected = (
         max(0, len(articles) - len(unique))
         + max(0, len(unique) - len(unseen))
@@ -959,10 +1031,6 @@ def collect_news(
     db.set_state(
         "last_collection_articles_discovered_by_category",
         category_counts,
-    )
-    selected = _select_diverse_candidates(
-        unseen,
-        settings.max_articles_per_run,
     )
     selected_by_category = {
         category: 0
@@ -1422,6 +1490,11 @@ def run_general_news_pipeline(
     telegram: TelegramService,
 ) -> dict:
     """Bounded general-news pipeline with an independent error boundary."""
+    pipeline_started = time.perf_counter()
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+        "stage=GENERAL_PIPELINE_STARTED"
+    )
     gemini = GeminiService(
         settings.gemini_api_key,
         settings.gemini_model,
@@ -1431,7 +1504,38 @@ def run_general_news_pipeline(
         circuit_breaker=db,
     )
 
-    new_candidates, health = collect_news(config, settings, db)
+    try:
+        new_candidates, health = collect_news(config, settings, db)
+        LOG.info(
+            "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+            "stage=SOURCE_VALIDATION_COMPLETED duration_seconds=%.2f "
+            "input_count=%d output_count=%d rejected_count=%d",
+            time.perf_counter() - pipeline_started,
+            len(health),
+            sum(1 for item in health if item.get("ok") is True),
+            sum(1 for item in health if item.get("ok") is False),
+        )
+    except Exception as exc:
+        LOG.exception(
+            "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+            "stage=GENERAL_PIPELINE_FAILED duration_seconds=%.2f error=%s",
+            time.perf_counter() - pipeline_started,
+            type(exc).__name__,
+        )
+        return {
+            "status": "failed",
+            "terminal_state": "FAILED",
+            "failure_reason": type(exc).__name__,
+            "duration_seconds": round(time.perf_counter() - pipeline_started, 2),
+            "new_candidates": [],
+            "health": [],
+            "successful": 0,
+            "collected": [],
+            "stale_rejected": 0,
+            "classification_counts": {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0},
+            "classification_by_category": {},
+            "delivered": 0,
+        }
     circuit_checker = getattr(db, "is_gemini_circuit_open", None)
     circuit_open = bool(circuit_checker and circuit_checker())
     try:
@@ -1440,6 +1544,13 @@ def run_general_news_pipeline(
         )
     except (TypeError, ValueError):
         category_start = 0
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+        "stage=QUEUE_PROCESSING_STARTED category_start=%s",
+        QUEUE_CATEGORY_ORDER[category_start]
+        if category_start < len(QUEUE_CATEGORY_ORDER)
+        else "unknown",
+    )
 
     queue_items = (
         []
@@ -1452,12 +1563,23 @@ def run_general_news_pipeline(
     )
     if queue_items:
         last_category = queue_items[-1].get("category")
-        if str(last_category).casefold() in {
+        normalized_category = str(last_category or "").strip().casefold()
+        if normalized_category in {"ai", "artificial intelligence"}:
+            last_category = "Artificial Intelligence"
+        elif normalized_category in {
             "automation",
             "automation & robotics",
             "automation and robotics",
         }:
             last_category = "Automation & Robotics"
+        elif normalized_category in {
+            "astronomy",
+            "astronomy & space",
+            "astronomy and space",
+        }:
+            last_category = "Astronomy and Space"
+        elif normalized_category == "technology":
+            last_category = "Technology"
         next_category_start = (
             QUEUE_CATEGORY_ORDER.index(last_category) + 1
             if last_category in QUEUE_CATEGORY_ORDER
@@ -1602,6 +1724,18 @@ def run_general_news_pipeline(
         telegram,
         max(40, settings.max_articles_per_run),
     )
+    LOG.info(
+        "[GENERAL_STAGE] execution_id=run_general_news_pipeline "
+        "stage=GENERAL_PIPELINE_COMPLETED duration_seconds=%.2f "
+        "input_count=%d output_count=%d rejected_count=%d "
+        "classified=%s telegram_sent=%d",
+        time.perf_counter() - pipeline_started,
+        len(queue_items),
+        successful,
+        stale_rejected,
+        classification_counts,
+        delivered,
+    )
     return {
         "status": "success",
         "new_candidates": new_candidates,
@@ -1718,7 +1852,13 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             )
             new_candidates = general_result["new_candidates"]
             health = general_result["health"]
-            general_pipeline_completed = True
+            general_pipeline_completed = (
+                general_result.get("status") == "success"
+            )
+            if not general_pipeline_completed:
+                general_error = RuntimeError(
+                    str(general_result.get("failure_reason") or "general_pipeline_failed")
+                )
         except Exception as exc:
             new_candidates, health = [], []
             general_error = exc
@@ -2143,7 +2283,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         return {
             "status": (
                 "failed"
-                if general_error is not None and security_error is not None
+                if general_error is not None or security_error is not None
                 else (
                     "no_new_articles"
                     if not new_candidates and not queue_items
