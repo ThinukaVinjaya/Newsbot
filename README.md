@@ -29,13 +29,15 @@ GitHub Actions remains the 15-minute monitoring scheduler; Vercel Cron can sched
 - Bounded HTTP article extraction, timeouts, redirect validation, and source health records. Each destination is resolved and checked before connecting directly to a public IP; redirects are checked and pinned separately, with the original host retained for HTTP/TLS validation.
 - Automation coverage includes Open Robotics Discourse and its robotics/ROS 2 topic feeds, The Robot Report, and Robohub. The Robot Report endpoint returned HTTP 403 during the reliability audit; it remains configured for scheduled recovery attempts, and no replacement endpoint was guessed.
 - Duplicate checks by normalized URL, content hash, and conservative title similarity.
-- Immediate alerts are limited to items with a known publication date within `MAX_ARTICLE_AGE_HOURS` (default: 48). Undated, future-dated, and stale stories are stored without sending breaking alerts.
+- Freshness prefers the source publication date, then a reliable `first_seen_at`/`collected_at` timestamp. Timestamps are normalized to aware UTC; collection timestamps never replace or fabricate `published_at`. An undated item with a recent first-seen timestamp can be processed. If no trustworthy timestamp exists, its date remains unknown and the conservative policy stores it as `SKIP` without Gemini analysis or Telegram delivery. The configured `MAX_ARTICLE_AGE_HOURS` limit (default: 48) still applies.
 - Gemini bilingual analysis with detailed explanations, optional bilingual technical-term definitions, local schema validation, and explicit content/verification status. The validator verifies required Sinhala script but cannot prove translation equivalence or factual accuracy.
 - Deterministic notification decisions separate IMMEDIATE, DIGEST, and SKIP. Category-specific major-release/discovery/deployment signals can qualify a substantive, fresh, tier-1/2 news article for immediate delivery; routine relevant stories remain in daily/weekly digests, and mismatched or unsupported content is skipped. Immediate articles remain eligible for digests as before.
 - Immediate Telegram delivery uses the same durable article notification state and atomic delivery reservation as retries; successfully sent messages are not re-sent, and failed attempts remain retryable.
 - A MongoDB-backed article queue persists discoveries before extraction or Gemini processing, retries temporary failures with capped backoff, and recovers expired processing leases.
 - Gemini retries transient HTTP and timeout failures with exponential jitter. A MongoDB-persisted circuit breaker pauses article processing during sustained outages while leaving queued work available for later runs.
 - Official-source cybersecurity alerts are fetched independently of Gemini, deduplicated and queued in MongoDB, and retried after Telegram delivery failures. Reusable severity templates include incident IDs, confidence basis, affected systems, exploitation status, verified sources, defensive actions, explicit unknowns, available dates, and English/Sinhala explanations. BLUE alerts use a concise English summary; higher-priority and resolved alerts include the detailed structured explanation. Telegram HTML is escaped, links are restricted to trusted source domains, and multipart delivery records per-part progress for retry.
+- The Security pipeline has a configurable `SECURITY_PIPELINE_DEADLINE_SECONDS` (default 180; allowed 30–600). Every source request has explicit connect/read timeouts, at most three attempts, a 40-second request/retry budget, and a bounded response size. Cancellation is cooperative; a running Python thread is not forcibly killed, and the monitor retains its MongoDB execution lock until every submitted pipeline worker has actually stopped.
+- The Security deadline is not a hard deadline for the entire monitor. General News has a 240-second result wait, but the monitor joins its worker before releasing the lock; a stuck General News operation can therefore extend total runtime. The GitHub Actions workflow's 12-minute job timeout is an external ceiling, not a graceful in-process cancellation guarantee.
 - CISA KEV findings are ORANGE; CVSS alone never produces RED. RED requires explicit active-exploitation evidence from a verified CISA or CERT/CC source. Delivery metrics distinguish incidents, notification batches, message parts, retries, and pending or failed alerts.
 - MongoDB indexes, notification and monitor reservations, duplicate Telegram webhook update protection, and TTL cleanup indexes.
 - A daily MongoDB retention cleanup at 03:00 UTC, with a manual `workflow_dispatch` option and storage-usage reporting.
@@ -98,8 +100,9 @@ gh run watch <run-id>
 
 The existing 15-minute workflow schedule, GitHub dispatch, Telegram webhook
 authentication, and `/latest` behavior are unchanged. The monitor still needs
-the current configured MongoDB, Gemini, and Telegram settings; no new
-environment-variable names were added.
+the current configured MongoDB, Gemini, and Telegram settings. The optional
+`SECURITY_PIPELINE_DEADLINE_SECONDS` setting bounds the Security worker; lock
+contention remains bounded by `MONITOR_LOCK_MAX_WAIT_SECONDS` (default 180).
 
 ## Create/configure the services
 

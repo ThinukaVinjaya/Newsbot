@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import main
+from services.security_monitor_service import SecurityCancellation
 
 
 def _settings(max_wait):
@@ -134,3 +137,27 @@ def test_monitor_lock_jitter_does_not_exceed_maximum_delay(monkeypatch):
     assert sleeps == [5.5, 11, 20, 8.5]
     assert all(delay <= 20 for delay in sleeps)
     assert clock[0] == 45
+
+
+def test_pipeline_workers_stop_before_monitor_lock_release():
+    cancellation = SecurityCancellation(60)
+    started = Event()
+    stopped = Event()
+
+    def worker():
+        started.set()
+        cancellation.event.wait()
+        stopped.set()
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(worker)
+    assert started.wait(timeout=1)
+
+    main._shutdown_pipeline_workers(executor, (future,), cancellation)
+
+    released = []
+    if future.done():
+        released.append("lock")
+    assert stopped.is_set()
+    assert released == ["lock"]
+    assert cancellation.requested_at is not None

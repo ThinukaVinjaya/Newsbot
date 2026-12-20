@@ -3,15 +3,18 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import feedparser
 import requests
+import urllib3
 from bs4 import BeautifulSoup
+from requests.structures import CaseInsensitiveDict
 
-from collectors.article_extractor import validate_public_http_url
+from collectors.article_extractor import _resolve_public_ip
 from services.telegram_formatters import (
     format_security_alerts,
 )
@@ -105,7 +108,9 @@ SECURITY_SOURCE_TIMEOUTS = {
     "github_advisories": (5, 15),
 }
 SECURITY_REQUEST_MAX_ATTEMPTS = 3
-SECURITY_RETRY_MAX_DELAY_SECONDS = 30
+SECURITY_RETRY_MAX_DELAY_SECONDS = 4
+SECURITY_REQUEST_MAX_DURATION_SECONDS = 40
+SECURITY_RESPONSE_MAX_BYTES = 20 * 1024 * 1024
 
 DEFENSIVE_ACTION_EN = (
     "Check the linked official advisory, confirm whether your deployed product "
@@ -117,6 +122,43 @@ DEFENSIVE_ACTION_SI = (
     "බලපෑමට ලක්වී තිබේදැයි තහවුරු කරන්න. නිල patch හෝ mitigation උපදෙස් "
     "අනුගමනය කරන්න."
 )
+
+
+class SecurityPipelineCancelled(RuntimeError):
+    pass
+
+
+class SecurityCancellation:
+    def __init__(
+        self,
+        deadline_seconds: int,
+        event: threading.Event | None = None,
+    ) -> None:
+        self.event = event or threading.Event()
+        self.deadline_monotonic = time.monotonic() + deadline_seconds
+        self.requested_at: datetime | None = None
+        self.reason: str | None = None
+
+    def request(self, reason: str = "monitor_timeout") -> None:
+        if not self.event.is_set():
+            self.requested_at = utc_now()
+            self.reason = reason
+            self.event.set()
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline_monotonic - time.monotonic())
+
+    def check(self) -> None:
+        if self.event.is_set():
+            raise SecurityPipelineCancelled(self.reason or "cancelled")
+        if self.remaining_seconds() <= 0:
+            self.request("deadline_exceeded")
+            raise SecurityPipelineCancelled("deadline_exceeded")
+
+    def wait(self, seconds: float) -> None:
+        self.check()
+        self.event.wait(min(max(0.0, seconds), self.remaining_seconds()))
+        self.check()
 
 
 def score_security_alert(alert: dict) -> dict:
@@ -396,11 +438,30 @@ def _confidence_assessment(alert: dict) -> tuple[str, str]:
 
 
 class SecurityMonitorService:
-    def __init__(self, database, telegram, session=None, github_token=""):
+    def __init__(
+        self,
+        database,
+        telegram,
+        session=None,
+        github_token="",
+        cancellation: SecurityCancellation | None = None,
+    ):
         self.database = database
         self.telegram = telegram
         self.github_token = str(github_token or "").strip()
+        self.cancellation = cancellation or SecurityCancellation(600)
+        self._uses_default_session = session is None
         self.session = session or requests.Session()
+        self.request_metrics = {
+            "source_request_count": 0,
+            "source_timeout_count": 0,
+            "source_error_count": 0,
+            "source_request_duration_seconds": {},
+            "source_request_counts_by_source": {},
+            "source_timeout_counts_by_source": {},
+            "source_errors_by_source": {},
+        }
+        self.source_metrics: dict[str, dict] = {}
         self.session.headers.update(
             {
                 "User-Agent": "NewsbotSecurityMonitor/1.0",
@@ -435,9 +496,16 @@ class SecurityMonitorService:
         return min(delay, SECURITY_RETRY_MAX_DELAY_SECONDS)
 
     def _get_response(self, url: str, params: dict | None = None):
-        validate_public_http_url(url)
         source_id = self._source_id_for_url(url)
-        timeout = SECURITY_SOURCE_TIMEOUTS.get(source_id, (5, 15))
+        connect_timeout, read_timeout = SECURITY_SOURCE_TIMEOUTS.get(
+            source_id,
+            (5, 15),
+        )
+        request_started = time.monotonic()
+        request_deadline = min(
+            request_started + SECURITY_REQUEST_MAX_DURATION_SECONDS,
+            self.cancellation.deadline_monotonic,
+        )
         request_headers = None
         if (urlsplit(url).hostname or "").lower() == "api.github.com":
             request_headers = {
@@ -446,99 +514,307 @@ class SecurityMonitorService:
             }
             if self.github_token:
                 request_headers["Authorization"] = f"Bearer {self.github_token}"
-        for attempt in range(1, SECURITY_REQUEST_MAX_ATTEMPTS + 1):
-            try:
-                request_kwargs = {"params": params, "timeout": timeout}
+        self.request_metrics["source_request_count"] += 1
+        self.request_metrics["source_request_counts_by_source"][source_id] = (
+            self.request_metrics["source_request_counts_by_source"].get(
+                source_id,
+                0,
+            )
+            + 1
+        )
+        try:
+            self.cancellation.check()
+            for attempt in range(1, SECURITY_REQUEST_MAX_ATTEMPTS + 1):
+                self.cancellation.check()
+                remaining = request_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise requests.Timeout(
+                        f"Security source {source_id} request deadline exceeded"
+                    )
+                connect_budget = min(connect_timeout, remaining / 2)
+                read_budget = min(
+                    read_timeout,
+                    max(0.0, remaining - connect_budget),
+                )
+                request_kwargs = {
+                    "params": params,
+                    "timeout": (connect_budget, read_budget),
+                    "stream": True,
+                }
                 if request_headers:
                     request_kwargs["headers"] = request_headers
-                response = self.session.get(url, **request_kwargs)
-                status_code = int(getattr(response, "status_code", 0) or 0)
-                rate_limited = (
-                    status_code == 429
-                    or (
-                        status_code == 403
-                        and str(
-                            getattr(response, "headers", {}).get(
-                                "X-RateLimit-Remaining",
-                                "",
+                try:
+                    if self._uses_default_session:
+                        headers = dict(self.session.headers)
+                        headers.update(request_headers or {})
+                        response = self._get_pinned_response(
+                            url,
+                            headers,
+                            request_kwargs["timeout"],
+                            request_deadline,
+                            params=params,
+                        )
+                    else:
+                        response = self.session.get(url, **request_kwargs)
+                    status_code = int(getattr(response, "status_code", 0) or 0)
+                    rate_limited = (
+                        status_code == 429
+                        or (
+                            status_code == 403
+                            and str(
+                                getattr(response, "headers", {}).get(
+                                    "X-RateLimit-Remaining",
+                                    "",
+                                )
+                            ) == "0"
+                        )
+                    )
+                    retryable_status = (
+                        status_code in {408, 429}
+                        or 500 <= status_code <= 599
+                        or rate_limited
+                    )
+                    if retryable_status and attempt < SECURITY_REQUEST_MAX_ATTEMPTS:
+                        delay = min(
+                            self._retry_delay(attempt, response),
+                            max(0.0, request_deadline - time.monotonic()),
+                        )
+                        LOG.warning(
+                            "Security source %s returned HTTP %d; retrying "
+                            "attempt %d/%d after %.1f seconds",
+                            source_id,
+                            status_code,
+                            attempt + 1,
+                            SECURITY_REQUEST_MAX_ATTEMPTS,
+                            delay,
+                        )
+                        close = getattr(response, "close", None)
+                        if close:
+                            close()
+                        self.cancellation.wait(delay)
+                        continue
+                    response.raise_for_status()
+                    self._read_bounded_response(
+                        response,
+                        source_id,
+                        request_deadline,
+                    )
+                    return response
+                except requests.exceptions.SSLError:
+                    raise
+                except requests.exceptions.HTTPError as exc:
+                    response = getattr(exc, "response", None)
+                    status_code = int(
+                        getattr(response, "status_code", 0) or 0
+                    )
+                    retryable = (
+                        status_code in {408, 429}
+                        or 500 <= status_code <= 599
+                        or (
+                            status_code == 403
+                            and str(
+                                getattr(response, "headers", {}).get(
+                                    "X-RateLimit-Remaining",
+                                    "",
+                                )
                             )
                         ) == "0"
                     )
-                )
-                retryable_status = (
-                    status_code in {408, 429}
-                    or 500 <= status_code <= 599
-                    or rate_limited
-                )
-                if retryable_status and attempt < SECURITY_REQUEST_MAX_ATTEMPTS:
-                    delay = self._retry_delay(attempt, response)
+                    if not retryable or attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
+                        raise
+                    delay = min(
+                        self._retry_delay(attempt, response),
+                        max(0.0, request_deadline - time.monotonic()),
+                    )
+                    self.cancellation.wait(delay)
+                except (requests.Timeout, requests.ConnectionError) as exc:
+                    if attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
+                        raise
+                    delay = min(
+                        self._retry_delay(attempt),
+                        max(0.0, request_deadline - time.monotonic()),
+                    )
                     LOG.warning(
-                        "Security source %s returned HTTP %d; retrying "
+                        "Security source %s request failed (%s); retrying "
                         "attempt %d/%d after %.1f seconds",
                         source_id,
-                        status_code,
+                        type(exc).__name__,
                         attempt + 1,
                         SECURITY_REQUEST_MAX_ATTEMPTS,
                         delay,
                     )
-                    time.sleep(delay)
+                    self.cancellation.wait(delay)
+            raise requests.Timeout(
+                f"Security source {source_id} request deadline exceeded"
+            )
+        except SecurityPipelineCancelled:
+            raise
+        except (requests.Timeout, TimeoutError):
+            self.request_metrics["source_timeout_count"] += 1
+            timeouts = self.request_metrics["source_timeout_counts_by_source"]
+            timeouts[source_id] = timeouts.get(source_id, 0) + 1
+            raise
+        except Exception:
+            self.request_metrics["source_error_count"] += 1
+            errors = self.request_metrics["source_errors_by_source"]
+            errors[source_id] = errors.get(source_id, 0) + 1
+            raise
+        finally:
+            elapsed = time.monotonic() - request_started
+            durations = self.request_metrics["source_request_duration_seconds"]
+            durations[source_id] = round(
+                durations.get(source_id, 0.0) + elapsed,
+                3,
+            )
+
+    def _get_pinned_response(
+        self,
+        url: str,
+        headers: dict,
+        timeout: tuple[float, float],
+        request_deadline: float,
+        *,
+        params: dict | None = None,
+    ) -> requests.Response:
+        prepared_url = requests.Request("GET", url, params=params).prepare().url
+        current_url = str(prepared_url)
+        initial_host = (urlsplit(url).hostname or "").lower()
+        for redirect_count in range(6):
+            self.cancellation.check()
+            remaining = request_deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.Timeout("Security request deadline exceeded")
+            scheme, hostname, port, address = _resolve_public_ip(
+                current_url,
+                deadline_monotonic=request_deadline,
+                cancellation_check=self.cancellation.check,
+            )
+            remaining = request_deadline - time.monotonic()
+            if remaining <= 0:
+                raise requests.Timeout("Security request deadline exceeded")
+            connect_budget = min(timeout[0], remaining / 2)
+            read_budget = min(
+                timeout[1],
+                max(0.0, remaining - connect_budget),
+            )
+            parts = urlsplit(current_url)
+            path = parts.path or "/"
+            if parts.query:
+                path += f"?{parts.query}"
+            request_headers = {**headers, "Host": parts.netloc}
+            if (parts.hostname or "").lower() != initial_host:
+                request_headers.pop("Authorization", None)
+            if scheme == "https":
+                pool = urllib3.HTTPSConnectionPool(
+                    host=address,
+                    port=port,
+                    assert_hostname=hostname,
+                    server_hostname=hostname,
+                    cert_reqs="CERT_REQUIRED",
+                )
+            else:
+                pool = urllib3.HTTPConnectionPool(host=address, port=port)
+            raw_response = None
+            try:
+                raw_response = pool.urlopen(
+                    "GET",
+                    path,
+                    headers=request_headers,
+                    timeout=urllib3.Timeout(
+                        connect=connect_budget,
+                        read=read_budget,
+                    ),
+                    retries=False,
+                    redirect=False,
+                    preload_content=False,
+                )
+                if raw_response.status in {301, 302, 303, 307, 308}:
+                    location = raw_response.headers.get("Location")
+                    raw_response.close()
+                    if not location or redirect_count == 5:
+                        raise ValueError("Security source redirected too many times")
+                    current_url = urljoin(current_url, location)
                     continue
-                response.raise_for_status()
+                chunks = []
+                body_size = 0
+                for chunk in raw_response.stream(
+                    64 * 1024,
+                    decode_content=True,
+                ):
+                    self.cancellation.check()
+                    if time.monotonic() >= request_deadline:
+                        raise requests.Timeout(
+                            "Security response deadline exceeded"
+                        )
+                    if not chunk:
+                        continue
+                    body_size += len(chunk)
+                    if body_size > SECURITY_RESPONSE_MAX_BYTES:
+                        raise ValueError(
+                            "Security source response exceeded size limit"
+                        )
+                    chunks.append(chunk)
+                response = requests.Response()
+                response.status_code = raw_response.status
+                response.headers = CaseInsensitiveDict(raw_response.headers)
+                response.url = current_url
+                response.reason = raw_response.reason
+                response._content = b"".join(chunks)
+                response._content_consumed = True
                 return response
-            except requests.exceptions.SSLError:
-                raise
-            except requests.exceptions.HTTPError as exc:
-                response = getattr(exc, "response", None)
-                status_code = int(
-                    getattr(response, "status_code", 0) or 0
+            except urllib3.exceptions.TimeoutError as exc:
+                raise requests.Timeout(
+                    f"Security source {self._source_id_for_url(url)} timed out"
+                ) from exc
+            except urllib3.exceptions.HTTPError as exc:
+                raise requests.ConnectionError(
+                    f"Security source {self._source_id_for_url(url)} connection failed"
+                ) from exc
+            finally:
+                if raw_response is not None:
+                    raw_response.close()
+                pool.close()
+        raise ValueError("Security source redirected too many times")
+
+    def _read_bounded_response(
+        self,
+        response,
+        source_id: str,
+        request_deadline: float,
+    ) -> None:
+        iterator = getattr(response, "iter_content", None)
+        if not callable(iterator):
+            return
+        chunks = []
+        size = 0
+        for chunk in iterator(chunk_size=64 * 1024):
+            self.cancellation.check()
+            if time.monotonic() >= request_deadline:
+                raise requests.Timeout(
+                    f"Security source {source_id} response deadline exceeded"
                 )
-                retryable = (
-                    status_code in {408, 429}
-                    or 500 <= status_code <= 599
-                    or (
-                        status_code == 403
-                        and str(
-                            getattr(response, "headers", {}).get(
-                                "X-RateLimit-Remaining",
-                                "",
-                            )
-                        ) == "0"
-                    )
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > SECURITY_RESPONSE_MAX_BYTES:
+                raise ValueError(
+                    f"Security source {source_id} response exceeded size limit"
                 )
-                if not retryable or attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
-                    raise
-                delay = self._retry_delay(attempt, response)
-                LOG.warning(
-                    "Security source %s HTTP request failed; retrying "
-                    "attempt %d/%d after %.1f seconds",
-                    source_id,
-                    attempt + 1,
-                    SECURITY_REQUEST_MAX_ATTEMPTS,
-                    delay,
-                )
-                time.sleep(delay)
-            except (requests.Timeout, requests.ConnectionError) as exc:
-                if attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
-                    raise
-                delay = self._retry_delay(attempt)
-                LOG.warning(
-                    "Security source %s request failed (%s); retrying "
-                    "attempt %d/%d after %.1f seconds",
-                    source_id,
-                    type(exc).__name__,
-                    attempt + 1,
-                    SECURITY_REQUEST_MAX_ATTEMPTS,
-                    delay,
-                )
-                time.sleep(delay)
-        raise RuntimeError(f"Security source {source_id} request exhausted retries")
+            chunks.append(chunk)
+        if hasattr(response, "_content"):
+            response._content = b"".join(chunks)
+            response._content_consumed = True
 
     def _get_json(self, url: str, params: dict | None = None):
+        self.cancellation.check()
         response = self._get_response(url, params=params)
+        self.cancellation.check()
         return response.json()
 
     def _get_text(self, url: str):
+        self.cancellation.check()
         response = self._get_response(url)
+        self.cancellation.check()
         return response.text
 
     def _collect_cisa_kev(self, cursor: datetime) -> list[dict]:
@@ -549,6 +825,7 @@ class SecurityMonitorService:
         cursor_date = cursor.date()
         alerts = []
         for item in vulnerabilities:
+            self.cancellation.check()
             if not isinstance(item, dict):
                 continue
             cve_id = str(item.get("cveID") or "").upper()
@@ -636,6 +913,7 @@ class SecurityMonitorService:
         start_index = 0
         total_results = None
         while total_results is None or start_index < total_results:
+            self.cancellation.check()
             data = self._get_json(
                 NVD_CVE_URL,
                 {**base_params, "startIndex": start_index},
@@ -649,9 +927,10 @@ class SecurityMonitorService:
             total_results = int(data.get("totalResults", len(page)))
             start_index += len(page)
             if start_index < total_results:
-                time.sleep(6)
+                self.cancellation.wait(6)
         alerts = []
         for item in vulnerabilities:
+            self.cancellation.check()
             cve = item.get("cve", {}) if isinstance(item, dict) else {}
             cve_id = str(cve.get("id") or "").upper()
             if not CVE_PATTERN.fullmatch(cve_id):
@@ -730,6 +1009,7 @@ class SecurityMonitorService:
             raise ValueError("CERT/CC returned a malformed Atom feed")
         alerts = []
         for entry in parsed.entries:
+            self.cancellation.check()
             published = _to_utc(
                 entry.get("published") or entry.get("updated")
             )
@@ -792,6 +1072,7 @@ class SecurityMonitorService:
         data = []
         page = 1
         while True:
+            self.cancellation.check()
             results = self._get_json(
                 GITHUB_ADVISORIES_URL,
                 {
@@ -807,9 +1088,18 @@ class SecurityMonitorService:
             data.extend(results)
             if len(results) < 100:
                 break
+            page_dates = [
+                published
+                for item in results
+                if isinstance(item, dict)
+                and (published := _to_utc(item.get("published_at")))
+            ]
+            if page_dates and min(page_dates) < cursor:
+                break
             page += 1
         alerts = []
         for item in data:
+            self.cancellation.check()
             if not isinstance(item, dict):
                 continue
             published = _to_utc(item.get("published_at"))
@@ -880,6 +1170,7 @@ class SecurityMonitorService:
             raise ValueError("Sri Lanka CERT returned an empty alert page")
         alerts = []
         for anchor in soup.find_all("a", href=True):
+            self.cancellation.check()
             title = " ".join(anchor.get_text(" ", strip=True).split())
             match = CVE_PATTERN.search(title)
             container = anchor.find_parent(["article", "li"])
@@ -891,10 +1182,19 @@ class SecurityMonitorService:
             )
             if not match or not published or published < cursor:
                 continue
-            url = requests.compat.urljoin(SRI_LANKA_CERT_URL, anchor["href"])
-            try:
-                validate_public_http_url(url)
-            except ValueError:
+            url = urljoin(SRI_LANKA_CERT_URL, anchor["href"])
+            parsed_url = urlsplit(url)
+            hostname = (parsed_url.hostname or "").lower()
+            if (
+                parsed_url.scheme != "https"
+                or not hostname
+                or not (
+                    hostname == "slcert.gov.lk"
+                    or hostname.endswith(".slcert.gov.lk")
+                )
+                or parsed_url.username
+                or parsed_url.password
+            ):
                 continue
             alerts.append(
                 {
@@ -936,6 +1236,7 @@ class SecurityMonitorService:
         return alerts
 
     def _persist(self, alert: dict) -> dict:
+        self.cancellation.check()
         alert["severity"] = classify_security_event(alert)
         alert["confidence_status"], alert["confidence_basis"] = (
             _confidence_assessment(alert)
@@ -993,9 +1294,15 @@ class SecurityMonitorService:
         cursor: datetime,
         now: datetime,
     ) -> tuple[list[dict], bool]:
+        started = time.monotonic()
+        source_id = source["source_id"]
         try:
+            self.cancellation.check()
             alerts = collector(cursor, now) if source["source_id"] == "nvd_cve" else collector(cursor)
-            records = [self._persist(alert) for alert in alerts]
+            records = []
+            for alert in alerts:
+                self.cancellation.check()
+                records.append(self._persist(alert))
             publication_dates = [
                 published
                 for alert in alerts
@@ -1011,19 +1318,32 @@ class SecurityMonitorService:
                     ),
                 )
             )
+            self.source_metrics[source_id] = {
+                "duration_seconds": round(time.monotonic() - started, 3),
+                "error": None,
+                "ok": True,
+            }
             return records, True
-        except (
-            requests.RequestException,
-            ValueError,
-            KeyError,
-            TypeError,
-            IndexError,
-            AttributeError,
-        ) as exc:
+        except SecurityPipelineCancelled:
+            raise
+        except Exception as exc:
+            self.cancellation.check()
+            self.source_metrics[source_id] = {
+                "duration_seconds": round(time.monotonic() - started, 3),
+                "error": type(exc).__name__,
+                "http_status": getattr(
+                    getattr(exc, "response", None),
+                    "status_code",
+                    None,
+                ),
+                "ok": False,
+            }
             LOG.warning(
-                "Security source %s failed (%s)",
-                source["source_id"],
+                "Security source %s failed after %.2fs (%s, HTTP %s)",
+                source_id,
+                time.monotonic() - started,
                 type(exc).__name__,
+                self.source_metrics[source_id]["http_status"] or "n/a",
             )
             self.database.record_source_health(
                 _source_record(
@@ -1035,6 +1355,8 @@ class SecurityMonitorService:
             return [], False
 
     def run(self) -> dict[str, int | str]:
+        pipeline_started = utc_now()
+        started = time.monotonic()
         now = utc_now()
         source_collectors = {
             "cisa_kev": self._collect_cisa_kev,
@@ -1056,6 +1378,7 @@ class SecurityMonitorService:
         attempted = 0
         failed_sources = 0
         for source in SECURITY_SOURCES:
+            self.cancellation.check()
             cursor = _to_utc(
                 self.database.get_state(
                     f"security_source_cursor:{source['source_id']}"
@@ -1070,8 +1393,10 @@ class SecurityMonitorService:
             attempted += 1
             failed_sources += int(not ok)
             if alerts:
+                self.cancellation.check()
                 filtered = filter_security_alerts(alerts)
                 qualified_alerts = filtered["alerts"]
+                self.cancellation.check()
                 persisted = self.database.enqueue_security_alerts(qualified_alerts)
                 detected += len(alerts)
                 unique_incident_ids.update(
@@ -1088,14 +1413,29 @@ class SecurityMonitorService:
                 severity_escalations += persisted.get("severity_escalated", 0)
                 alerts_queued += persisted.get("enqueued", 0)
             if ok:
+                self.cancellation.check()
                 self.database.set_state(
                     f"security_source_cursor:{source['source_id']}",
                     now,
                 )
+        self.cancellation.check()
         delivery = self._deliver_pending()
         if failed_sources == 0:
+            self.cancellation.check()
             self.database.set_state("last_security_monitor_success", now)
+        self.cancellation.check()
         metrics = {
+            "pipeline_started_at": pipeline_started.isoformat(),
+            "pipeline_ended_at": utc_now().isoformat(),
+            "pipeline_duration_seconds": round(time.monotonic() - started, 3),
+            "pipeline_terminal_state": "SUCCEEDED" if failed_sources == 0 else "PARTIAL_FAILURE",
+            "cancellation_requested_at": (
+                self.cancellation.requested_at.isoformat()
+                if self.cancellation.requested_at
+                else None
+            ),
+            **self.request_metrics,
+            "source_metrics": dict(self.source_metrics),
             "security_health_status": (
                 "DEGRADED"
                 if failed_sources
@@ -1146,6 +1486,7 @@ class SecurityMonitorService:
         return metrics
 
     def _deliver_pending(self) -> dict[str, int]:
+        self.cancellation.check()
         pending = self.database.claim_pending_security_alerts(limit=40)
         if not pending:
             status_metrics = self.database.get_security_alert_metrics()
@@ -1196,6 +1537,7 @@ class SecurityMonitorService:
         batch_id = ""
         sinhala_validation_failures = 0
         try:
+            self.cancellation.check()
             messages = format_security_alerts(selected)
             if any(
                 telegram_text_length(message) > SAFE_MESSAGE_LIMIT
@@ -1240,12 +1582,18 @@ class SecurityMonitorService:
                 if progress != len(selected):
                     raise RuntimeError("Unable to initialize security delivery progress")
             for index in range(resume_index, len(messages)):
-                part_ids = self.telegram.send_html_messages([messages[index]])
+                self.cancellation.check()
+                part_ids = self.telegram.send_html_messages(
+                    [messages[index]],
+                    max_attempts=1,
+                    cancellation_check=self.cancellation.check,
+                )
                 if len(part_ids) != 1:
                     raise RuntimeError(
                         "Telegram did not return exactly one message ID for a part"
                     )
                 message_ids.extend(part_ids)
+                self.cancellation.check()
                 progress = self.database.record_security_alert_progress(
                     alert_ids,
                     batch_id=batch_id,
@@ -1255,11 +1603,14 @@ class SecurityMonitorService:
                 )
                 if progress != len(selected):
                     raise RuntimeError("Unable to persist security delivery progress")
+        except SecurityPipelineCancelled:
+            raise
         except Exception as exc:
             sinhala_validation_failures = int(
                 isinstance(exc, BilingualAlertValidationError)
             )
             for alert in selected:
+                self.cancellation.check()
                 self.database.finish_security_alert(
                     alert["alert_id"],
                     succeeded=False,
@@ -1276,6 +1627,7 @@ class SecurityMonitorService:
             delivered = 1
             failed = 0
             for alert in selected:
+                self.cancellation.check()
                 self.database.finish_security_alert(
                     alert["alert_id"],
                     succeeded=True,

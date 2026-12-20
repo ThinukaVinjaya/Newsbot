@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from collectors.rss_collector import collect_feed
 
 
@@ -29,4 +31,7 @@ def test_collect_feed_parses_rss_and_metadata(monkeypatch):
     assert article["publisher"] == "Example"
     assert article["content_status"] == "metadata_only"
     assert article["etag"] == "abc"
+    assert article["published_at"] == datetime(2025, 12, 10, 12, tzinfo=timezone.utc)
+    assert article["first_seen_at"].tzinfo == timezone.utc
+    assert article["collected_at"].tzinfo == timezone.utc
 

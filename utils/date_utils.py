@@ -22,3 +22,20 @@ def parse_date(value: str | None) -> datetime | None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
 
+
+def normalize_datetime(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        return parse_date(value)
+    elif isinstance(value, tuple) and len(value) >= 6:
+        try:
+            parsed = datetime(*value[:6], tzinfo=timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+

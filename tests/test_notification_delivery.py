@@ -686,3 +686,58 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
     assert database.saved["notification_decision"] == "IMMEDIATE"
     assert database.saved["immediate_notification_status"] == "pending"
     assert database.saved["daily_digest_status"] == "eligible"
+
+
+def test_undated_recently_collected_article_is_processed_without_inventing_published_at(
+    monkeypatch,
+):
+    class Database:
+        saved = None
+
+        def find_similar_articles(self, _article):
+            return []
+
+        def save_article(self, article):
+            self.saved = dict(article)
+            self.saved["article_id"] = "recent-undated"
+            return self.saved, True
+
+        def set_state(self, *_args):
+            pass
+
+    class Gemini:
+        def analyze(self, *_args):
+            return {
+                "english_summary": "A verified technology update.",
+                "sinhala_summary": "තහවුරු කළ තාක්ෂණික යාවත්කාලීනයක්.",
+                "why_it_matters_en": "It may affect users.",
+                "why_it_matters_si": "එය පරිශීලකයින්ට බලපායි.",
+            }
+
+    monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
+    monkeypatch.setattr(main, "verification_status", lambda _article: "PRIMARY_SOURCE")
+    monkeypatch.setattr(
+        main,
+        "classify_notification",
+        lambda *_args: {
+            "decision": "DIGEST",
+            "reason": "recently collected, publication date unknown",
+            "priority": "P3",
+            "priority_rank": 0,
+        },
+    )
+    article = {
+        "title": "A recent technology update",
+        "content": "Detailed source information about the technology update. " * 4,
+        "category": "Technology",
+        "source_tier": 1,
+        "source_type": "rss",
+        "first_seen_at": utc_now(),
+        "url": "https://example.com/recent-undated",
+    }
+    database = Database()
+
+    assert main.process_article(article, database, Gemini()) is True
+    assert database.saved["freshness_status"] == "fresh"
+    assert database.saved["notification_decision"] == "DIGEST"
+    assert database.saved.get("published_at") is None

@@ -15,7 +15,7 @@ from services.category_service import (
 )
 from services.deduplication_service import content_hash, url_fingerprint
 from services.importance_service import score_importance
-from utils.date_utils import parse_date, utc_now
+from utils.date_utils import normalize_datetime, parse_date, utc_now
 from utils.url_utils import article_id, normalize_url
 
 LOG = logging.getLogger(__name__)
@@ -53,6 +53,8 @@ class MongoDBService:
             uri,
             serverSelectionTimeoutMS=8000,
             connectTimeoutMS=8000,
+            socketTimeoutMS=15000,
+            waitQueueTimeoutMS=8000,
             tz_aware=True,
         )
 
@@ -357,7 +359,7 @@ class MongoDBService:
             [
                 ("processing_status", ASCENDING),
                 ("next_retry_at", ASCENDING),
-                ("queued_at", ASCENDING),
+                ("freshness_timestamp", DESCENDING),
             ]
         )
         self.article_queue.create_index(
@@ -667,9 +669,26 @@ class MongoDBService:
                 article.get("category") or ""
             ).strip()
             ranking = score_importance({**article, "category": category})
+            published_at = normalize_datetime(article.get("published_at"))
+            collected_at = normalize_datetime(article.get("collected_at")) or now
+            first_seen_at = (
+                normalize_datetime(article.get("first_seen_at"))
+                or collected_at
+            )
+            created_at = normalize_datetime(article.get("created_at"))
+            freshness_timestamp = (
+                published_at
+                or first_seen_at
+                or collected_at
+                or created_at
+            )
             document = {
                 **article,
                 "category": category,
+                "published_at": published_at,
+                "collected_at": collected_at,
+                "first_seen_at": first_seen_at,
+                "freshness_timestamp": freshness_timestamp,
                 "article_id": article_id(normalized),
                 "normalized_url": normalized,
                 "original_url": str(url),
@@ -820,7 +839,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("queued_at", ASCENDING),
+                        ("freshness_timestamp", DESCENDING),
+                        ("published_at", DESCENDING),
+                        ("first_seen_at", DESCENDING),
+                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -857,7 +879,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("queued_at", ASCENDING),
+                        ("freshness_timestamp", DESCENDING),
+                        ("published_at", DESCENDING),
+                        ("first_seen_at", DESCENDING),
+                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -933,6 +958,13 @@ class MongoDBService:
                 {"processing_status": status}
             )
             for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED", "RETRY")
+        } | {
+            "stale": self.article_queue.count_documents(
+                {"processing_result": "stale"}
+            ),
+            "undated": self.article_queue.count_documents(
+                {"processing_result": "undated"}
+            ),
         }
 
     def get_article_queue_metrics_by_category(self) -> dict[str, dict[str, int]]:

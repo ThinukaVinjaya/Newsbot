@@ -50,9 +50,13 @@ from services.mongodb_cleanup_service import MongoDBCleanupService
 from services.database_reset_service import DatabaseResetService
 from services.source_health_service import collect_all, source_health_status
 from services.security_monitor_service import SecurityMonitorService
+from services.security_monitor_service import (
+    SecurityCancellation,
+    SecurityPipelineCancelled,
+)
 from services.telegram_service import TelegramService
 from services.verification_service import verification_status
-from utils.date_utils import parse_date, utc_now
+from utils.date_utils import normalize_datetime, utc_now
 from utils.logging_utils import configure_logging
 from utils.url_utils import is_usable_source_url, normalize_url
 
@@ -170,6 +174,30 @@ def _acquire_monitor_lock(
         )
         time.sleep(sleep_seconds)
         delay = min(delay * 2, max_delay)
+
+
+def _shutdown_pipeline_workers(
+    executor,
+    futures,
+    cancellation: SecurityCancellation | None,
+) -> None:
+    active = [
+        future
+        for future in futures
+        if future is not None and not future.done()
+    ]
+    if active and cancellation is not None:
+        cancellation.request("monitor_shutdown")
+    for future in active:
+        future.cancel()
+    executor.shutdown(wait=True)
+    if any(
+        future is not None and not future.done()
+        for future in futures
+    ):
+        raise RuntimeError(
+            "Monitor workers are still active; refusing to release the execution lock"
+        )
 
 
 def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
@@ -412,23 +440,23 @@ def freshness_status(
     max_age_hours: int,
     now: datetime | None = None,
 ) -> str:
-
-    published = article.get("published_at")
-
-    if isinstance(published, str):
-        published = parse_date(published)
-
-    if not isinstance(published, datetime):
+    freshness_date = None
+    for field in (
+        "published_at",
+        "first_seen_at",
+        "collected_at",
+        "created_at",
+        "queued_at",
+    ):
+        freshness_date = normalize_datetime(article.get(field))
+        if freshness_date:
+            break
+    if freshness_date is None:
         return "undated"
-
-    if published.tzinfo is None:
-        published = published.replace(
-            tzinfo=timezone.utc
-        )
-
+    reference_time = normalize_datetime(now) or utc_now()
     age = (
-        (now or utc_now())
-        - published.astimezone(timezone.utc)
+        reference_time
+        - freshness_date
     ).total_seconds()
 
     if age < -6 * 3600:
@@ -927,6 +955,19 @@ def collect_news(
             )
 
     normalized_started = time.perf_counter()
+    collection_timestamp = utc_now()
+    for article in articles:
+        for field in (
+            "published_at",
+            "first_seen_at",
+            "collected_at",
+            "created_at",
+            "queued_at",
+        ):
+            if field in article:
+                article[field] = normalize_datetime(article[field])
+        article.setdefault("collected_at", collection_timestamp)
+        article.setdefault("first_seen_at", collection_timestamp)
     unique: dict[str, dict] = {}
     malformed_urls = 0
     for article in _merge_candidates(articles):
@@ -1022,6 +1063,8 @@ def collect_news(
         duplicates_rejected,
     )
     db.set_state("last_collection_articles_enqueued", queue_result["enqueued"])
+    db.set_state("last_collection_articles_selected", len(selected))
+    db.set_state("last_collection_articles_queue_duplicates", queue_result["duplicates"])
     db.set_state("last_collection_invalid_articles", queue_result["rejected"])
     db.set_state("last_global_collection_completed", utc_now())
     db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
@@ -1076,6 +1119,15 @@ def process_article(
 ) -> bool:
 
     queued_article = article
+    for field in (
+        "published_at",
+        "first_seen_at",
+        "collected_at",
+        "created_at",
+        "queued_at",
+    ):
+        if field in article:
+            article[field] = normalize_datetime(article[field])
     existing_reader = getattr(db, "get_article_by_id", None)
     existing = (
         existing_reader(str(article["article_id"]))
@@ -1132,13 +1184,19 @@ def process_article(
     )
     if article["freshness_status"] != "fresh" and not reusable_existing_analysis:
         article.update(score_importance(article))
-        article["notification_status"] = article["freshness_status"]
+        article["notification_status"] = (
+            "unknown_date"
+            if article["freshness_status"] == "undated"
+            else article["freshness_status"]
+        )
         article["analysis_status"] = "excluded"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
         article["notification_decision"] = "SKIP"
         article["notification_decision_reason"] = (
-            f"article_{article['freshness_status']}"
+            "article_date_unknown_conservative_skip"
+            if article["freshness_status"] == "undated"
+            else f"article_{article['freshness_status']}"
         )
         _, inserted = db.save_article(article)
         article["article_persisted"] = bool(inserted)
@@ -1736,18 +1794,61 @@ def run_cybersecurity_pipeline(
     db: MongoDBService,
     telegram: TelegramService,
     github_token: str = "",
+    cancellation: SecurityCancellation | None = None,
+    deadline_seconds: int = 180,
 ) -> dict:
     """Independent severity-first cybersecurity execution path."""
     started = time.perf_counter()
+    started_at = utc_now()
+    cancellation = cancellation or SecurityCancellation(deadline_seconds)
+    metrics = {}
+    service = None
     try:
-        metrics = SecurityMonitorService(
+        service = SecurityMonitorService(
             db,
             telegram,
             github_token=github_token,
-        ).run()
+            cancellation=cancellation,
+        )
+        metrics = service.run()
         return {
-            "status": "success",
-            "duration_seconds": round(time.perf_counter() - started, 2),
+            "status": (
+                "partial_failure"
+                if metrics.get("security_sources_failed", 0)
+                else "success"
+            ),
+            "duration_seconds": round(time.perf_counter() - started, 3),
+            "metrics": metrics,
+        }
+    except SecurityPipelineCancelled as exc:
+        LOG.warning(
+            "Cybersecurity pipeline cancelled reason=%s",
+            type(exc).__name__,
+        )
+        metrics = {
+            **(service.request_metrics if service else {}),
+            "source_metrics": dict(service.source_metrics) if service else {},
+            "pipeline_started_at": started_at.isoformat(),
+            "pipeline_ended_at": utc_now().isoformat(),
+            "pipeline_duration_seconds": round(
+                time.perf_counter() - started,
+                3,
+            ),
+            "pipeline_terminal_state": "CANCELLED",
+            "cancellation_requested_at": (
+                cancellation.requested_at.isoformat()
+                if cancellation.requested_at
+                else None
+            ),
+            "security_sources_attempted": 0,
+            "security_sources_failed": 0,
+            "security_alerts_detected": 0,
+            "security_alerts_delivered": 0,
+            "security_alert_delivery_failures": 0,
+        }
+        return {
+            "status": "cancelled",
+            "duration_seconds": round(time.perf_counter() - started, 3),
             "metrics": metrics,
         }
     except Exception as exc:
@@ -1756,6 +1857,18 @@ def run_cybersecurity_pipeline(
             type(exc).__name__,
         )
         raise
+    finally:
+        metrics["worker_actual_completion_at"] = utc_now().isoformat()
+        metrics.setdefault("pipeline_started_at", started_at.isoformat())
+        metrics.setdefault("pipeline_ended_at", utc_now().isoformat())
+        metrics.setdefault(
+            "pipeline_terminal_state",
+            "FAILED",
+        )
+        metrics.setdefault(
+            "pipeline_duration_seconds",
+            round(time.perf_counter() - started, 3),
+        )
 
 
 def run_general_news_pipeline(
@@ -1900,6 +2013,9 @@ def run_general_news_pipeline(
     persisted_notification_ids: set[str] = set()
     classification_counts = {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0}
     classification_by_category: dict[str, dict[str, int]] = {}
+    fresh_articles_processed = 0
+    undated_articles = 0
+    stale_articles = 0
 
     def process_claimed(article: dict) -> tuple[dict, bool, str | None]:
         article_id_value = article["article_id"]
@@ -2037,10 +2153,13 @@ def run_general_news_pipeline(
                     and processed_article.get("notification_persisted")
                 ):
                     category_counts["notifications_created"] += 1
+                freshness = processed_article.get("freshness_status")
                 stale_rejected += int(
-                    processed_article.get("freshness_status")
-                    in {"stale", "undated", "future_dated"}
+                    freshness in {"stale", "future_dated"}
                 )
+                fresh_articles_processed += int(freshness == "fresh")
+                undated_articles += int(freshness == "undated")
+                stale_articles += int(freshness == "stale")
                 db.finish_queued_article(
                     article_id_value,
                     succeeded=True,
@@ -2089,6 +2208,19 @@ def run_general_news_pipeline(
         values.get("processing_failed", 0)
         for values in classification_by_category.values()
     )
+    selected_urls = set()
+    for candidate in new_candidates:
+        try:
+            selected_urls.add(normalize_url(str(candidate.get("url") or "")))
+        except ValueError:
+            continue
+    selected_claimed = sum(
+        normalize_url(str(item.get("url") or ""))
+        in selected_urls
+        for item in collected
+        if item.get("url")
+    )
+    previously_queued_claimed = max(0, len(queue_items) - selected_claimed)
     terminal_status = (
         "partial_failure"
         if notification_persistence_failed or has_processing_failures
@@ -2117,6 +2249,18 @@ def run_general_news_pipeline(
         "notifications_pending": pending_notifications,
         "candidates_persisted_to_queue": candidates_persisted_to_queue,
         "articles_claimed": len(queue_items),
+        "newly_selected": len(new_candidates),
+        "newly_selected_claimed": selected_claimed,
+        "previously_queued_claimed": previously_queued_claimed,
+        "fresh_articles_processed": fresh_articles_processed,
+        "undated_articles": undated_articles,
+        "stale_articles": stale_articles,
+        "duplicate_articles": int(
+            db.get_state("last_collection_duplicates_rejected", 0)
+        ),
+        "queue_duplicates": int(
+            db.get_state("last_collection_articles_queue_duplicates", 0)
+        ),
         "articles_persisted": articles_persisted,
         "articles_processing_attempted": len(collected),
         "articles_processing_succeeded": successful,
@@ -2135,6 +2279,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
     execution_id = uuid4().hex
     run_started = time.perf_counter()
+    run_started_at = utc_now()
     LOG.info("Monitor execution requested execution_id=%s", execution_id)
     config = load_source_config()
 
@@ -2145,6 +2290,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         dedup_retention_days=settings.dedup_retention_days,
     )
     lock_token = None
+    parallel_executor = None
+    security_future = None
+    general_future = None
+    security_cancellation = None
 
     try:
 
@@ -2185,6 +2334,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             settings.telegram_chat_id,
         )
 
+        security_deadline_seconds = int(
+            getattr(settings, "security_pipeline_deadline_seconds", 180)
+        )
+        security_cancellation = SecurityCancellation(
+            security_deadline_seconds
+        )
         parallel_executor = ThreadPoolExecutor(
             max_workers=2,
             thread_name_prefix="newsbot-pipeline",
@@ -2197,6 +2352,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 db,
                 telegram,
                 settings.github_token,
+                security_cancellation,
+                security_deadline_seconds,
             )
             if getattr(settings, "security_pipeline_enabled", True)
             else None
@@ -2284,17 +2441,30 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         security_error = None
         raise_after_general_dispatch = False
         try:
-            security_metrics = (
-                security_future.result(timeout=240)["metrics"]
-                if security_future is not None
-                else {
+            if security_future is not None:
+                security_result = security_future.result(
+                    timeout=max(
+                        0.0,
+                        security_cancellation.remaining_seconds(),
+                    )
+                )
+                security_metrics = security_result["metrics"]
+                if security_result.get("status") in {"cancelled", "failed"}:
+                    security_error = RuntimeError(
+                        str(security_result.get("status"))
+                    )
+                elif security_result.get("status") == "partial_failure":
+                    LOG.warning(
+                        "[SECURITY] Pipeline completed with partial source failures"
+                    )
+            else:
+                security_metrics = {
                     "security_sources_attempted": 0,
                     "security_sources_failed": 0,
                     "security_alerts_detected": 0,
                     "security_alerts_delivered": 0,
                     "security_alert_delivery_failures": 0,
                 }
-            )
         except Exception as exc:
             security_error = exc
             LOG.error(
@@ -2302,10 +2472,11 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 type(exc).__name__,
             )
             if isinstance(exc, TimeoutError) and security_future is not None:
+                security_cancellation.request("monitor_timeout")
                 security_future.cancel()
                 LOG.error(
-                    "[MONITOR] Security pipeline timed out; cancellation requested "
-                    "and lock held until worker completion"
+                    "[MONITOR] Security pipeline deadline reached; cooperative "
+                    "cancellation requested"
                 )
             raise_after_general_dispatch = general_error is not None
             security_metrics = {
@@ -2350,7 +2521,25 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             if security_future is not None and security_future.done()
             else "[SECURITY] Pipeline terminal state: failed"
         )
-        parallel_executor.shutdown(wait=True)
+        _shutdown_pipeline_workers(
+            parallel_executor,
+            (general_future, security_future),
+            security_cancellation,
+        )
+        parallel_executor = None
+        if security_future is not None and security_future.done():
+            try:
+                finished_security_result = security_future.result()
+            except Exception as exc:
+                LOG.warning(
+                    "[SECURITY] Worker stopped with error before metrics "
+                    "collection error_type=%s",
+                    type(exc).__name__,
+                )
+            else:
+                security_metrics.update(
+                    finished_security_result.get("metrics", {})
+                )
         LOG.info("[MONITOR] Both pipeline results collected")
 
         if general_pipeline_completed:
@@ -2569,9 +2758,76 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         }
         metrics = {
             **source_metrics,
+            "pipeline_started_at": run_started_at.isoformat(),
+            "pipeline_ended_at": utc_now().isoformat(),
+            "pipeline_duration_seconds": duration,
+            "pipeline_terminal_state": (
+                "FAILED"
+                if general_error is not None or security_error is not None
+                else "SUCCEEDED"
+            ),
+            "security_pipeline_started_at": security_metrics.get(
+                "pipeline_started_at"
+            ),
+            "security_pipeline_ended_at": security_metrics.get(
+                "pipeline_ended_at"
+            ),
+            "security_pipeline_duration_seconds": security_metrics.get(
+                "pipeline_duration_seconds"
+            ),
+            "security_pipeline_terminal_state": security_metrics.get(
+                "pipeline_terminal_state",
+                "DISABLED" if security_future is None else "FAILED",
+            ),
+            "security_cancellation_requested_at": security_metrics.get(
+                "cancellation_requested_at"
+            ),
+            "security_worker_actual_completion_at": security_metrics.get(
+                "worker_actual_completion_at"
+            ),
+            "security_source_request_count": security_metrics.get(
+                "source_request_count",
+                0,
+            ),
+            "security_source_request_duration_seconds": security_metrics.get(
+                "source_request_duration_seconds",
+                {},
+            ),
+            "security_source_timeout_count": security_metrics.get(
+                "source_timeout_count",
+                0,
+            ),
+            "security_source_error_count": security_metrics.get(
+                "source_error_count",
+                0,
+            ),
+            "security_source_metrics": security_metrics.get(
+                "source_metrics",
+                {},
+            ),
             "candidates_selected": len(new_candidates),
             "candidates_persisted_to_queue": candidates_persisted_to_queue,
             "articles_claimed": articles_claimed,
+            "newly_selected": general_result.get(
+                "newly_selected",
+                len(new_candidates),
+            ),
+            "newly_selected_claimed": general_result.get(
+                "newly_selected_claimed",
+                0,
+            ),
+            "previously_queued_claimed": general_result.get(
+                "previously_queued_claimed",
+                articles_claimed,
+            ),
+            "fresh_articles_processed": general_result.get(
+                "fresh_articles_processed",
+                0,
+            ),
+            "undated_articles": general_result.get("undated_articles", 0),
+            "stale_articles": general_result.get("stale_articles", 0),
+            "duplicate_articles": general_result.get("duplicate_articles", 0),
+            "queue_duplicates": general_result.get("queue_duplicates", 0),
             "articles_persisted": articles_persisted,
             "articles_processing_attempted": articles_processing_attempted,
             "articles_processing_succeeded": articles_processing_succeeded,
@@ -2813,6 +3069,13 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
     finally:
 
         try:
+            if parallel_executor is not None:
+                _shutdown_pipeline_workers(
+                    parallel_executor,
+                    (general_future, security_future),
+                    security_cancellation,
+                )
+                parallel_executor = None
             if lock_token is not None:
                 db.release_execution_lock(
                     "monitor",

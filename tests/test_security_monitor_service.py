@@ -6,6 +6,8 @@ import pytest
 from services.security_monitor_service import (
     CISA_KEV_URL,
     SECURITY_SOURCES,
+    SecurityCancellation,
+    SecurityPipelineCancelled,
     SecurityMonitorService,
     classify_security_event,
 )
@@ -42,9 +44,8 @@ def test_security_http_retries_transient_status_with_source_timeout(monkeypatch)
             return self.responses.pop(0)
 
     database = FakeDatabase()
-    service = SecurityMonitorService(database, object())
     session = Session()
-    service.session = session
+    service = SecurityMonitorService(database, object(), session=session)
     monkeypatch.setattr("services.security_monitor_service.time.sleep", lambda _delay: None)
 
     assert service._get_json(CISA_KEV_URL) == {"vulnerabilities": []}
@@ -62,14 +63,175 @@ def test_security_http_does_not_retry_or_bypass_tls_validation(monkeypatch):
             self.calls += 1
             raise requests.exceptions.SSLError("certificate validation failed")
 
-    service = SecurityMonitorService(FakeDatabase(), object())
     session = Session()
-    service.session = session
+    service = SecurityMonitorService(FakeDatabase(), object(), session=session)
     monkeypatch.setattr("services.security_monitor_service.time.sleep", lambda _delay: None)
 
     with pytest.raises(requests.exceptions.SSLError):
         service._get_json(CISA_KEV_URL)
     assert session.calls == 1
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [requests.ConnectTimeout("connect timed out"), requests.ReadTimeout("read timed out")],
+)
+def test_security_http_connection_and_read_timeouts_are_explicit(
+    monkeypatch,
+    exception,
+):
+    class Session:
+        headers = {}
+
+        def __init__(self):
+            self.kwargs = None
+
+        def get(self, _url, **kwargs):
+            self.kwargs = kwargs
+            raise exception
+
+    monkeypatch.setattr(
+        "services.security_monitor_service.SECURITY_REQUEST_MAX_ATTEMPTS",
+        1,
+    )
+    session = Session()
+    service = SecurityMonitorService(FakeDatabase(), object(), session=session)
+
+    with pytest.raises(type(exception)):
+        service._get_json(CISA_KEV_URL)
+
+    assert session.kwargs["timeout"] == (5, 20)
+    assert session.kwargs["stream"] is True
+    assert service.request_metrics["source_timeout_count"] == 1
+
+
+def test_security_retry_budget_ends_before_attempt_limit(monkeypatch):
+    class Session:
+        headers = {}
+
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, *_args, **_kwargs):
+            self.calls += 1
+            raise requests.ConnectionError("network unavailable")
+
+    monkeypatch.setattr(
+        "services.security_monitor_service.SECURITY_REQUEST_MAX_DURATION_SECONDS",
+        0.02,
+    )
+    session = Session()
+    service = SecurityMonitorService(FakeDatabase(), object(), session=session)
+
+    with pytest.raises(requests.Timeout, match="deadline exceeded"):
+        service._get_json(CISA_KEV_URL)
+
+    assert session.calls == 1
+    assert service.request_metrics["source_timeout_count"] == 1
+
+
+def test_security_pinned_http_uses_bounded_tls_verified_connect_and_read_timeouts(
+    monkeypatch,
+):
+    class RawResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+        reason = "OK"
+
+        def stream(self, _chunk_size, decode_content=True):
+            assert decode_content is True
+            yield b'{"vulnerabilities": []}'
+
+        def close(self):
+            pass
+
+    calls = {}
+
+    class Pool:
+        def __init__(self, **kwargs):
+            calls["pool"] = kwargs
+
+        def urlopen(self, _method, _path, **kwargs):
+            calls["request"] = kwargs
+            return RawResponse()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "services.security_monitor_service._resolve_public_ip",
+        lambda _url, **_kwargs: (
+            "https",
+            "www.cisa.gov",
+            443,
+            "93.184.216.34",
+        ),
+    )
+    monkeypatch.setattr(
+        "services.security_monitor_service.urllib3.HTTPSConnectionPool",
+        Pool,
+    )
+    service = SecurityMonitorService(FakeDatabase(), object())
+
+    response = service._get_pinned_response(
+        CISA_KEV_URL,
+        {"User-Agent": "NewsbotSecurityMonitor/1.0"},
+        (5, 20),
+        service.cancellation.deadline_monotonic,
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"vulnerabilities": []}
+    assert calls["pool"]["host"] == "93.184.216.34"
+    assert calls["pool"]["assert_hostname"] == "www.cisa.gov"
+    assert calls["pool"]["cert_reqs"] == "CERT_REQUIRED"
+    assert calls["request"]["timeout"].connect_timeout == 5
+    assert calls["request"]["timeout"].read_timeout == 20
+    assert calls["request"]["retries"] is False
+
+
+def test_slcert_links_are_checked_without_repeated_dns_lookups(monkeypatch):
+    service = SecurityMonitorService(FakeDatabase(), object())
+    monkeypatch.setattr(
+        service,
+        "_get_text",
+        lambda _url: """<html><article><time datetime="2026-12-18T12:00:00Z"></time>
+        <a href="/alerts/CVE-2026-12345">CVE-2026-12345 official alert</a>
+        <a href="https://attacker.example/CVE-2026-67890">CVE-2026-67890</a>
+        </article></html>""",
+    )
+    monkeypatch.setattr(
+        "services.security_monitor_service._resolve_public_ip",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Article links must not trigger DNS lookups")
+        ),
+    )
+
+    alerts = service._collect_slcert(
+        datetime(2026, 12, 17, tzinfo=timezone.utc)
+    )
+
+    assert len(alerts) == 1
+    assert alerts[0]["sources"][0]["url"] == (
+        "https://www.slcert.gov.lk/alerts/CVE-2026-12345"
+    )
+
+
+def test_cancelled_security_pipeline_stops_before_source_or_state_mutation():
+    database = FakeDatabase()
+    cancellation = SecurityCancellation(60)
+    cancellation.request("test")
+    service = SecurityMonitorService(
+        database,
+        object(),
+        cancellation=cancellation,
+    )
+
+    with pytest.raises(SecurityPipelineCancelled, match="test"):
+        service.run()
+
+    assert database.health == []
+    assert database.state == {}
 
 
 def test_github_token_and_api_headers_are_scoped_to_github_host():
@@ -111,13 +273,13 @@ def test_github_token_and_api_headers_are_scoped_to_github_host():
     assert "Authorization" not in session.headers
 
 
-def test_github_rate_limit_reset_informs_bounded_retry_delay(monkeypatch):
+def test_github_rate_limit_reset_is_capped_by_retry_budget(monkeypatch):
     class Response:
         headers = {"X-RateLimit-Reset": "120"}
 
     monkeypatch.setattr("services.security_monitor_service.time.time", lambda: 100)
 
-    assert SecurityMonitorService._retry_delay(1, Response()) == 20
+    assert SecurityMonitorService._retry_delay(1, Response()) == 4
 
 
 class FakeDatabase:
@@ -429,7 +591,7 @@ def test_one_run_sends_one_consolidated_message_with_two_maximum_events():
     sent = []
 
     class Telegram:
-        def send_html_messages(self, messages):
+        def send_html_messages(self, messages, **_kwargs):
             sent.extend(messages)
             return [100 + len(sent)]
 
@@ -475,7 +637,7 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
             self.finished.append((alert_id, kwargs))
 
     class Telegram:
-        def send_html_messages(self, messages):
+        def send_html_messages(self, messages, **_kwargs):
             assert messages
             raise RuntimeError("Telegram unavailable")
 
@@ -568,7 +730,7 @@ def test_partial_multipart_delivery_resumes_without_resending_sent_parts():
             self.calls = 0
             self.sent = []
 
-        def send_html_messages(self, messages):
+        def send_html_messages(self, messages, **_kwargs):
             assert len(messages) == 1
             self.calls += 1
             if self.calls == 2:
@@ -616,7 +778,7 @@ def test_incomplete_sinhala_alert_is_recorded_and_not_sent():
             self.finished = (alert_id, kwargs)
 
     class Telegram:
-        def send_html_messages(self, _messages):
+        def send_html_messages(self, _messages, **_kwargs):
             raise AssertionError("Invalid bilingual alert must not be sent")
 
     database = Database()

@@ -321,6 +321,10 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
         document["processing_status"] == "PENDING"
         for document in service.article_queue.documents.values()
     )
+    queued_one = service.article_queue.documents["https://example.com/one"]
+    assert queued_one["published_at"] is None
+    assert queued_one["first_seen_at"].tzinfo == timezone.utc
+    assert queued_one["freshness_timestamp"] == queued_one["first_seen_at"]
     assert (
         service.article_queue.documents["https://example.com/one"]["category"]
         == "Automation & Robotics"
@@ -369,7 +373,10 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
-        ("queued_at", 1),
+        ("freshness_timestamp", -1),
+        ("published_at", -1),
+        ("first_seen_at", -1),
+        ("queued_at", -1),
         ("candidate_priority_rank", -1),
         ("candidate_priority_score", -1),
     ]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import threading
+from collections.abc import Callable
 
 import requests
 
@@ -103,6 +104,7 @@ class TelegramService:
         messages: list[str],
         max_attempts: int = 3,
         disable_web_page_preview: bool = True,
+        cancellation_check: Callable[[], None] | None = None,
     ) -> list[int]:
         if not messages:
             raise ValueError("At least one HTML message is required")
@@ -113,6 +115,7 @@ class TelegramService:
             max_attempts,
             parse_mode="HTML",
             disable_web_page_preview=disable_web_page_preview,
+            cancellation_check=cancellation_check,
         )
 
     def _send_chunks(
@@ -121,9 +124,12 @@ class TelegramService:
         max_attempts: int,
         parse_mode: str | None = None,
         disable_web_page_preview: bool = True,
+        cancellation_check: Callable[[], None] | None = None,
     ) -> list[int]:
         message_ids = []
         for chunk in chunks:
+            if cancellation_check:
+                cancellation_check()
             payload = {
                 "chat_id": self.chat_id,
                 "text": chunk,
@@ -131,16 +137,29 @@ class TelegramService:
             }
             if parse_mode:
                 payload["parse_mode"] = parse_mode
-            with self._send_lock:
+            acquired = False
+            try:
+                if cancellation_check:
+                    while not acquired:
+                        cancellation_check()
+                        acquired = self._send_lock.acquire(timeout=0.1)
+                else:
+                    self._send_lock.acquire()
+                    acquired = True
                 elapsed = time.monotonic() - TelegramService._last_send_at
                 if elapsed < self._minimum_send_interval:
                     time.sleep(self._minimum_send_interval - elapsed)
+                if cancellation_check:
+                    cancellation_check()
                 result = self._call(
                     "sendMessage",
                     payload,
                     max_attempts=max_attempts,
                 )
                 TelegramService._last_send_at = time.monotonic()
+            finally:
+                if acquired:
+                    self._send_lock.release()
             message_ids.append(result["message_id"])
         return message_ids
 

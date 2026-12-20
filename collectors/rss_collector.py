@@ -8,7 +8,7 @@ import feedparser
 import requests
 
 from collectors.article_extractor import validate_public_http_url
-from utils.date_utils import parse_date
+from utils.date_utils import normalize_datetime, parse_date, utc_now
 from utils.text_utils import clean_text
 
 LOG = logging.getLogger(__name__)
@@ -35,11 +35,24 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
     if parsed.bozo and not parsed.entries:
         raise ValueError(f"Invalid feed from {source.get('name', source['source_url'])}")
     output = []
+    collected_at = utc_now()
     for entry in parsed.entries:
         link = entry.get("link")
         if not link:
             continue
-        published = entry.get("published") or entry.get("updated")
+        published = (
+            entry.get("published")
+            or entry.get("updated")
+            or entry.get("published_parsed")
+            or entry.get("updated_parsed")
+        )
+        if not isinstance(published, str):
+            published = None
+        published_at = parse_date(published)
+        if published_at is None:
+            published_at = normalize_datetime(
+                entry.get("published_parsed") or entry.get("updated_parsed")
+            )
         summary = clean_text(entry.get("summary", ""))
         content = clean_text(
             " ".join(item.get("value", "") for item in entry.get("content", []))
@@ -54,7 +67,9 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
                 "source_type": source.get("source_type", "rss"),
                 "description": summary,
                 "content": content,
-                "published_at": parse_date(published),
+                "published_at": published_at,
+                "collected_at": collected_at,
+                "first_seen_at": collected_at,
                 "content_status": (
                     "full" if len(content) >= 1200
                     else "partial" if content

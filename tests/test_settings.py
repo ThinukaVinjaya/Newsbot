@@ -96,6 +96,19 @@ def test_monitor_lock_retry_settings_have_safe_defaults_and_validate(monkeypatch
         Settings.from_env()
 
 
+def test_security_pipeline_deadline_is_configurable_and_bounded(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.delenv("SECURITY_PIPELINE_DEADLINE_SECONDS", raising=False)
+    assert Settings.from_env().security_pipeline_deadline_seconds == 180
+
+    monkeypatch.setenv("SECURITY_PIPELINE_DEADLINE_SECONDS", "90")
+    assert Settings.from_env().security_pipeline_deadline_seconds == 90
+
+    monkeypatch.setenv("SECURITY_PIPELINE_DEADLINE_SECONDS", "601")
+    with pytest.raises(RuntimeError, match="SECURITY_PIPELINE_DEADLINE_SECONDS"):
+        Settings.from_env()
+
+
 def test_cleanup_settings_need_only_mongodb_credentials(monkeypatch):
     monkeypatch.setenv("MONGODB_URI", "mongodb://example.invalid")
     for key in (

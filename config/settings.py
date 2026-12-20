@@ -54,6 +54,7 @@ class Settings:
     general_news_relevance_first_delivery: bool = True
     general_news_priority_required: bool = False
     security_pipeline_enabled: bool = True
+    security_pipeline_deadline_seconds: int = 180
     general_news_pipeline_enabled: bool = True
     parallel_monitor_enabled: bool = True
     news_persistence_priority_first: bool = True
@@ -156,6 +157,9 @@ class Settings:
                 "SECURITY_PIPELINE_ENABLED",
                 True,
             )
+            security_pipeline_deadline_seconds = int(
+                os.getenv("SECURITY_PIPELINE_DEADLINE_SECONDS", "180")
+            )
             general_news_pipeline_enabled = _env_bool(
                 "GENERAL_NEWS_PIPELINE_ENABLED",
                 True,
@@ -210,6 +214,10 @@ class Settings:
             )
         if monitor_lock_max_wait_seconds < 0:
             raise RuntimeError("MONITOR_LOCK_MAX_WAIT_SECONDS cannot be negative")
+        if not 30 <= security_pipeline_deadline_seconds <= 600:
+            raise RuntimeError(
+                "SECURITY_PIPELINE_DEADLINE_SECONDS must be between 30 and 600"
+            )
         if security_notification_cooldown_hours < 0:
             raise RuntimeError("SECURITY_NOTIFICATION_COOLDOWN_HOURS cannot be negative")
         for name, value in (
@@ -279,6 +287,7 @@ class Settings:
             general_news_relevance_first_delivery=general_news_relevance_first_delivery,
             general_news_priority_required=general_news_priority_required,
             security_pipeline_enabled=security_pipeline_enabled,
+            security_pipeline_deadline_seconds=security_pipeline_deadline_seconds,
             general_news_pipeline_enabled=general_news_pipeline_enabled,
             parallel_monitor_enabled=parallel_monitor_enabled,
             news_persistence_priority_first=news_persistence_priority_first,

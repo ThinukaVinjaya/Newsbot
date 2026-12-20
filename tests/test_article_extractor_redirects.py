@@ -76,11 +76,11 @@ def test_extractor_pins_connection_to_public_ip_used_for_validation(monkeypatch)
         def close(self):
             pass
 
-    def resolve(host, port, type):
+    def resolve(host, **_kwargs):
         resolver_calls.append(host)
-        return [(None, None, None, None, ("93.184.216.34", port))]
+        return ["93.184.216.34"]
 
-    monkeypatch.setattr("collectors.article_extractor.socket.getaddrinfo", resolve)
+    monkeypatch.setattr("collectors.article_extractor._resolve_host_addresses", resolve)
     monkeypatch.setattr("collectors.article_extractor.urllib3.HTTPSConnectionPool", Pool)
     article = extract_article("https://publisher.example/story")
     assert article["final_url"] == "https://publisher.example/story"
@@ -102,12 +102,12 @@ def test_extractor_does_not_follow_redirects_to_private_addresses(monkeypatch):
         def close(self):
             pass
 
-    def resolve(host, port, *args, **kwargs):
+    def resolve(host, **_kwargs):
         resolver_hosts.append(host)
         address = "93.184.216.34" if host == "public.example" else "127.0.0.1"
-        return [(None, None, None, None, (address, port))]
+        return [address]
 
-    monkeypatch.setattr("collectors.article_extractor.socket.getaddrinfo", resolve)
+    monkeypatch.setattr("collectors.article_extractor._resolve_host_addresses", resolve)
     monkeypatch.setattr("collectors.article_extractor.urllib3.HTTPConnectionPool", Pool)
 
     try:
