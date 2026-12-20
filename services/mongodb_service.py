@@ -780,7 +780,7 @@ class MongoDBService:
         eligible = {
             "$or": [
                 {
-                    "processing_status": {"$in": ["PENDING", "RETRY"]},
+                    "processing_status": {"$in": ["PENDING", "RETRY", "RETRY_PENDING"]},
                     "next_retry_at": {"$lte": now},
                     "processing_attempts": {"$lt": max_attempts},
                 },
@@ -819,9 +819,13 @@ class MongoDBService:
             },
             "$inc": {"processing_attempts": 1},
         }
+        category_cursor = 0
         for _ in range(limit):
             article = None
-            for category in category_order:
+            for offset in range(len(category_order)):
+                category = category_order[
+                    (category_cursor + offset) % len(category_order)
+                ]
                 if category == "Artificial Intelligence":
                     category_variants = [
                         "Artificial Intelligence",
@@ -853,6 +857,10 @@ class MongoDBService:
                     return_document=ReturnDocument.AFTER,
                 )
                 if article is not None:
+                    category_cursor = (
+                        (category_cursor + offset + 1)
+                        % len(category_order)
+                    )
                     break
             if article is None:
                 article = self.article_queue.find_one_and_update(
@@ -879,6 +887,10 @@ class MongoDBService:
                     ],
                     return_document=ReturnDocument.AFTER,
                 )
+                if article is not None:
+                    category_cursor = (
+                        (category_cursor + 1) % len(category_order)
+                    )
             if article is None:
                 break
             self.record_article_fingerprint(
@@ -1555,11 +1567,21 @@ class MongoDBService:
         ]
 
     @staticmethod
-    def _pending_notification_query() -> dict:
+    def _pending_notification_query(max_attempts: int = 5) -> dict:
         return {
             "$and": [
                 {"notification_type": "immediate"},
-                {"delivery_status": {"$in": ["pending", "failed"]}},
+                {
+                    "delivery_status": {
+                        "$in": ["pending", "retry_pending", "failed"]
+                    }
+                },
+                {
+                    "$or": [
+                        {"attempts": {"$exists": False}},
+                        {"attempts": {"$lt": max_attempts}},
+                    ]
+                },
             ],
         }
 
@@ -1752,6 +1774,8 @@ class MongoDBService:
         self,
         article_id_value: str,
         notification_type: str = "immediate",
+        max_attempts: int = 5,
+        lease_seconds: int = 600,
     ) -> bool:
 
         now = utc_now()
@@ -1768,6 +1792,8 @@ class MongoDBService:
                         "notification_type": notification_type,
                         "delivery_status": "pending",
                         "created_at": now,
+                        "notification_id": f"{notification_type}:{article_id_value}",
+                        "attempts": 0,
                     }
                 },
                 upsert=True,
@@ -1780,24 +1806,32 @@ class MongoDBService:
             {
                 "article_id": article_id_value,
                 "notification_type": notification_type,
-                "$or": [
+                "$and": [
                     {
-                        "delivery_status": {
-                            "$in": ["pending", "failed"],
-                        }
+                        "$or": [
+                            {"attempts": {"$exists": False}},
+                            {"attempts": {"$lt": max_attempts}},
+                        ]
                     },
                     {
-                        "delivery_status": "sending",
-                        "lease_until": {
-                            "$lt": now,
-                        },
+                        "$or": [
+                            {
+                                "delivery_status": {
+                                    "$in": ["pending", "failed", "retry_pending"],
+                                }
+                            },
+                            {
+                                "delivery_status": {"$in": ["sending", "processing"]},
+                                "lease_until": {"$lt": now},
+                            },
+                        ]
                     },
                 ],
             },
             {
                 "$set": {
-                    "delivery_status": "sending",
-                    "lease_until": now + timedelta(minutes=10),
+                    "delivery_status": "processing",
+                    "lease_until": now + timedelta(seconds=lease_seconds),
                     "last_attempted_at": now,
                 },
                 "$inc": {"attempts": 1},
@@ -1812,12 +1846,17 @@ class MongoDBService:
         article_id_value: str,
         notification_type: str = "immediate",
     ) -> int:
-        notification = self.notifications.find_one(
-            {
-                "article_id": article_id_value,
-                "notification_type": notification_type,
-            },
-            {"attempts": 1},
+        find_notification = getattr(self.notifications, "find_one", None)
+        notification = (
+            find_notification(
+                {
+                    "article_id": article_id_value,
+                    "notification_type": notification_type,
+                },
+                {"attempts": 1},
+            )
+            if find_notification
+            else None
         )
         return int((notification or {}).get("attempts", 0))
 
@@ -1831,9 +1870,27 @@ class MongoDBService:
     ) -> None:
 
         now = utc_now()
+        find_notification = getattr(self.notifications, "find_one", None)
+        notification = (
+            find_notification(
+                {
+                    "article_id": article_id_value,
+                    "notification_type": notification_type,
+                },
+                {"attempts": 1},
+            )
+            if find_notification
+            else None
+        )
+        attempts = int((notification or {}).get("attempts", 0))
+        persisted_status = status
+        if status == "failed" and attempts < 5:
+            persisted_status = "retry_pending"
+        elif status == "failed":
+            persisted_status = "failed"
         update = {
             "$set": {
-                "delivery_status": status,
+                "delivery_status": persisted_status,
                 "sent_at": (
                     now
                     if status == "sent"
@@ -1854,6 +1911,9 @@ class MongoDBService:
         if status == "failed":
             update["$set"]["last_error"] = error
             update["$set"]["last_failed_at"] = now
+            if persisted_status == "retry_pending":
+                delay_seconds = min(3600, 60 * (2 ** max(0, attempts - 1)))
+                update["$set"]["next_retry_at"] = now + timedelta(seconds=delay_seconds)
         elif status == "sent":
             update["$unset"]["last_error"] = ""
 
@@ -1871,8 +1931,8 @@ class MongoDBService:
             },
             {
                 "$set": {
-                    "notification_status": status,
-                    "immediate_notification_status": status,
+                    "notification_status": persisted_status,
+                    "immediate_notification_status": persisted_status,
                 }
             },
         )

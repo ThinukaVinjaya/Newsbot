@@ -318,7 +318,11 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
     query, update, kwargs = service.article_queue.claim_call
     eligible_query = query["$and"][0]
-    assert eligible_query["$or"][0]["processing_status"]["$in"] == ["PENDING", "RETRY"]
+    assert eligible_query["$or"][0]["processing_status"]["$in"] == [
+        "PENDING",
+        "RETRY",
+        "RETRY_PENDING",
+    ]
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
@@ -851,7 +855,9 @@ def test_pending_notification_count_uses_same_eligibility_filter():
     assert "$and" in notifications.query
     assert {"notification_type": "immediate"} in notifications.query["$and"]
     assert {
-        "delivery_status": {"$in": ["pending", "failed"]}
+        "delivery_status": {
+            "$in": ["pending", "retry_pending", "failed"]
+        }
     } in notifications.query["$and"]
 
 
@@ -974,11 +980,15 @@ def test_notification_reservation_is_an_atomic_lease_claim():
     service = MongoDBService("", "test", client=Client())
     service.notifications = Notifications()
     assert service.reserve_notification("article-1")
-    filters = service.notifications.query["$or"]
-    assert filters[0] == {"delivery_status": {"$in": ["pending", "failed"]}}
+    filters = service.notifications.query["$and"][1]["$or"]
+    assert filters[0] == {
+        "delivery_status": {
+            "$in": ["pending", "failed", "retry_pending"],
+        }
+    }
     lease_until = service.notifications.claim_update["$set"]["lease_until"]
-    assert filters[1]["delivery_status"] == "sending"
-    assert filters[1]["lease_until"]["$lt"] + timedelta(minutes=10) == lease_until
+    assert filters[1]["delivery_status"] == {"$in": ["sending", "processing"]}
+    assert filters[1]["lease_until"]["$lt"] + timedelta(seconds=600) == lease_until
     assert service.notifications.claim_update["$inc"] == {"attempts": 1}
 
 
