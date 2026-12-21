@@ -809,6 +809,7 @@ Description: {str(article.get('description', ''))[:2000]}
                     "response_mime_type": "application/json",
                     "response_schema": GENERAL_NEWS_RESPONSE_SCHEMA,
                     "system_instruction": GENERAL_NEWS_SYSTEM_INSTRUCTION,
+                    "automatic_function_calling": {"disable": True},
                 },
             ),
         )
@@ -891,6 +892,7 @@ Category: {article.get('category', '')}
                     "response_mime_type": "application/json",
                     "response_schema": RESPONSE_SCHEMA,
                     "system_instruction": SYSTEM_INSTRUCTION,
+                    "automatic_function_calling": {"disable": True},
                 },
             ),
         )

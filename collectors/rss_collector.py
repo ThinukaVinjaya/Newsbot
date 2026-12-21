@@ -40,11 +40,13 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
         link = entry.get("link")
         if not link:
             continue
-        published_at = normalize_datetime(
-            entry.get("published") or entry.get("published_parsed")
+        published_at = (
+            normalize_datetime(entry.get("published"))
+            or normalize_datetime(entry.get("published_parsed"))
         )
-        source_updated_at = normalize_datetime(
-            entry.get("updated") or entry.get("updated_parsed")
+        source_updated_at = (
+            normalize_datetime(entry.get("updated"))
+            or normalize_datetime(entry.get("updated_parsed"))
         )
         summary = clean_text(entry.get("summary", ""))
         content = clean_text(

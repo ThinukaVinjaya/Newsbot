@@ -84,6 +84,7 @@ def classify_general_news(
     gemini_decision: str | None = None,
     gemini_reason: str | None = None,
     credibility_status: str | None = None,
+    pre_extraction: bool = False,
 ) -> dict[str, object]:
     """Classify a General News article purely by category relevance and usefulness.
 
@@ -226,6 +227,15 @@ def classify_general_news(
 
     # Deterministic fallback when Gemini has not yet run (e.g., pre-screening or fallback tests).
     if len(evidence) < 50:
+        if pre_extraction:
+            return {
+                "decision": "DIGEST",
+                "reason": "pending_content_extraction",
+                "category": category,
+                "primary_category": category,
+                "relevant": True,
+                "content_usefulness": "MEDIUM",
+            }
         return {
             "decision": "SKIP",
             "reason": "insufficient_evidence",

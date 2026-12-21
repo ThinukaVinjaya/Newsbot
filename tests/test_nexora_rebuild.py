@@ -468,3 +468,148 @@ def test_parallel_monitor_executes_both_pipelines_concurrently_and_isolates_fail
     assert result["processed_count"] == 1
     assert result["alert_count"] == 1
     assert result["status"] == "failed"
+
+
+def test_rss_collector_falls_back_to_published_parsed_and_handles_rfc822(monkeypatch):
+    from collectors.rss_collector import collect_feed
+
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8" ?>
+    <rss version="2.0">
+      <channel>
+        <title>AI Feed</title>
+        <item>
+          <title>New AI reasoning model</title>
+          <link>https://example.com/ai-model</link>
+          <pubDate>{now.strftime('%a, %d %b %Y %H:%M:%S +0000')}</pubDate>
+          <description>Short summary.</description>
+        </item>
+      </channel>
+    </rss>""".encode("utf-8")
+
+    class FakeSession:
+        def get(self, *_args, **_kwargs):
+            resp = requests.Response()
+            resp.status_code = 200
+            resp._content = rss_xml
+            resp._content_consumed = True
+            return resp
+
+    monkeypatch.setattr("collectors.rss_collector.validate_public_http_url", lambda _u: None)
+    articles = collect_feed(
+        {
+            "name": "Test AI Feed",
+            "source_url": "https://example.com/feed.xml",
+            "category": "AI",
+            "source_tier": 1,
+        },
+        session=FakeSession(),
+    )
+    assert len(articles) == 1
+    assert articles[0]["published_at"] == now
+    status, _ref, _ref_type = evaluate_freshness(articles[0], max_age_hours=48, now=now)
+    assert status == "fresh"
+
+
+def test_short_rss_description_is_not_rejected_before_article_extraction():
+    now = utc_now()
+    article = {
+        "title": "OpenAI releases new language model for robotics",
+        "url": "https://example.com/short-desc-ai",
+        "publisher": "Example",
+        "category": "AI",
+        "source_tier": 1,
+        "published_at": now - timedelta(hours=1),
+        "description": "Read more.",
+        "content": "",
+    }
+    qualified, counts, _by_category = main._screen_general_candidates(
+        [article],
+        digest_max_count=10,
+    )
+    assert len(qualified) == 1
+    assert counts["SKIP"] == 0
+
+
+def test_gemini_disables_automatic_function_calling_when_no_tools_configured():
+    captured = {}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            captured["config"] = kwargs["config"]
+            return type("Response", (), {"text": json.dumps(_valid_general_gemini_payload())})()
+
+    service = GeminiService(
+        "",
+        model="gemini-3.5-flash-lite",
+        client=type("Client", (), {"models": Models()})(),
+    )
+    service.analyze_general_news({"title": "Test AI model", "content": "Details about LLM"}, "PRIMARY_SOURCE")
+    assert captured["config"]["automatic_function_calling"] == {"disable": True}
+
+
+def test_security_batch_validation_failure_isolates_bad_alert_and_delivers_valid_one():
+    valid_alert = {
+        "alert_id": "valid-1",
+        "identifier": "CVE-2026-10001",
+        "severity": "ORANGE",
+        "threat": "CVE-2026-10001",
+        "what_happened": "High risk issue.",
+        "why_it_matters": "Affects production.",
+        "confidence_status": "VERIFIED",
+        "confidence_basis": "Official advisory.",
+        "sinhala_explanation": "නිල ආරක්ෂක උපදේශනයකි.",
+        "delivery_attempts": 1,
+        "sources": [{"source_id": "cisa", "name": "CISA", "url": "https://www.cisa.gov/kev/1"}],
+    }
+    invalid_alert = {
+        "alert_id": "invalid-1",
+        "identifier": "CVE-2026-10002",
+        "severity": "RED",
+        "threat": "CVE-2026-10002",
+        "what_happened": "Missing Sinhala.",
+        "sinhala_explanation": "",
+        "active_exploitation_verified": True,
+        "active_exploitation_source_id": "cisa",
+        "delivery_attempts": 1,
+        "sources": [{"source_id": "cisa", "name": "CISA", "url": "https://www.cisa.gov/kev/2"}],
+    }
+
+    class FakeDB:
+        def __init__(self):
+            self.finished = []
+
+        def claim_pending_security_alerts(self, limit=40):
+            return [invalid_alert, valid_alert]
+
+        def release_pending_security_alerts(self, _ids):
+            return 0
+
+        def record_security_alert_progress(self, *_args, **_kwargs):
+            return 2
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            self.finished.append((alert_id, kwargs))
+            return "SENT" if kwargs.get("succeeded") else "FAILED"
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 1}
+
+    class FakeTelegram:
+        def __init__(self):
+            self.sent = []
+
+        def send_html_messages(self, messages, **_kwargs):
+            self.sent.append(messages)
+            return [501]
+
+    db = FakeDB()
+    tg = FakeTelegram()
+    service = SecurityMonitorService(db, tg)
+    delivery = service._deliver_pending()
+
+    assert delivery["sent"] == 1
+    assert delivery["incidents_sent"] == 1
+    assert len(tg.sent) == 1
+    assert ("valid-1", True) in [(aid, kw["succeeded"]) for aid, kw in db.finished]
+    assert ("invalid-1", False) in [(aid, kw["succeeded"]) for aid, kw in db.finished]

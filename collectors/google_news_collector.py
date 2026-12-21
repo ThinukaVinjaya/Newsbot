@@ -88,11 +88,13 @@ def collect_google_news(
             continue
         source_info = entry.get("source") or {}
         publisher = source_info.get("title", "Google News") if isinstance(source_info, dict) else "Google News"
-        published_at = normalize_datetime(
-            entry.get("published") or entry.get("published_parsed")
+        published_at = (
+            normalize_datetime(entry.get("published"))
+            or normalize_datetime(entry.get("published_parsed"))
         )
-        source_updated_at = normalize_datetime(
-            entry.get("updated") or entry.get("updated_parsed")
+        source_updated_at = (
+            normalize_datetime(entry.get("updated"))
+            or normalize_datetime(entry.get("updated_parsed"))
         )
         found[key] = {
             "title": clean_text(entry.get("title", "")),

@@ -1480,6 +1480,7 @@ class SecurityMonitorService:
         severity_counts = {"S0": 0, "S1": 0, "S2": 0, "S3": 0, "IGNORE": 0}
         evidence_counts = {"VERIFIED": 0, "CORROBORATED": 0, "UNCONFIRMED": 0, "DISPUTED": 0}
         digest_retained = 0
+        detection_outcomes: list[dict[str, str]] = []
         for source in SECURITY_SOURCES:
             self.cancellation.check()
             cursor = _to_utc(
@@ -1507,6 +1508,30 @@ class SecurityMonitorService:
                 digest_items = filtered.get("digest_items", [])
                 self.cancellation.check()
                 persisted = self.database.enqueue_security_alerts(qualified_alerts)
+                for item in getattr(
+                    self.database,
+                    "_last_security_enqueue_outcomes",
+                    persisted.get("outcomes", []),
+                ):
+                    detection_outcomes.append(item)
+                for item in digest_items:
+                    detection_outcomes.append({
+                        "alert_id": str(item.get("alert_id") or ""),
+                        "identifier": str(item.get("identifier") or ""),
+                        "severity": str(item.get("severity") or ""),
+                        "outcome": "digest_only",
+                    })
+                qualified_ids = {
+                    item.get("alert_id") for item in (*qualified_alerts, *digest_items)
+                }
+                for item in alerts:
+                    if item.get("alert_id") not in qualified_ids:
+                        detection_outcomes.append({
+                            "alert_id": str(item.get("alert_id") or ""),
+                            "identifier": str(item.get("identifier") or ""),
+                            "severity": str(item.get("severity") or ""),
+                            "outcome": "below_threshold_skipped",
+                        })
                 if digest_items:
                     digest_writer = getattr(
                         self.database,
@@ -1614,6 +1639,7 @@ class SecurityMonitorService:
             "security_digest_items_retained": digest_retained,
             "security_severity_distribution": severity_counts,
             "security_evidence_distribution": evidence_counts,
+            "security_detection_outcomes": detection_outcomes,
         }
         self.database.set_state("last_security_run_metrics", metrics)
         return metrics
@@ -1747,6 +1773,71 @@ class SecurityMonitorService:
                     raise RuntimeError("Unable to persist security delivery progress")
         except SecurityPipelineCancelled:
             raise
+        except (BilingualAlertValidationError, ValueError) as exc:
+            sinhala_validation_failures = int(
+                isinstance(exc, BilingualAlertValidationError)
+            )
+            # Isolate permanent formatting/validation failures per alert so one
+            # invalid record never blocks valid alerts in the same batch.
+            delivered = 0
+            failed = 0
+            if len(selected) > 1:
+                delivered_alerts = []
+                failed_alerts = []
+                for alert in selected:
+                    self.cancellation.check()
+                    try:
+                        single_msgs = format_security_alerts([alert])
+                        single_ids = self.telegram.send_html_messages(
+                            single_msgs,
+                            max_attempts=1,
+                            cancellation_check=self.cancellation.check,
+                        )
+                        self.database.finish_security_alert(
+                            alert["alert_id"],
+                            succeeded=True,
+                            attempts=alert.get("delivery_attempts", 1),
+                            message_ids=single_ids,
+                            parts_sent=len(single_msgs),
+                            parts_total=len(single_msgs),
+                        )
+                        delivered_alerts.append(alert)
+                        message_ids.extend(single_ids)
+                    except (BilingualAlertValidationError, ValueError) as single_exc:
+                        sinhala_validation_failures += int(
+                            isinstance(single_exc, BilingualAlertValidationError)
+                        )
+                        self.database.finish_security_alert(
+                            alert["alert_id"],
+                            succeeded=False,
+                            attempts=999,
+                            max_attempts=5,
+                            error=type(single_exc).__name__,
+                        )
+                        failed_alerts.append(alert)
+                    except Exception as single_exc:
+                        self.database.finish_security_alert(
+                            alert["alert_id"],
+                            succeeded=False,
+                            attempts=alert.get("delivery_attempts", 1),
+                            error=type(single_exc).__name__,
+                        )
+                        failed_alerts.append(alert)
+                delivered = 1 if delivered_alerts else 0
+                failed = 1 if failed_alerts else 0
+                selected = delivered_alerts if delivered_alerts else selected
+            else:
+                for alert in selected:
+                    self.cancellation.check()
+                    self.database.finish_security_alert(
+                        alert["alert_id"],
+                        succeeded=False,
+                        attempts=999,
+                        max_attempts=5,
+                        error=type(exc).__name__,
+                    )
+                failed = 1
+                delivered = 0
         except Exception as exc:
             sinhala_validation_failures = int(
                 isinstance(exc, BilingualAlertValidationError)

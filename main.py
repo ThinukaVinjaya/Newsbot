@@ -753,7 +753,7 @@ def _screen_general_candidates(
             continue
 
         eligibility["category"] = category
-        decision = classify_general_news(eligibility)
+        decision = classify_general_news(eligibility, pre_extraction=True)
         verdict = str(decision["decision"])
         article["category"] = category
         article["notification_decision"] = verdict
@@ -846,6 +846,7 @@ def collect_news(
         sum(1 for item in health if item.get("ok") is False),
     )
 
+    extra_health: list[dict] = []
     google = config.get("google_news", {})
 
     if google.get("enabled", True):
@@ -893,6 +894,15 @@ def collect_news(
 
                     articles.extend(found)
 
+                    extra_health.append({
+                        "source_id": source_id,
+                        "source_name": f"Google News: {category}",
+                        "source_type": "google_news",
+                        "ok": True,
+                        "count": len(found),
+                        "error": None,
+                    })
+
                     _record_health(
                         db,
                         source_id,
@@ -902,6 +912,15 @@ def collect_news(
                     )
 
                 except Exception as exc:
+
+                    extra_health.append({
+                        "source_id": source_id,
+                        "source_name": f"Google News: {category}",
+                        "source_type": "google_news",
+                        "ok": False,
+                        "count": 0,
+                        "error": type(exc).__name__,
+                    })
 
                     _record_health(
                         db,
@@ -945,6 +964,15 @@ def collect_news(
 
             articles.extend(found)
 
+            extra_health.append({
+                "source_id": "arxiv",
+                "source_name": "arXiv",
+                "source_type": "arxiv",
+                "ok": True,
+                "count": len(found),
+                "error": None,
+            })
+
             _record_health(
                 db,
                 "arxiv",
@@ -954,6 +982,15 @@ def collect_news(
             )
 
         except Exception as exc:
+
+            extra_health.append({
+                "source_id": "arxiv",
+                "source_name": "arXiv",
+                "source_type": "arxiv",
+                "ok": False,
+                "count": 0,
+                "error": type(exc).__name__,
+            })
 
             _record_health(
                 db,
@@ -1003,6 +1040,15 @@ def collect_news(
 
             articles.extend(found)
 
+            extra_health.append({
+                "source_id": "github_releases",
+                "source_name": "GitHub Releases",
+                "source_type": "github_releases",
+                "ok": True,
+                "count": len(found),
+                "error": None,
+            })
+
             _record_health(
                 db,
                 "github_releases",
@@ -1017,6 +1063,15 @@ def collect_news(
             )
 
         except Exception as exc:
+
+            extra_health.append({
+                "source_id": "github_releases",
+                "source_name": "GitHub Releases",
+                "source_type": "github_releases",
+                "ok": False,
+                "count": 0,
+                "error": type(exc).__name__,
+            })
 
             _record_health(
                 db,
@@ -1291,6 +1346,11 @@ def collect_news(
     db.set_state(
         "last_collection_candidates_selected_by_category",
         selected_by_category,
+    )
+
+    db.set_state(
+        "last_collection_extra_source_health",
+        extra_health,
     )
 
     return (
@@ -3067,19 +3127,31 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             if registered_sources_reader
             else []
         )
+        extra_health = db.get_state("last_collection_extra_source_health", [])
+        if not isinstance(extra_health, list):
+            extra_health = []
+        all_general_health = [*health, *extra_health]
+        general_sources_attempted = len(all_general_health)
+        general_sources_healthy = sum(item.get("ok") is True for item in all_general_health)
+        general_sources_failed = sum(item.get("ok") is False for item in all_general_health)
+        security_sources_attempted = int(security_metrics.get("security_sources_attempted", 0))
+        security_sources_failed = int(security_metrics.get("security_sources_failed", 0))
+        security_sources_healthy = max(0, security_sources_attempted - security_sources_failed)
         source_metrics = {
+            "general_sources_attempted": general_sources_attempted,
+            "general_sources_healthy": general_sources_healthy,
+            "general_sources_failed": general_sources_failed,
+            "security_sources_attempted": security_sources_attempted,
+            "security_sources_healthy": security_sources_healthy,
+            "security_sources_failed": security_sources_failed,
             "sources_attempted": (
-                len(health)
-                + security_metrics["security_sources_attempted"]
+                general_sources_attempted + security_sources_attempted
             ),
             "sources_healthy": (
-                sum(item["ok"] is True for item in health)
-                + security_metrics["security_sources_attempted"]
-                - security_metrics["security_sources_failed"]
+                general_sources_healthy + security_sources_healthy
             ),
             "sources_failed": (
-                sum(item["ok"] is False for item in health)
-                + security_metrics["security_sources_failed"]
+                general_sources_failed + security_sources_failed
             ),
             "sources_stale": sum(
                 source_health_status(source) == "STALE"

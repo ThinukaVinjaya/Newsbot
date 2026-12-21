@@ -1493,6 +1493,7 @@ class MongoDBService:
     def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
         enqueued = duplicates = suppressed = updated = escalations = 0
         red = orange = blue = green = 0
+        outcomes: list[dict[str, str]] = []
         now = utc_now()
         severity_rank = {"BLUE": 0, "GREEN": 0, "ORANGE": 1, "RED": 2}
         for alert in alerts:
@@ -1708,8 +1709,29 @@ class MongoDBService:
                         update_fields["delivery_update_pending"] = True
                     updated += 1
                     escalations += int(severity_escalation)
+                    outcomes.append({
+                        "alert_id": alert_id,
+                        "identifier": str(alert.get("identifier") or alert_id),
+                        "severity": str(alert.get("severity") or ""),
+                        "outcome": (
+                            "queued_escalation"
+                            if severity_escalation
+                            else "queued_update"
+                        ),
+                    })
                 else:
                     suppressed += 1
+                    outcomes.append({
+                        "alert_id": alert_id,
+                        "identifier": str(alert.get("identifier") or alert_id),
+                        "severity": str(alert.get("severity") or ""),
+                        "outcome": (
+                            "suppressed_cooldown"
+                            if existing.get("delivery_status") == "SENT"
+                            and within_cooldown
+                            else "suppressed_duplicate"
+                        ),
+                    })
                 self.security_alerts.update_one(
                     {"alert_id": alert_id},
                     {"$set": update_fields},
@@ -1738,16 +1760,35 @@ class MongoDBService:
             except DuplicateKeyError:
                 duplicates += 1
                 suppressed += 1
+                outcomes.append({
+                    "alert_id": alert_id,
+                    "identifier": str(alert.get("identifier") or alert_id),
+                    "severity": str(alert.get("severity") or ""),
+                    "outcome": "suppressed_duplicate",
+                })
                 continue
             if result.upserted_id is None:
                 duplicates += 1
                 suppressed += 1
+                outcomes.append({
+                    "alert_id": alert_id,
+                    "identifier": str(alert.get("identifier") or alert_id),
+                    "severity": str(alert.get("severity") or ""),
+                    "outcome": "suppressed_duplicate",
+                })
                 continue
             enqueued += 1
+            outcomes.append({
+                "alert_id": alert_id,
+                "identifier": str(alert.get("identifier") or alert_id),
+                "severity": str(alert.get("severity") or ""),
+                "outcome": "queued_new",
+            })
             red += int(alert.get("severity") == "RED")
             orange += int(alert.get("severity") == "ORANGE")
             blue += int(alert.get("severity") == "BLUE")
             green += int(alert.get("severity") == "GREEN")
+        self._last_security_enqueue_outcomes = outcomes
         return {
             "enqueued": enqueued,
             "duplicates": duplicates,
@@ -1823,6 +1864,22 @@ class MongoDBService:
                 "$set": {
                     "delivery_status": "FAILED",
                     "last_delivery_error": "delivery lease expired after retry limit",
+                    "failed_at": now,
+                },
+                "$unset": {"delivery_lease_until": ""},
+            },
+        )
+        self.security_alerts.update_many(
+            {
+                "$and": [
+                    {"delivery_status": {"$in": ["PENDING", "RETRY"]}},
+                    {"delivery_attempts": {"$gte": max_attempts}},
+                ]
+            },
+            {
+                "$set": {
+                    "delivery_status": "FAILED",
+                    "last_delivery_error": "delivery retry limit exhausted",
                     "failed_at": now,
                 },
                 "$unset": {"delivery_lease_until": ""},
@@ -2023,6 +2080,55 @@ class MongoDBService:
             },
         )
         return status
+
+    def get_pending_security_alerts_audit(
+        self,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> list[dict]:
+        """Read-only inspection of pending/retry/sending security alerts."""
+        now = now or utc_now()
+        cursor = self.security_alerts.find(
+            {"delivery_status": {"$in": ["PENDING", "RETRY", "SENDING"]}},
+            {
+                "_id": 0,
+                "alert_id": 1,
+                "incident_fingerprint": 1,
+                "identifier": 1,
+                "severity": 1,
+                "severity_label": 1,
+                "confidence_status": 1,
+                "delivery_status": 1,
+                "created_at": 1,
+                "delivery_attempts": 1,
+                "next_retry_at": 1,
+                "last_delivery_error": 1,
+                "delivery_lease_until": 1,
+                "sent_at": 1,
+                "delivery_update_kind": 1,
+            },
+        )
+        sort = getattr(cursor, "sort", None)
+        if callable(sort):
+            cursor = sort("created_at", ASCENDING)
+        lim = getattr(cursor, "limit", None)
+        if callable(lim):
+            cursor = lim(limit)
+        records = []
+        for item in cursor:
+            lease = item.get("delivery_lease_until")
+            if isinstance(lease, datetime) and lease.tzinfo is None:
+                lease = lease.replace(tzinfo=timezone.utc)
+            records.append({
+                **item,
+                "lease_expired": (
+                    isinstance(lease, datetime) and lease <= now
+                    if item.get("delivery_status") == "SENDING"
+                    else False
+                ),
+            })
+        return records
 
     def get_security_alert_metrics(
         self,
