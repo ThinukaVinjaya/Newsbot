@@ -938,3 +938,360 @@ def test_gemini_retry_budget_stops_retries_when_exhausted(monkeypatch):
     metrics = service.get_metrics()
     assert metrics["retry_exhausted"] == 1
     assert metrics["failures"] == 1
+
+
+def test_digest_rattle_article_persists_without_immediate_notification(monkeypatch):
+    rattle_id = "4c2a298d05f39f3a603182088f0d5970f99cb3b3ad0330fdf6435518d5079199"
+    rattle_title = (
+        "Anthropic Releases Rattle, a Rust-Like Language That Proves Code Correct "
+        "Down to the Machine"
+    )
+    saved_articles = {}
+    persisted_notifications = []
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def find_existing_article(self, _article):
+            return None
+
+        def find_similar_articles(self, _article):
+            return []
+
+        def is_duplicate(self, _article):
+            return False
+
+        def save_article(self, article):
+            inserted = article["article_id"] not in saved_articles
+            doc = dict(article)
+            saved_articles[article["article_id"]] = doc
+            return doc, inserted
+
+        def persist_immediate_notification(self, article):
+            persisted_notifications.append(dict(article))
+            return {"created": True, "persisted": True, "notification_id": f"immediate:{article['article_id']}"}
+
+        def get_articles_for_period(self, window_start, window_end, limit=120, include_sent=False):
+            results = []
+            for item in saved_articles.values():
+                if not include_sent and item.get("notification_status") == "sent":
+                    continue
+                if item.get("notification_decision") not in {"DIGEST", "SEND_NOW"}:
+                    continue
+                pub = item.get("published_at")
+                if pub and window_start <= pub <= window_end:
+                    results.append(dict(item))
+            return results[:limit]
+
+    class FakeGemini:
+        def analyze_general_news(self, article, verification_status):
+            payload = _valid_general_gemini_payload(
+                title=rattle_title,
+                category="AI",
+                delivery_decision="DIGEST",
+                subject="Formal verification programming language",
+                relevance_reason="Useful engineering update for AI and systems developers.",
+            )
+            payload["verification_status"] = verification_status
+            return payload
+
+    monkeypatch.setattr(main, "extract_article", lambda url, **_kw: {"text": "Rattle formal verification language details."})
+    monkeypatch.setattr(main, "verification_status", lambda _art: "SINGLE_SOURCE")
+
+    now = utc_now()
+    article = {
+        "article_id": rattle_id,
+        "title": rattle_title,
+        "url": "https://example.com/anthropic-rattle",
+        "normalized_url": "https://example.com/anthropic-rattle",
+        "source": "Tech Feed",
+        "category": "AI",
+        "published_at": now - timedelta(hours=2),
+        "description": "Anthropic introduces Rattle for machine-checked Rust-like code.",
+    }
+    db = FakeDB()
+    ok = main.process_article(article, db, FakeGemini(), max_age_hours=48, execution_id="exec-rattle")
+    assert ok is True
+    assert rattle_id in saved_articles
+    persisted = saved_articles[rattle_id]
+    assert persisted["notification_decision"] == "DIGEST"
+    assert persisted["category"] == "AI"
+    assert persisted_notifications == []
+
+    daily_hits = db.get_articles_for_period(now - timedelta(hours=24), now + timedelta(minutes=1))
+    weekly_hits = db.get_articles_for_period(now - timedelta(days=7), now + timedelta(minutes=1))
+    assert [a["article_id"] for a in daily_hits] == [rattle_id]
+    assert [a["article_id"] for a in weekly_hits] == [rattle_id]
+
+
+def test_send_now_end_to_end_persistence_claim_delivery_and_retry_idempotency(monkeypatch):
+    saved_articles = {}
+    notifications = {}
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def find_existing_article(self, _article):
+            return None
+
+        def find_similar_articles(self, _article):
+            return []
+
+        def is_duplicate(self, _article):
+            return False
+
+        def save_article(self, article):
+            inserted = article["article_id"] not in saved_articles
+            doc = dict(article)
+            saved_articles[article["article_id"]] = doc
+            return doc, inserted
+
+        def persist_immediate_notification(self, article):
+            aid = article["article_id"]
+            nid = f"immediate:{aid}"
+            created = nid not in notifications
+            if created:
+                notifications[nid] = {
+                    "notification_id": nid,
+                    "article_id": aid,
+                    "category": article.get("category"),
+                    "notification_type": "immediate",
+                    "status": "PENDING",
+                    "retry_count": 0,
+                    "article": dict(article),
+                    "telegram_message_id": None,
+                }
+            return dict(notifications[nid]), created
+
+        def get_pending_notifications(self, limit=40):
+            return [
+                dict(doc["article"])
+                for doc in notifications.values()
+                if doc["status"] in {"PENDING", "RETRY"}
+            ][:limit]
+
+        def get_notification_attempt_count(self, article_id_value, notification_type):
+            doc = notifications.get(f"{notification_type}:{article_id_value}")
+            return doc["retry_count"] if doc else 0
+
+        def reserve_notification(self, article_id_value, notification_type):
+            doc = notifications.get(f"{notification_type}:{article_id_value}")
+            if not doc or doc["status"] not in {"PENDING", "RETRY"}:
+                return False
+            doc["status"] = "SENDING"
+            return True
+
+        def update_notification(self, article_id_value, notification_type, status, message_ids=None, error=None):
+            doc = notifications[f"{notification_type}:{article_id_value}"]
+            if status == "failed":
+                doc["retry_count"] += 1
+                doc["status"] = "RETRY"
+                doc["last_error"] = error
+            elif status == "sent":
+                doc["status"] = "SENT"
+                doc["telegram_message_id"] = (message_ids or [None])[0]
+            return True
+
+    class FakeGemini:
+        def analyze_general_news(self, _article, verification_status):
+            payload = _valid_general_gemini_payload(delivery_decision="SEND_NOW", category="AI")
+            payload["verification_status"] = verification_status
+            return payload
+
+    class FlakyTelegram:
+        def __init__(self):
+            self.calls = 0
+
+        def send_article(self, _article):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary Telegram timeout")
+            return [98765]
+
+    monkeypatch.setattr(
+        main,
+        "extract_article",
+        lambda url, **_kw: {
+            "content": (
+                "OpenAI released a new reasoning model with verified architecture updates, "
+                "developer tooling, and reproducible benchmark evaluations."
+            ),
+            "content_status": "full_article",
+        },
+    )
+    monkeypatch.setattr(main, "verification_status", lambda _art: "SINGLE_SOURCE")
+
+    article = {
+        "article_id": "send-now-e2e-1",
+        "title": "OpenAI unveils a new reasoning model",
+        "url": "https://example.com/send-now-e2e-1",
+        "normalized_url": "https://example.com/send-now-e2e-1",
+        "source": "AI Feed",
+        "category": "AI",
+        "published_at": utc_now() - timedelta(hours=1),
+        "description": "OpenAI released a new reasoning model with verified benchmark evaluations.",
+    }
+    db = FakeDB()
+    assert main.process_article(article, db, FakeGemini(), max_age_hours=48, execution_id="exec-send-1") is True
+    assert "immediate:send-now-e2e-1" in notifications
+    assert notifications["immediate:send-now-e2e-1"]["status"] == "PENDING"
+
+    tg = FlakyTelegram()
+    # First attempt fails -> remains retryable, not SENT
+    assert main.deliver_pending_notifications(db, tg, limit=10, execution_id="exec-send-1") == 0
+    assert notifications["immediate:send-now-e2e-1"]["status"] == "RETRY"
+    assert notifications["immediate:send-now-e2e-1"]["retry_count"] == 1
+
+    # Second attempt succeeds -> SENT with persisted Telegram message ID, still 1 unique notification
+    assert main.deliver_pending_notifications(db, tg, limit=10, execution_id="exec-send-2") == 1
+    assert len(notifications) == 1
+    assert notifications["immediate:send-now-e2e-1"]["status"] == "SENT"
+    assert notifications["immediate:send-now-e2e-1"]["telegram_message_id"] == 98765
+
+
+def test_slcert_timeout_error_isolated_with_tls_enabled():
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+            self.health = []
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, record):
+            self.health.append(record)
+
+        def enqueue_security_alerts(self, _alerts):
+            return {"enqueued": 0, "duplicates": 0, "updated": 0, "severity_escalated": 0}
+
+        def claim_pending_security_alerts(self, limit=40):
+            return []
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 0}
+
+    verify_flags = []
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **kwargs):
+            verify_flags.append(kwargs.get("verify", True))
+            if "slcert.gov.lk" in url:
+                raise TimeoutError("LifetimeTimeout caused_by ValueError")
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = b'{"vulnerabilities": []}' if "cisa" in url or "nvd" in url else b"<feed/>"
+            if "github.com" in url:
+                response._content = b"[]"
+            response._content_consumed = True
+            return response
+
+    db = FakeDB()
+    service = SecurityMonitorService(db, object(), session=FakeSession())
+    metrics = service.run()
+    assert metrics["security_sources_attempted"] == 5
+    assert metrics["security_sources_failed"] == 1
+    assert service.source_metrics["slcert"]["ok"] is False
+    assert service.source_metrics["slcert"]["error"] == "TimeoutError"
+    assert service.source_metrics["cisa_kev"]["ok"] is True
+    assert service.source_metrics["nvd_cve"]["ok"] is True
+    assert service.source_metrics["cert_cc"]["ok"] is True
+    assert service.source_metrics["github_advisories"]["ok"] is True
+    assert all(flag is not False for flag in verify_flags)
+
+
+def test_collection_stages_known_fresh_reconciles_normalized_fresh_vs_fresh(monkeypatch):
+    now = utc_now()
+    fresh_known = {
+        "article_id": "known-ai-1",
+        "title": "Known AI Model Update",
+        "url": "https://example.com/known-ai-1",
+        "normalized_url": "https://example.com/known-ai-1",
+        "source": "AI News",
+        "category": "AI",
+        "published_at": now - timedelta(hours=3),
+        "description": "Previously seen fresh AI development.",
+    }
+    fresh_new = {
+        "article_id": "new-ai-2",
+        "title": "New AI Chip Architecture",
+        "url": "https://example.com/new-ai-2",
+        "normalized_url": "https://example.com/new-ai-2",
+        "source": "AI News",
+        "category": "AI",
+        "published_at": now - timedelta(hours=2),
+        "description": "Brand new fresh AI development with full details.",
+    }
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def sync_source_registry(self, _sources):
+            return None
+
+        def known_article_urls(self, *_args, **_kwargs):
+            return {"https://example.com/known-ai-1"}
+
+        def get_recent_digest_articles(self, **_kwargs):
+            return []
+
+        def enqueue_articles(self, articles):
+            return {"enqueued": len(articles), "duplicates": 0, "rejected": 0}
+
+    monkeypatch.setattr(main, "collect_all", lambda *_a, **_kw: ([dict(fresh_known), dict(fresh_new)], []))
+    monkeypatch.setattr(main, "collect_arxiv", lambda *_a, **_kw: [])
+    monkeypatch.setattr(main, "collect_google_news", lambda *_a, **_kw: [])
+    monkeypatch.setattr(main, "collect_releases", lambda *_a, **_kw: [])
+
+    settings = SimpleNamespace(
+        enable_arxiv_collection=False,
+        enable_google_news_collection=False,
+        github_token="",
+        news_digest_candidate_max_count=10,
+        max_article_age_hours=48,
+        max_articles_per_run=8,
+        news_queue_max_retries=5,
+    )
+    db = FakeDB()
+    selected, _ = main.collect_news({}, settings, db)
+    assert len(selected) == 1
+    ai_stages = db.get_state("last_collection_candidate_stages_by_category", {})["AI"]
+    assert ai_stages["normalized_fresh"] == 2
+    assert ai_stages["known_fresh"] == 1
+    assert ai_stages["fresh"] == 1
+    assert ai_stages["normalized_fresh"] == ai_stages["known_fresh"] + ai_stages["fresh"]

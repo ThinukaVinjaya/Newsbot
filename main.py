@@ -1239,6 +1239,7 @@ def collect_news(
         "discovered": 0,
         "normalized": 0,
         "normalized_fresh": 0,
+        "known_fresh": 0,
         "new": 0,
         "fresh": 0,
         "qualified": 0,
@@ -1272,12 +1273,15 @@ def collect_news(
         )
         category_stages[stage] += 1
 
+    unseen_urls = {str(item.get("url") or "") for item in unseen}
     for article in articles:
         increment_stage(article, "discovered")
     for article in unique.values():
         increment_stage(article, "normalized")
         if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
             increment_stage(article, "normalized_fresh")
+            if str(article.get("url") or "") not in unseen_urls:
+                increment_stage(article, "known_fresh")
     logged_freshness_samples: set[str] = set()
     for article in unseen:
         increment_stage(article, "new")
@@ -3327,6 +3331,11 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "articles_processing_succeeded": articles_processing_succeeded,
             "articles_processing_failed": articles_processing_failed,
             "decision_qualification_counts": decision_qualification_counts,
+            "collection_screening_counts": decision_qualification_counts,
+            "gemini_classification_counts": general_result.get(
+                "classification_counts",
+                {},
+            ),
             "collection_stale_rejected": collection_stale_rejected,
             "qualified_by_category": db.get_state(
                 "last_collection_qualified_by_category",
