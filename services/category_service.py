@@ -76,9 +76,9 @@ def category_aliases(value: object) -> list[str]:
 ASTRO_PATTERN = re.compile(
     r"\b(space\s*(agency|mission|launch|station|shuttle|flight|telescope|probe)|"
     r"moon|mars|lunar|orbit(?:al)?|spacecraft|rocket|satellite|astronomy|"
-    r"astronomical|astrophysics|exoplanet|telescope|galaxy|black hole|"
-    r"planetary science|planetary defense|solar storm|space weather|"
-    r"jwst|james webb|starship|artemis|"
+    r"astronomical|astrophysics|exoplanet|planet|telescope|galaxy|black hole|"
+    r"planetary science|planetary defense|solar storm|solar flare|space weather|"
+    r"jwst|james webb|starship|artemis|falcon\s*9|blue origin|mars rover|"
     r"asteroid|comet|nebula|supernova|cosmos|cosmic|space exploration|"
     r"solstice|northern lights|aurora(?:e)?|geomagnetic storm|gravitational wave)\b",
     re.I,
@@ -89,7 +89,8 @@ ROBOTICS_PATTERN = re.compile(
     r"robot operating system|ros\s*2|ros2|autonomous manufacturing|"
     r"sim-to-real|robot control|robot perception|robot manipulation|"
     r"physical ai|autonomous robotic|drone swarm|autonomous vehicle|"
-    r"self-driving|lidar|actuator|manipulator|dexterous hand)\b",
+    r"autonomous driving|self-driving|waymo|boston dynamics|quadruped|"
+    r"lidar|actuator|manipulator|dexterous hand)\b",
     re.I,
 )
 AUTOMATION_PATTERN = re.compile(
@@ -133,6 +134,7 @@ FESTO_AUTOMATION_CONTEXT_PATTERN = re.compile(
 TECHNOLOGY_PATTERN = re.compile(
     r"\b(software|software package|package release|packages?|operating system|"
     r"hardware|semiconductor|processor|microchip|chipmaker|chips?|gpu|cpu|tpu|"
+    r"tsmc|2nm|3nm|risc-v|webassembly|linux|kernel|"
     r"quantum computing|cloud computing|cloud platform|cloud service|"
     r"internet infrastructure|developer tools?|developer platform|"
     r"software engineering|software development|enterprise technology|"

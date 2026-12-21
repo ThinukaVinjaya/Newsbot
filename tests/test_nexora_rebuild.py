@@ -781,3 +781,54 @@ def test_security_audit_and_bounded_recovery_only_recovers_valid_unsent_alerts()
     assert docs["invalid-failed"]["delivery_status"] == "FAILED"
     assert docs["invalid-failed"]["permanently_invalid"] is True
     assert docs["already-sent"]["delivery_status"] == "FAILED"
+
+
+def test_gemini_semantic_classification_is_not_blocked_by_static_regex():
+    article = {
+        "title": "New breakthrough in photonic interconnects for compute clusters",
+        "description": "Researchers demonstrated high-bandwidth optical links between compute nodes.",
+        "content": "Detailed technical findings show significant energy savings in large clusters.",
+        "category": "Technology",
+        "freshness_status": "fresh",
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+    decision = classify_general_news(article, gemini_decision="SEND_NOW")
+    assert decision["decision"] == "SEND_NOW"
+    assert decision["category"] == "Technology"
+
+
+def test_cybersecurity_priority_one_critical_and_high_alerts_route_immediately():
+    critical = {
+        "alert_id": "sec-crit-1",
+        "severity": "RED",
+        "threat": "CVE-2026-30001",
+        "what_happened": "Confirmed zero-day actively exploited against Windows servers.",
+        "affected_systems": ["Microsoft Windows Server", "IIS"],
+        "protective_actions": ["Apply the emergency Microsoft patch immediately."],
+        "active_exploitation_verified": True,
+        "active_exploitation_source_id": "cisa_kev",
+        "sources": [
+            {"source_id": "cisa_kev", "name": "CISA KEV", "url": "https://www.cisa.gov/kev"},
+            {"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-30001"},
+        ],
+    }
+    high = {
+        "alert_id": "sec-high-1",
+        "severity": "ORANGE",
+        "threat": "CVE-2026-30002",
+        "what_happened": "Remote code execution vulnerability in widely used OpenSSH and Linux packages.",
+        "affected_systems": ["OpenSSH", "Linux"],
+        "protective_actions": ["Upgrade OpenSSH to the patched release."],
+        "cvss_score": 9.1,
+        "sources": [
+            {"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-30002"},
+            {"source_id": "cert_cc", "name": "CERT/CC", "url": "https://www.kb.cert.org/vuls/id/1"},
+        ],
+    }
+    filtered = filter_security_alerts([critical, high])
+    assert [a["alert_id"] for a in filtered["alerts"]] == ["sec-crit-1", "sec-high-1"]
+    assert filtered["alerts"][0]["security_level"] == "S0"
+    assert filtered["alerts"][0]["severity_label"] == "CRITICAL"
+    assert filtered["alerts"][1]["security_level"] == "S1"
+    assert filtered["alerts"][1]["severity_label"] == "HIGH"

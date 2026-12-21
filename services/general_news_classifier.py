@@ -4,6 +4,7 @@ import re
 
 from services.category_service import (
     CANONICAL_GENERAL_CATEGORIES,
+    CONSUMER_APP_PATTERN,
     category_subject_match,
     infer_primary_category,
     normalize_category,
@@ -126,7 +127,19 @@ def classify_general_news(
             "content_usefulness": "LOW",
         }
 
-    relevant = category_subject_match(category, text)
+    model_decision = normalize_general_decision(
+        gemini_decision or article.get("gemini_delivery_decision")
+    )
+    if CONSUMER_APP_PATTERN.search(text):
+        return {
+            "decision": "SKIP",
+            "reason": "unsupported_consumer_app",
+            "category": category,
+            "primary_category": category,
+            "relevant": False,
+            "content_usefulness": "LOW",
+        }
+    relevant = True if model_decision in {"SEND_NOW", "DIGEST"} else category_subject_match(category, text)
     if not relevant:
         return {
             "decision": "SKIP",
@@ -173,9 +186,6 @@ def classify_general_news(
         }
 
     # Prefer Gemini's structured content-based decision when available.
-    model_decision = normalize_general_decision(
-        gemini_decision or article.get("gemini_delivery_decision")
-    )
     if model_decision == "SKIP":
         return {
             "decision": "SKIP",
