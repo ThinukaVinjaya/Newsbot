@@ -291,7 +291,7 @@ def test_existing_help_command_is_replied_to_without_dispatch(monkeypatch):
 
     assert status == 200
     assert payload["status"] == "replied"
-    assert "/latest — Check for the latest available news." in telegram.messages[0]
+    assert "Inbound Telegram commands are not enabled" in telegram.messages[0]
     assert github.call is None
 
 

@@ -60,9 +60,9 @@ def check_mongodb(
         "newsbot_integration_tests",
     ).strip()
 
-    if not database_name:
+    if database_name != "newsbot_integration_tests":
         raise IntegrationCheckError(
-            "MONGODB_TEST_DATABASE must not be empty"
+            "MONGODB_TEST_DATABASE must be newsbot_integration_tests"
         )
 
     client = None
@@ -117,7 +117,7 @@ def check_mongodb(
             exc
             if isinstance(exc, IntegrationCheckError)
             else IntegrationCheckError(
-                f"MongoDB check failed ({type(exc).__name__}): {exc}"
+                f"MongoDB check failed ({type(exc).__name__})"
             )
         )
 
@@ -291,6 +291,11 @@ def check_telegram_delivery(
 
     token = _required_value(environment, "TELEGRAM_BOT_TOKEN")
     chat_id = _required_value(environment, "TELEGRAM_TEST_CHAT_ID")
+    production_chat_id = environment.get("TELEGRAM_CHAT_ID", "").strip()
+    if production_chat_id and chat_id == production_chat_id:
+        raise IntegrationCheckError(
+            "TELEGRAM_TEST_CHAT_ID must be different from TELEGRAM_CHAT_ID"
+        )
 
     try:
         TelegramService(

@@ -44,6 +44,9 @@ def parse_arxiv(xml_text: str, category: str | None = None) -> list[dict]:
                 "description": abstract,
                 "content": abstract,
                 "published_at": parse_date(entry.findtext("atom:published", namespaces=NS)),
+                "source_updated_at": parse_date(
+                    entry.findtext("atom:updated", namespaces=NS)
+                ),
                 "content_status": "research_abstract",
                 "authors": [clean_text(a.findtext("atom:name", default="", namespaces=NS)) for a in entry.findall("atom:author", NS)],
                 "arxiv_id": entry.findtext("atom:id", default="", namespaces=NS).rsplit("/", 1)[-1],

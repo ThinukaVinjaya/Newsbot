@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, quote_plus, urlsplit
 import feedparser
 import requests
 
-from utils.date_utils import parse_date
+from utils.date_utils import normalize_datetime, utc_now
 from utils.text_utils import clean_text
 from utils.url_utils import normalize_url
 
@@ -88,6 +88,12 @@ def collect_google_news(
             continue
         source_info = entry.get("source") or {}
         publisher = source_info.get("title", "Google News") if isinstance(source_info, dict) else "Google News"
+        published_at = normalize_datetime(
+            entry.get("published") or entry.get("published_parsed")
+        )
+        source_updated_at = normalize_datetime(
+            entry.get("updated") or entry.get("updated_parsed")
+        )
         found[key] = {
             "title": clean_text(entry.get("title", "")),
             "url": link,
@@ -97,8 +103,10 @@ def collect_google_news(
             "source_type": "google_news",
             "description": clean_text(entry.get("summary", "")),
             "content": "",
-            "published_at": parse_date(entry.get("published")),
-            "updated_at": parse_date(entry.get("updated")),
+            "published_at": published_at,
+            "source_updated_at": source_updated_at,
+            "collected_at": utc_now(),
+            "discovered_at": utc_now(),
             "content_status": "metadata_only",
         }
     return list(found.values())

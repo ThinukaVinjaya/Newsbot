@@ -32,10 +32,14 @@ class FakeDB:
         ]
 
 
-def test_webhook_command_responses_preserve_help_and_digest_commands():
+def test_help_does_not_advertise_inactive_telegram_commands():
     commands = TelegramCommands(FakeDB())
 
-    assert "/latest —" in commands.response_for("/help")
+    response = commands.response_for("/help")
+    assert "Inbound Telegram commands are not enabled" in response
+    assert "/latest" not in response
+    assert "/daily" not in response
+    assert "/weekly" not in response
     assert commands.response_for("/daily") == "daily digest"
     assert commands.response_for("/weekly") == "No weekly digest is available yet."
 

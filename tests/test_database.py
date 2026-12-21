@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from services.deduplication_service import url_fingerprint
 from services.mongodb_service import MongoDBService
+from utils.date_utils import utc_now
 from utils.url_utils import article_id
 
 
@@ -62,15 +63,15 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
     queue_indexes = client.database.collections["article_queue"].indexes
     notification_indexes = client.database.collections["notifications"].indexes
     digest_indexes = client.database.collections["digests"].indexes
-    assert any(index[1].get("expireAfterSeconds") == 7 * 86400 for index in article_indexes)
+    assert any(index[1].get("expireAfterSeconds") == 14 * 86400 for index in article_indexes)
     assert not any(
         index[1].get("expireAfterSeconds") is not None
         for index in notification_indexes
     )
-    weekly_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 90 * 86400)
-    daily_ttl = next(index for index in digest_indexes if index[1].get("expireAfterSeconds") == 30 * 86400)
-    assert weekly_ttl[1]["partialFilterExpression"] == {"digest_type": "weekly"}
-    assert daily_ttl[1]["partialFilterExpression"] == {"digest_type": "daily"}
+    assert not any(
+        index[1].get("expireAfterSeconds") is not None
+        for index in digest_indexes
+    )
     assert any(index[1].get("unique") and index[0][0] == [("normalized_url", 1)] for index in article_indexes)
     assert any(index[1].get("unique") and index[0][0] == [("discovery_url", 1)] for index in article_indexes)
     assert any(
@@ -90,13 +91,13 @@ def test_initialize_installs_ttl_indexes_for_ephemeral_records():
         for index in queue_indexes
     )
     assert any(
-        index[1].get("expireAfterSeconds") == 7 * 86400
+        index[1].get("expireAfterSeconds") == 14 * 86400
         and index[1].get("partialFilterExpression")
         == {"processing_status": "PROCESSED"}
         for index in queue_indexes
     )
     assert any(
-        index[1].get("expireAfterSeconds") == 7 * 86400
+        index[1].get("expireAfterSeconds") == 14 * 86400
         and index[1].get("partialFilterExpression")
         == {"processing_status": "FAILED"}
         for index in queue_indexes
@@ -307,8 +308,13 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
             "title": "Article one",
             "url": "https://example.com/one",
             "category": "Automation",
+            "published_at": utc_now() - timedelta(minutes=10),
         },
-        {"title": "Article two", "url": "https://example.com/two"},
+        {
+            "title": "Article two",
+            "url": "https://example.com/two",
+            "published_at": utc_now() - timedelta(minutes=10),
+        },
     ]
 
     result = service.enqueue_articles(articles)
@@ -336,23 +342,45 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
         for document in service.article_queue.documents.values()
     )
     queued_one = service.article_queue.documents["https://example.com/one"]
-    assert queued_one["published_at"] is None
-    assert queued_one["first_seen_at"].tzinfo == timezone.utc
-    assert queued_one["freshness_timestamp"] == queued_one["first_seen_at"]
+    assert queued_one["published_at"].tzinfo == timezone.utc
+    assert queued_one["freshness_timestamp"] == queued_one["published_at"]
+    assert queued_one["freshness_reference_type"] == "publication"
     assert (
         service.article_queue.documents["https://example.com/one"]["category"]
         == "Automation & Robotics"
     )
 
 
+def test_enqueue_articles_rejects_undated_and_stale_candidates():
+    class Queue:
+        def update_one(self, *_args, **_kwargs):
+            raise AssertionError("Ineligible candidate reached MongoDB insertion")
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    now = utc_now()
+
+    result = service.enqueue_articles([
+        {"title": "Undated", "url": "https://example.com/undated"},
+        {
+            "title": "Old",
+            "url": "https://example.com/old",
+            "published_at": now - timedelta(days=3),
+        },
+    ])
+
+    assert result["enqueued"] == 0
+    assert result["rejected"] == 2
+
+
 def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     class Queue:
         def __init__(self):
-            self.update_many_call = None
+            self.update_many_calls = []
             self.claim_call = None
 
         def update_many(self, query, update):
-            self.update_many_call = (query, update)
+            self.update_many_calls.append((query, update))
 
         def find_one_and_update(self, query, update, **kwargs):
             self.claim_call = (query, update, kwargs)
@@ -370,9 +398,13 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     claimed = service.claim_queued_articles(1, now=now, lease_seconds=60)
 
     assert claimed[0]["article_id"] == "queued-1"
-    assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
+    assert any(
+        update["$set"]["processing_status"] == "FAILED"
+        and query["processing_status"] == "PROCESSING"
+        for query, update in service.article_queue.update_many_calls
+    )
     query, update, kwargs = service.article_queue.claim_call
-    eligible_query = query["$and"][0]
+    eligible_query = query["$and"][0]["$and"][1]
     pending_query = eligible_query["$or"][0]["$and"]
     assert pending_query[0]["processing_status"]["$in"] == [
         "PENDING",
@@ -394,7 +426,7 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
         ("queued_at", 1),
         ("freshness_timestamp", -1),
     ]
-    recovery_query = service.article_queue.update_many_call[0]
+    recovery_query = service.article_queue.update_many_calls[1][0]
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}
 
 
@@ -607,9 +639,8 @@ def test_queue_failures_transition_to_retry_then_terminal_failed():
     )
 
     assert retry_status == "RETRY"
-    assert service.article_queue.updates[0][1]["$set"]["next_retry_at"] == (
-        now + timedelta(seconds=120)
-    )
+    retry_at = service.article_queue.updates[0][1]["$set"]["next_retry_at"]
+    assert now + timedelta(seconds=96) <= retry_at <= now + timedelta(seconds=144)
     assert failed_status == "FAILED"
     assert service.article_queue.updates[1][1]["$set"]["failed_at"] == now
 
@@ -1028,7 +1059,12 @@ def test_digest_article_query_uses_inclusive_start_and_exclusive_end():
     service.get_articles_for_period(start, end)
     assert service.articles.query["notification_decision"] == "DIGEST"
     assert {"published_at": {"$gte": start, "$lt": end}} in service.articles.query["$or"]
-    assert {"freshness_reference_at": {"$gte": start, "$lt": end}} in service.articles.query["$or"]
+    assert {
+        "$and": [
+            {"freshness_reference_type": {"$in": ["publication", "source_update"]}},
+            {"freshness_reference_at": {"$gte": start, "$lt": end}},
+        ]
+    } in service.articles.query["$or"]
 
 
 def test_digest_update_persists_formatted_message_chunks():

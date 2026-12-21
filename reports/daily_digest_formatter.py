@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from services.category_service import CANONICAL_GENERAL_CATEGORIES, normalize_category
-from utils.date_utils import parse_date
+from utils.date_utils import freshness_reference
 from utils.text_utils import truncate
 from utils.telegram_utils import (
     escape_telegram_html,
@@ -73,20 +73,9 @@ def _article_url(article: dict) -> tuple[str, str] | None:
 
 
 def _published_at(article: dict) -> datetime | None:
-    value = (
-        article.get("published_at")
-        or article.get("freshness_reference_at")
-        or article.get("updated_at")
-        or article.get("source_updated_at")
-        or article.get("collected_at")
-        or article.get("created_at")
-    )
-    if isinstance(value, str):
-        value = parse_date(value)
+    value, _reference_type = freshness_reference(article)
     if not isinstance(value, datetime):
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
 
 

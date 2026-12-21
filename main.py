@@ -471,9 +471,15 @@ def freshness_status(
     freshness_date, reference_type = freshness_reference(article)
     if freshness_date is None:
         article["freshness_reference_at"] = None
-        article["freshness_reference_type"] = "undated"
-        article["freshness_status"] = "undated"
-        return "undated"
+        invalid = bool(article.get("_invalid_freshness_timestamp")) or any(
+            article.get(field) not in (None, "")
+            and normalize_datetime(article.get(field)) is None
+            for field in ("published_at", "source_updated_at", "updated_at")
+        )
+        status = "invalid_date" if invalid else "undated"
+        article["freshness_reference_type"] = status
+        article["freshness_status"] = status
+        return status
     article["freshness_reference_at"] = freshness_date
     article["freshness_reference_type"] = reference_type
     reference_time = normalize_datetime(now) or utc_now()
@@ -488,6 +494,22 @@ def freshness_status(
     status = "fresh" if age <= max_age_hours * 3600 else "stale"
     article["freshness_status"] = status
     return status
+
+
+def _normalize_freshness_timestamps(article: dict) -> None:
+    invalid = bool(article.get("_invalid_freshness_timestamp"))
+    for field in ("published_at", "source_updated_at", "updated_at"):
+        if field not in article:
+            continue
+        raw_value = article[field]
+        normalized = normalize_datetime(raw_value)
+        if raw_value not in (None, "") and normalized is None:
+            invalid = True
+        article[field] = normalized
+    if invalid:
+        article["_invalid_freshness_timestamp"] = True
+    else:
+        article.pop("_invalid_freshness_timestamp", None)
 
 
 def _extract_if_needed(article: dict) -> dict:
@@ -659,11 +681,18 @@ def _priority_first_candidates(
         "P3": 0,
         "SKIP": 0,
         "duplicates": 0,
+        "undated": 0,
+        "invalid_date": 0,
+        "stale": 0,
+        "future_dated": 0,
+        "digest_limit_excluded": 0,
     }
     by_category: dict[str, int] = {}
-    digest_count = 0
+    immediate_candidates: list[dict] = []
+    digest_candidates: list[dict] = []
 
     for article in articles:
+        _normalize_freshness_timestamps(article)
         try:
             normalized = normalize_url(
                 str(article.get("original_url") or article.get("url") or "")
@@ -691,6 +720,19 @@ def _priority_first_candidates(
             eligibility,
             max_age_hours,
         )
+        article["freshness_status"] = eligibility["freshness_status"]
+        article["freshness_reference_at"] = eligibility.get(
+            "freshness_reference_at"
+        )
+        article["freshness_reference_type"] = eligibility.get(
+            "freshness_reference_type"
+        )
+        if eligibility["freshness_status"] != "fresh":
+            freshness_key = eligibility["freshness_status"]
+            if freshness_key in counts:
+                counts[freshness_key] += 1
+            counts["SKIP"] += 1
+            continue
         inferred_category = infer_primary_category(
             eligibility.get("title"),
             eligibility.get("description"),
@@ -713,29 +755,37 @@ def _priority_first_candidates(
         category = _metric_category(article.get("category"))
         article["category"] = category
         by_category.setdefault(category, 0)
-        if decision["decision"] != "SKIP":
-            candidate = dict(article)
-            candidate.update(ranking)
-            candidate["notification_decision"] = decision["decision"]
-            candidate["notification_decision_reason"] = decision["reason"]
-            candidate["intelligence_classification"] = decision.get(
-                "intelligence_classification",
-                "STANDARD" if decision["decision"] == "DIGEST" else "IMPORTANT",
-            )
-            candidate["classification_confidence"] = decision.get(
-                "classification_confidence",
-                "LOW",
-            )
-            candidate["priority"] = priority
-            candidate["priority_rank"] = ranking["priority_rank"]
-            qualified.append(candidate)
-            counts[priority] += 1
-            by_category[category] += 1
-            if priority in {"P2", "P3"}:
-                digest_count += 1
+        candidate = dict(article)
+        candidate.update(ranking)
+        candidate["notification_decision"] = decision["decision"]
+        candidate["notification_decision_reason"] = decision["reason"]
+        candidate["intelligence_classification"] = decision.get(
+            "intelligence_classification",
+            "STANDARD" if decision["decision"] == "DIGEST" else "IMPORTANT",
+        )
+        candidate["classification_confidence"] = decision.get(
+            "classification_confidence",
+            "LOW",
+        )
+        candidate["priority"] = priority
+        candidate["priority_rank"] = ranking["priority_rank"]
+        counts[priority] += 1
+        by_category[category] = by_category.get(category, 0) + 1
+        if decision["decision"] == "DIGEST":
+            digest_candidates.append(candidate)
         else:
-            counts["SKIP"] += 1
+            immediate_candidates.append(candidate)
 
+    selected_digests = _select_diverse_candidates(
+        digest_candidates,
+        max(0, digest_max_count),
+    )
+    counts["digest_limit_excluded"] = max(
+        0,
+        len(digest_candidates) - len(selected_digests),
+    )
+    qualified.extend(immediate_candidates)
+    qualified.extend(selected_digests)
     return qualified, counts, by_category
 
 
@@ -985,17 +1035,18 @@ def collect_news(
     normalized_started = time.perf_counter()
     collection_timestamp = utc_now()
     for article in articles:
+        _normalize_freshness_timestamps(article)
         for field in (
-            "published_at",
             "first_seen_at",
             "collected_at",
+            "discovered_at",
             "created_at",
             "queued_at",
         ):
             if field in article:
                 article[field] = normalize_datetime(article[field])
         article.setdefault("collected_at", collection_timestamp)
-        article.setdefault("first_seen_at", collection_timestamp)
+        article.setdefault("discovered_at", utc_now())
     unique: dict[str, dict] = {}
     malformed_urls = 0
     for article in _merge_candidates(articles):
@@ -1037,7 +1088,7 @@ def collect_news(
         max_age_hours=settings.max_article_age_hours,
     )
     selected = _select_diverse_candidates(
-        unseen,
+        qualified,
         settings.max_articles_per_run,
     )
     LOG.info(
@@ -1047,34 +1098,24 @@ def collect_news(
         time.perf_counter() - dedup_started,
         len(unseen),
         len(selected),
-        max(0, len(unseen) - len(selected)),
+        max(0, len(unseen) - len(qualified))
+        + max(0, len(qualified) - len(selected)),
     )
-    selected_urls: set[str] = set()
     selected_by_url: dict[str, dict] = {}
     for article in selected:
         try:
             selected_url = normalize_url(str(article.get("url") or ""))
         except (TypeError, ValueError):
             continue
-        selected_urls.add(selected_url)
         selected_by_url[selected_url] = article
-    qualified_by_url: dict[str, dict] = {}
-    for article in qualified:
-        try:
-            qualified_url = normalize_url(str(article.get("url") or ""))
-        except (TypeError, ValueError):
-            continue
-        qualified_by_url[qualified_url] = article
-    for url, article in selected_by_url.items():
-        qualified_by_url[url] = article
     persistence_started = time.perf_counter()
-    queue_result = db.enqueue_articles(list(qualified_by_url.values()))
+    queue_result = db.enqueue_articles(list(selected_by_url.values()))
     LOG.info(
         "[GENERAL_STAGE] execution_id=%s stage=MONGODB_PERSISTENCE_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
         execution_id or "unknown",
         time.perf_counter() - persistence_started,
-        len(qualified_by_url),
+        len(selected_by_url),
         queue_result.get("enqueued", 0),
         queue_result.get("rejected", 0) + queue_result.get("duplicates", 0),
     )
@@ -1096,6 +1137,15 @@ def collect_news(
     db.set_state("last_collection_candidates_updated", queue_result.get("updated", 0))
     db.set_state("last_collection_candidates_rejected", queue_result["rejected"])
     db.set_state("last_collection_articles_selected", len(selected))
+    db.set_state(
+        "last_collection_digest_limit_excluded",
+        priority_counts["digest_limit_excluded"],
+    )
+    db.set_state("last_collection_candidates_qualified", len(qualified))
+    db.set_state(
+        "last_collection_candidates_not_selected",
+        max(0, len(qualified) - len(selected)),
+    )
     db.set_state("last_collection_articles_queue_duplicates", queue_result["duplicates"])
     db.set_state("last_collection_invalid_articles", queue_result["rejected"])
     db.set_state("last_global_collection_completed", utc_now())
@@ -1151,9 +1201,10 @@ def process_article(
 ) -> bool:
 
     queued_article = article
+    _normalize_freshness_timestamps(article)
     for field in (
-        "published_at",
         "first_seen_at",
+        "discovered_at",
         "collected_at",
         "created_at",
         "queued_at",
@@ -2067,6 +2118,8 @@ def run_general_news_pipeline(
         if circuit_open
         else db.claim_queued_articles(
             settings.max_articles_per_run,
+            lease_seconds=settings.news_queue_lease_seconds,
+            max_attempts=settings.news_queue_max_retries,
             category_start=category_start,
             max_article_age_hours=settings.max_article_age_hours,
         )
@@ -2243,6 +2296,7 @@ def run_general_news_pipeline(
                         succeeded=False,
                         attempts=queue_state["attempts"],
                         error=error,
+                        max_attempts=settings.news_queue_max_retries,
                     )
                     continue
                 successful += int(processed)
@@ -2276,6 +2330,7 @@ def run_general_news_pipeline(
                     article_id_value,
                     succeeded=True,
                     attempts=queue_state["attempts"],
+                    max_attempts=settings.news_queue_max_retries,
                     result=(
                         processed_article.get("freshness_status")
                         if processed_article.get("freshness_status")
@@ -3315,6 +3370,7 @@ def run_digest(
             window_start,
             window_end,
             limit=100,
+            digest_type=digest_type,
         )
 
         if digest_type == "daily":
@@ -3360,6 +3416,7 @@ def run_digest(
                 window_start,
                 window_end,
                 limit=100,
+                digest_type=digest_type,
             )
 
         for item in articles:
@@ -3723,13 +3780,13 @@ def main() -> None:
                     summary.write(
                         f"- Documents that would be deleted: "
                         f"{report.get('would_delete_documents', 0)}\n"
-                        f"- Digest copies that would be redacted: "
-                        f"{report.get('would_scrub_digests', 0)}\n"
+                        f"- Digest records that would be deleted: "
+                        f"{report.get('would_delete_digests', 0)}\n"
                     )
                 else:
                     summary.write(
-                        f"- Digest copies redacted: "
-                        f"{report.get('digest_documents_scrubbed', 0)}\n"
+                        f"- Digest records deleted: "
+                        f"{report.get('deleted_by_collection', {}).get('digests', 0)}\n"
                     )
                 summary.write("\n")
                 storage = report.get("storage_after", {})

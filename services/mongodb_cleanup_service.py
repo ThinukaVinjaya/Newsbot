@@ -104,67 +104,6 @@ class MongoDBCleanupService:
             self._record_error(errors, name, exc)
             return 0, 0
 
-    def _scrub_digests(
-        self,
-        cutoff: datetime,
-        errors: list[str],
-        *,
-        dry_run: bool = False,
-    ) -> int:
-        scrubbed = 0
-        for digest_type in ("daily", "weekly"):
-            query = {
-                "digest_type": digest_type,
-                "created_at": {"$type": "date", "$lte": cutoff},
-                "$or": [
-                    {"text": {"$exists": True}},
-                    {"messages": {"$exists": True}},
-                ],
-            }
-            try:
-                if dry_run:
-                    count = self.db["digests"].count_documents(query)
-                    LOG.info(
-                        "MongoDB cleanup %s digest dry run: "
-                        "would redact %d",
-                        digest_type,
-                        count,
-                    )
-                    scrubbed += count
-                    continue
-                while True:
-                    cursor = self.db["digests"].find(
-                        query,
-                        {"_id": 1},
-                    )
-                    limit = getattr(cursor, "limit", None)
-                    if limit:
-                        cursor = limit(self.BATCH_SIZE)
-                    documents = list(cursor)[: self.BATCH_SIZE]
-                    identifiers = [
-                        document["_id"]
-                        for document in documents
-                        if "_id" in document
-                    ]
-                    if not identifiers:
-                        break
-                    result = self.db["digests"].update_many(
-                        {"_id": {"$in": identifiers}},
-                        {
-                            "$unset": {
-                                "text": "",
-                                "messages": "",
-                            }
-                        },
-                    )
-                    scrubbed += result.modified_count
-                    if result.matched_count == 0 or result.modified_count == 0:
-                        break
-            except Exception as exc:
-                self._record_error(errors, f"{digest_type} digest redaction", exc)
-        LOG.info("MongoDB cleanup digest documents redacted: %d", scrubbed)
-        return scrubbed
-
     def _storage_snapshot(self) -> dict:
         try:
             database_stats = self.db.command("dbStats", scale=1)
@@ -248,6 +187,7 @@ class MongoDBCleanupService:
             "article_queue": 0,
             "dedup_fingerprints": 0,
             "notifications": 0,
+            "digests": 0,
             "security_alerts": 0,
             "sources_integration_health": 0,
             "telegram_webhook_updates": 0,
@@ -385,7 +325,13 @@ class MongoDBCleanupService:
             {
                 "created_at": {
                     "$type": "date",
-                    "$lte": now - timedelta(days=30),
+                    "$lte": now - timedelta(
+                        days=getattr(
+                            self.settings,
+                            "notification_history_retention_days",
+                            0,
+                        )
+                    ),
                 },
                 "delivery_status": {
                     "$nin": [
@@ -400,53 +346,65 @@ class MongoDBCleanupService:
             },
             errors,
             dry_run=dry_run,
-        )
+        ) if getattr(
+            self.settings,
+            "notification_history_retention_days",
+            0,
+        ) > 0 else (0, 0)
         deleted_by_collection["notifications"] = notifications_deleted
         would_delete_by_collection["notifications"] = notification_count
 
-        alert_retention_cutoff = now - timedelta(
-            days=self.settings.security_alert_retention_days
+        digest_retention_days = getattr(
+            self.settings,
+            "digest_history_retention_days",
+            0,
         )
-        resolved_cutoff = now - timedelta(
-            days=self.settings.resolved_incident_retention_days
-        )
-        alerts_deleted, alert_count = self._run_delete(
-            "security alerts",
-            self.db["security_alerts"],
-            {
-                "delivery_status": {
-                    "$nin": ["PENDING", "SENDING", "RETRY"]
+        digests_deleted, digest_count = (
+            self._run_delete(
+                "digest history",
+                self.db["digests"],
+                {
+                    "created_at": {
+                        "$type": "date",
+                        "$lte": now - timedelta(days=digest_retention_days),
+                    }
                 },
-                "$or": [
-                    {
-                        "severity": {"$in": ["RED", "ORANGE"]},
-                        "resolved_at": {
-                            "$type": "date",
-                            "$lte": resolved_cutoff,
-                        },
+                errors,
+                dry_run=dry_run,
+            )
+            if digest_retention_days > 0
+            else (0, 0)
+        )
+        deleted_by_collection["digests"] = digests_deleted
+        would_delete_by_collection["digests"] = digest_count
+
+        configured_alert_retention = [
+            value
+            for value in (
+                getattr(self.settings, "security_alert_retention_days", 0),
+                getattr(self.settings, "resolved_incident_retention_days", 0),
+            )
+            if value > 0
+        ]
+        alert_retention_days = min(configured_alert_retention, default=0)
+        alerts_deleted, alert_count = (
+            self._run_delete(
+                "resolved security alert history",
+                self.db["security_alerts"],
+                {
+                    "delivery_status": {
+                        "$nin": ["PENDING", "SENDING", "RETRY"]
                     },
-                    {
-                        "severity": {"$in": ["BLUE", "GREEN"]},
-                        "$or": [
-                            {
-                                "resolved_at": {
-                                    "$type": "date",
-                                    "$lte": alert_retention_cutoff,
-                                }
-                            },
-                            {
-                                "resolved_at": {"$exists": False},
-                                "created_at": {
-                                    "$type": "date",
-                                    "$lte": alert_retention_cutoff,
-                                },
-                            },
-                        ],
+                    "resolved_at": {
+                        "$type": "date",
+                        "$lte": now - timedelta(days=alert_retention_days),
                     },
-                ]
-            },
-            errors,
-            dry_run=dry_run,
+                },
+                errors,
+                dry_run=dry_run,
+            )
+            if alert_retention_days > 0
+            else (0, 0)
         )
         deleted_by_collection["security_alerts"] = alerts_deleted
         would_delete_by_collection["security_alerts"] = alert_count
@@ -491,12 +449,7 @@ class MongoDBCleanupService:
             webhook_update_count
         )
 
-        digest_count = self._scrub_digests(
-            article_cutoff,
-            errors,
-            dry_run=dry_run,
-        )
-        digest_documents_scrubbed = 0 if dry_run else digest_count
+        digest_documents_scrubbed = 0
         storage_after = self._storage_snapshot()
         available_snapshots = [
             snapshot
@@ -532,7 +485,8 @@ class MongoDBCleanupService:
             warnings,
             dry_run=dry_run,
             would_delete_by_collection=would_delete_by_collection,
-            would_scrub_digests=digest_count if dry_run else 0,
+            would_scrub_digests=0,
+            would_delete_digests=digest_count if dry_run else 0,
         )
 
     @staticmethod
@@ -550,6 +504,7 @@ class MongoDBCleanupService:
         dry_run: bool = False,
         would_delete_by_collection: dict | None = None,
         would_scrub_digests: int = 0,
+        would_delete_digests: int = 0,
     ) -> dict:
         would_delete_by_collection = (
             would_delete_by_collection or {}
@@ -568,6 +523,7 @@ class MongoDBCleanupService:
             "would_delete_by_collection": would_delete_by_collection,
             "digest_documents_scrubbed": digest_documents_scrubbed,
             "would_scrub_digests": would_scrub_digests,
+            "would_delete_digests": would_delete_digests,
             "system_logs_deleted": 0,
             "system_logs_note": "No MongoDB system-error-log collection exists.",
             "storage_before": storage_before,

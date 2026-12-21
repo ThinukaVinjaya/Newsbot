@@ -39,6 +39,8 @@ class Settings:
     dedup_retention_days: int
     resolved_incident_retention_days: int
     security_alert_retention_days: int
+    notification_history_retention_days: int
+    digest_history_retention_days: int
     source_health_retention_days: int
     system_log_retention_days: int
     mongodb_storage_limit_mb: int
@@ -61,7 +63,6 @@ class Settings:
     parallel_monitor_enabled: bool = True
     news_persistence_priority_first: bool = False
     news_digest_candidate_max_count: int = 100
-    news_digest_candidate_retention_hours: int = 168
     news_queue_max_size: int = 200
     news_queue_max_retries: int = 5
     news_queue_lease_seconds: int = 900
@@ -102,13 +103,19 @@ class Settings:
             gemini_request_timeout_ms = int(
                 os.getenv("GEMINI_REQUEST_TIMEOUT_MS", "20000")
             )
-            article_retention_days = int(os.getenv("ARTICLE_RETENTION_DAYS", "7"))
+            article_retention_days = int(os.getenv("ARTICLE_RETENTION_DAYS", "14"))
             dedup_retention_days = int(os.getenv("DEDUP_RETENTION_DAYS", "90"))
             resolved_incident_retention_days = int(
-                os.getenv("RESOLVED_INCIDENT_RETENTION_DAYS", "90")
+                os.getenv("RESOLVED_INCIDENT_RETENTION_DAYS", "0")
             )
             security_alert_retention_days = int(
-                os.getenv("SECURITY_ALERT_RETENTION_DAYS", "90")
+                os.getenv("SECURITY_ALERT_RETENTION_DAYS", "0")
+            )
+            notification_history_retention_days = int(
+                os.getenv("NOTIFICATION_HISTORY_RETENTION_DAYS", "0")
+            )
+            digest_history_retention_days = int(
+                os.getenv("DIGEST_HISTORY_RETENTION_DAYS", "0")
             )
             source_health_retention_days = int(
                 os.getenv("SOURCE_HEALTH_RETENTION_DAYS", "30")
@@ -181,9 +188,6 @@ class Settings:
             news_digest_candidate_max_count = int(
                 os.getenv("NEWS_DIGEST_CANDIDATE_MAX_COUNT", "100")
             )
-            news_digest_candidate_retention_hours = int(
-                os.getenv("NEWS_DIGEST_CANDIDATE_RETENTION_HOURS", "168")
-            )
             news_queue_max_size = int(
                 os.getenv("NEWS_QUEUE_MAX_SIZE", "200")
             )
@@ -234,7 +238,6 @@ class Settings:
             raise RuntimeError("SECURITY_NOTIFICATION_COOLDOWN_HOURS cannot be negative")
         for name, value in (
             ("NEWS_DIGEST_CANDIDATE_MAX_COUNT", news_digest_candidate_max_count),
-            ("NEWS_DIGEST_CANDIDATE_RETENTION_HOURS", news_digest_candidate_retention_hours),
             ("NEWS_QUEUE_MAX_SIZE", news_queue_max_size),
             ("NEWS_QUEUE_MAX_RETRIES", news_queue_max_retries),
             ("NEWS_QUEUE_LEASE_SECONDS", news_queue_lease_seconds),
@@ -256,8 +259,6 @@ class Settings:
         retention_settings = {
             "ARTICLE_RETENTION_DAYS": article_retention_days,
             "DEDUP_RETENTION_DAYS": dedup_retention_days,
-            "RESOLVED_INCIDENT_RETENTION_DAYS": resolved_incident_retention_days,
-            "SECURITY_ALERT_RETENTION_DAYS": security_alert_retention_days,
             "SOURCE_HEALTH_RETENTION_DAYS": source_health_retention_days,
             "SYSTEM_LOG_RETENTION_DAYS": system_log_retention_days,
             "MONGODB_STORAGE_LIMIT_MB": mongodb_storage_limit_mb,
@@ -265,6 +266,14 @@ class Settings:
         for name, value in retention_settings.items():
             if value < 1:
                 raise RuntimeError(f"{name} must be greater than zero")
+        for name, value in (
+            ("RESOLVED_INCIDENT_RETENTION_DAYS", resolved_incident_retention_days),
+            ("SECURITY_ALERT_RETENTION_DAYS", security_alert_retention_days),
+            ("NOTIFICATION_HISTORY_RETENTION_DAYS", notification_history_retention_days),
+            ("DIGEST_HISTORY_RETENTION_DAYS", digest_history_retention_days),
+        ):
+            if value < 0:
+                raise RuntimeError(f"{name} cannot be negative")
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
             gemini_model=os.getenv("GEMINI_MODEL", "").strip(),
@@ -286,6 +295,8 @@ class Settings:
             dedup_retention_days=dedup_retention_days,
             resolved_incident_retention_days=resolved_incident_retention_days,
             security_alert_retention_days=security_alert_retention_days,
+            notification_history_retention_days=notification_history_retention_days,
+            digest_history_retention_days=digest_history_retention_days,
             source_health_retention_days=source_health_retention_days,
             system_log_retention_days=system_log_retention_days,
             mongodb_storage_limit_mb=mongodb_storage_limit_mb,
@@ -306,7 +317,6 @@ class Settings:
             parallel_monitor_enabled=parallel_monitor_enabled,
             news_persistence_priority_first=news_persistence_priority_first,
             news_digest_candidate_max_count=news_digest_candidate_max_count,
-            news_digest_candidate_retention_hours=news_digest_candidate_retention_hours,
             news_queue_max_size=news_queue_max_size,
             news_queue_max_retries=news_queue_max_retries,
             news_queue_lease_seconds=news_queue_lease_seconds,

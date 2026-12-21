@@ -96,7 +96,7 @@ def test_cleanup_cli_passes_dry_run_and_reports_candidates(monkeypatch, tmp_path
             "deleted_documents": 0,
             "would_delete_documents": 4,
             "expired_articles": 1,
-            "would_scrub_digests": 2,
+            "would_delete_digests": 0,
             "execution_seconds": 0,
         }
 
@@ -109,7 +109,7 @@ def test_cleanup_cli_passes_dry_run_and_reports_candidates(monkeypatch, tmp_path
     report = summary.read_text(encoding="utf-8")
     assert "- Mode: dry run" in report
     assert "- Documents that would be deleted: 4" in report
-    assert "- Digest copies that would be redacted: 2" in report
+    assert "- Digest records that would be deleted: 0" in report
 
 
 def test_cleanup_dry_run_skips_database_index_initialization(monkeypatch):

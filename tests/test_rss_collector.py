@@ -32,6 +32,32 @@ def test_collect_feed_parses_rss_and_metadata(monkeypatch):
     assert article["content_status"] == "metadata_only"
     assert article["etag"] == "abc"
     assert article["published_at"] == datetime(2025, 12, 10, 12, tzinfo=timezone.utc)
-    assert article["first_seen_at"].tzinfo == timezone.utc
+    assert article["discovered_at"].tzinfo == timezone.utc
     assert article["collected_at"].tzinfo == timezone.utc
+
+
+def test_feed_updated_timestamp_never_becomes_publication_timestamp(monkeypatch):
+    class AtomResponse(Response):
+        content = b"""<?xml version="1.0"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <title>Example</title>
+          <entry>
+            <title>Updated article</title>
+            <id>https://example.com/article</id>
+            <link href="https://example.com/article"/>
+            <updated>2026-12-20T12:00:00Z</updated>
+          </entry>
+        </feed>"""
+
+    class AtomSession:
+        def get(self, *args, **kwargs):
+            return AtomResponse()
+
+    monkeypatch.setattr("collectors.rss_collector.validate_public_http_url", lambda url: None)
+    article = collect_feed(
+        {"name": "Example", "source_url": "https://example.com/feed", "category": "Technology"},
+        AtomSession(),
+    )[0]
+    assert article["published_at"] is None
+    assert article["source_updated_at"] == datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
 

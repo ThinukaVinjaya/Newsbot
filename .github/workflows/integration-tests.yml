@@ -2,6 +2,15 @@ name: Newsbot Integration Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      telegram_test_delivery:
+        description: "Send one message to the dedicated test chat"
+        required: true
+        type: choice
+        options:
+          - skip
+          - send
+        default: skip
 
 permissions:
   contents: read
@@ -46,7 +55,8 @@ jobs:
           MONGODB_TEST_DATABASE: newsbot_integration_tests
 
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TELEGRAM_TEST_DELIVERY: send
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}
+          TELEGRAM_TEST_DELIVERY: ${{ inputs.telegram_test_delivery || 'skip' }}
 
         run: python -u -m scripts.integration_checks

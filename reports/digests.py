@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from utils.date_utils import parse_date
+from utils.date_utils import freshness_reference
 from utils.text_utils import truncate
 from utils.url_utils import is_usable_source_url
 from reports.daily_digest_formatter import format_daily_digest
@@ -74,19 +74,9 @@ def build_digest(
     selected = []
     for item in articles:
         if filter_by_period:
-            published_at = (
-                item.get("published_at")
-                or item.get("freshness_reference_at")
-                or item.get("updated_at")
-                or item.get("collected_at")
-                or item.get("created_at")
-            )
-            if isinstance(published_at, str):
-                published_at = parse_date(published_at)
+            published_at, _reference_type = freshness_reference(item)
             if not isinstance(published_at, datetime):
                 continue
-            if published_at.tzinfo is None:
-                published_at = published_at.replace(tzinfo=timezone.utc)
             published_at = published_at.astimezone(timezone.utc)
             if not start.astimezone(timezone.utc) <= published_at < end.astimezone(timezone.utc):
                 continue

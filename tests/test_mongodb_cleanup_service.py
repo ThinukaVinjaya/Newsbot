@@ -168,6 +168,8 @@ def _settings(**overrides):
         "dedup_retention_days": 90,
         "resolved_incident_retention_days": 90,
         "security_alert_retention_days": 90,
+        "notification_history_retention_days": 0,
+        "digest_history_retention_days": 0,
         "source_health_retention_days": 30,
         "system_log_retention_days": 30,
         "mongodb_storage_limit_mb": 500,
@@ -290,7 +292,10 @@ def test_cleanup_dry_run_reports_candidates_without_mutating_data():
     }
     database = MemoryDatabaseService(original)
 
-    report = MongoDBCleanupService(database, _settings()).run(
+    report = MongoDBCleanupService(
+        database,
+        _settings(notification_history_retention_days=30),
+    ).run(
         now=now,
         dry_run=True,
     )
@@ -303,7 +308,8 @@ def test_cleanup_dry_run_reports_candidates_without_mutating_data():
     assert report["would_delete_by_collection"]["notifications"] == 1
     assert report["would_delete_documents"] == 3
     assert report["digest_documents_scrubbed"] == 0
-    assert report["would_scrub_digests"] == 1
+    assert report["would_scrub_digests"] == 0
+    assert report["would_delete_digests"] == 0
     assert database.recorded_fingerprints == []
     assert database.db["articles"].documents == original["articles"]
     assert database.db["article_queue"].documents == original["article_queue"]
@@ -324,7 +330,10 @@ def test_cleanup_preserves_pending_notifications():
         ]
     })
 
-    report = MongoDBCleanupService(database, _settings()).run(now=now)
+    report = MongoDBCleanupService(
+        database,
+        _settings(notification_history_retention_days=30),
+    ).run(now=now)
 
     assert report["deleted_by_collection"]["notifications"] == 1
     assert {item["_id"] for item in database.db["notifications"].documents} == {
@@ -367,9 +376,9 @@ def test_cleanup_preserves_unresolved_critical_alerts_and_source_registry():
 
     report = MongoDBCleanupService(database, _settings()).run(now=now)
 
-    assert report["deleted_by_collection"]["security_alerts"] == 3
+    assert report["deleted_by_collection"]["security_alerts"] == 2
     assert {doc["_id"] for doc in database.db["security_alerts"].documents} == {
-        "red-unresolved", "orange-unresolved", "blue-pending"
+        "red-unresolved", "orange-unresolved", "blue-expired", "blue-pending"
     }
     assert report["deleted_by_collection"]["sources_integration_health"] == 1
     assert {doc["_id"] for doc in database.db["sources"].documents} == {
@@ -377,7 +386,7 @@ def test_cleanup_preserves_unresolved_critical_alerts_and_source_registry():
     }
 
 
-def test_cleanup_redacts_old_digest_copies_and_is_idempotent():
+def test_cleanup_preserves_digest_history_by_default():
     now = datetime(2026, 12, 18, 3, tzinfo=timezone.utc)
     database = MemoryDatabaseService({
         "digests": [
@@ -397,8 +406,9 @@ def test_cleanup_redacts_old_digest_copies_and_is_idempotent():
         item for item in database.db["digests"].documents
         if item["_id"] == "old-daily"
     )
-    assert first["digest_documents_scrubbed"] == 1
-    assert "text" not in old_digest and "messages" not in old_digest
+    assert first["digest_documents_scrubbed"] == 0
+    assert old_digest["text"] == "old summary"
+    assert old_digest["messages"] == ["old message"]
     assert old_digest["article_ids"] == ["id-1"]
     assert second["deleted_documents"] == 0
     assert second["digest_documents_scrubbed"] == 0

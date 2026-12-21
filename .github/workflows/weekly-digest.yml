@@ -27,6 +27,8 @@ jobs:
         env:
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           MONGODB_DATABASE: ${{ vars.MONGODB_DATABASE }}
+          ARTICLE_RETENTION_DAYS: ${{ vars.ARTICLE_RETENTION_DAYS || '14' }}
+          DEDUP_RETENTION_DAYS: ${{ vars.DEDUP_RETENTION_DAYS || '90' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_ALLOWED_USER_ID: ${{ vars.TELEGRAM_ALLOWED_USER_ID || secrets.TELEGRAM_ALLOWED_USER_ID }}

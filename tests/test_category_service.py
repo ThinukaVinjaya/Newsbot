@@ -55,3 +55,31 @@ def test_ambiguous_package_title_does_not_inherit_astronomy_category():
         "A routine software package release.",
         source_category="Astronomy & Space",
     ) == "Technology"
+
+
+def test_publisher_names_do_not_override_article_subject():
+    assert infer_primary_category(
+        "NASA launches a new developer-support program",
+        "The technology program provides software resources for researchers.",
+        source_category="Astronomy & Space",
+    ) == "Technology"
+    assert infer_primary_category(
+        "OpenAI reports quarterly revenue",
+        "The company reported financial results and executive changes.",
+        source_category="AI",
+    ) is None
+
+
+def test_specific_scientific_and_robotics_subjects_are_classified():
+    assert infer_primary_category(
+        "Robot manipulation research improves warehouse automation",
+        "Researchers trained a robotic arm for precise object handling.",
+    ) == "Automation & Robotics"
+    assert infer_primary_category(
+        "Astronomers confirm a new exoplanet",
+        "The space telescope measured the planet's orbit.",
+    ) == "Astronomy & Space"
+    assert infer_primary_category(
+        "A community event mentions AI art",
+        "The event describes a local creative gathering without technical details.",
+    ) is None

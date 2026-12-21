@@ -707,7 +707,7 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
     assert database.saved["daily_digest_status"] == "eligible"
 
 
-def test_undated_recently_collected_article_is_processed_without_inventing_published_at(
+def test_undated_recently_collected_article_is_excluded_without_inventing_published_at(
     monkeypatch,
 ):
     class Database:
@@ -756,7 +756,7 @@ def test_undated_recently_collected_article_is_processed_without_inventing_publi
     }
     database = Database()
 
-    assert main.process_article(article, database, Gemini()) is True
-    assert database.saved["freshness_status"] == "fresh"
-    assert database.saved["notification_decision"] == "DIGEST"
+    assert main.process_article(article, database, Gemini()) is False
+    assert database.saved["freshness_status"] == "undated"
+    assert database.saved["analysis_status"] == "excluded"
     assert database.saved.get("published_at") is None

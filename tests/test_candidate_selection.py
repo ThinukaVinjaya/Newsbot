@@ -1,7 +1,9 @@
+from datetime import timedelta
 from types import SimpleNamespace
 
 import main
 from main import _merge_candidates, _select_diverse_candidates
+from utils.date_utils import utc_now
 
 
 def test_candidate_selection_round_robins_categories_and_publishers():
@@ -140,7 +142,14 @@ def test_collect_news_ignores_malformed_article_urls(monkeypatch):
 
         def enqueue_articles(self, articles):
             assert articles == []
-            return {"enqueued": 0, "duplicates": 0, "rejected": 0}
+            return {
+                "enqueued": 0,
+                "inserted": 0,
+                "existing": 0,
+                "updated": 0,
+                "duplicates": 0,
+                "rejected": 0,
+            }
 
         def record_source_health(self, _record):
             pass
@@ -172,4 +181,133 @@ def test_collect_news_ignores_malformed_article_urls(monkeypatch):
 
     selected, health = main.collect_news(config, settings, Database())
     assert selected == []
+
+
+def test_collect_news_never_persists_skip_candidates(monkeypatch):
+    class Database:
+        def __init__(self):
+            self.state = {}
+            self.persisted = []
+
+        def sync_source_registry(self, _sources):
+            pass
+
+        def get_source_cache(self, _source_id):
+            return {}
+
+        def known_article_urls(self, _urls):
+            return set()
+
+        def enqueue_articles(self, articles):
+            self.persisted = list(articles)
+            return {
+                "enqueued": len(articles),
+                "inserted": len(articles),
+                "existing": 0,
+                "updated": 0,
+                "duplicates": 0,
+                "rejected": 0,
+            }
+
+        def record_source_health(self, _record):
+            pass
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def get_state(self, _key, default=None):
+            return default
+
+    now = utc_now()
+    valid_article = {
+        "title": "A software package improves Python development",
+        "url": "https://example.com/software-release",
+        "publisher": "Example",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 1,
+        "published_at": now - timedelta(minutes=10),
+        "description": "A new software package provides a developer tool. " * 4,
+        "content": "The package includes updates for software teams. " * 4,
+        "content_status": "partial",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+    skip_article = {
+        "title": "A local event with an unrelated announcement",
+        "url": "https://example.com/unrelated",
+        "publisher": "Example",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 1,
+        "published_at": now - timedelta(minutes=5),
+        "description": "A community celebration and event announcement.",
+        "content": "Details about local attendance and event scheduling.",
+        "content_status": "partial",
+    }
+    monkeypatch.setattr(
+        main,
+        "collect_all",
+        lambda _sources: ([valid_article, skip_article], []),
+    )
+    monkeypatch.setattr(main, "collect_releases", lambda *_args: [])
+    settings = SimpleNamespace(
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_digest_candidate_max_count=100,
+        github_token="",
+    )
+    config = {
+        "sources": [],
+        "google_news": {"enabled": False},
+        "arxiv": {"enabled": False},
+    }
+    db = Database()
+
+    selected, _health = main.collect_news(config, settings, db)
+
+    assert len(selected) == 1
+    assert selected[0]["url"] == valid_article["url"]
+    assert [item["url"] for item in db.persisted] == [valid_article["url"]]
+    assert db.state["last_collection_candidates_qualified"] == 1
+
+
+def test_digest_candidate_limit_excludes_digest_but_not_immediate_candidates():
+    now = utc_now()
+    digest_candidates = [
+        {
+            "title": f"Software package release {index}",
+            "url": f"https://example.com/package-{index}",
+            "publisher": f"Publisher {index}",
+            "category": "Technology",
+            "source_tier": 1,
+            "published_at": now - timedelta(minutes=index + 1),
+            "description": "A useful software package update for developers. " * 3,
+            "content": "The software release adds a maintained feature. " * 3,
+            "content_status": "partial",
+            "verification_status": "PRIMARY_SOURCE",
+        }
+        for index in range(2)
+    ]
+    immediate_candidate = {
+        "title": "Frontier model launch",
+        "url": "https://example.com/model-release",
+        "publisher": "Research Lab",
+        "category": "AI",
+        "source_tier": 1,
+        "published_at": now - timedelta(minutes=1),
+        "description": "A major AI model release with an independent evaluation. " * 4,
+        "content": "The new model reports a substantial research result. " * 4,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "importance": "HIGH",
+    }
+
+    qualified, counts, _by_category = main._priority_first_candidates(
+        [*digest_candidates, immediate_candidate],
+        digest_max_count=1,
+    )
+
+    assert counts["digest_limit_excluded"] == 1
+    assert len([item for item in qualified if item["notification_decision"] == "DIGEST"]) == 1
+    assert len([item for item in qualified if item["notification_decision"] == "IMMEDIATE"]) == 1
 

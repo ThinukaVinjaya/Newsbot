@@ -56,7 +56,7 @@ def category_aliases(value: object) -> list[str]:
 
 
 ASTRO_PATTERN = re.compile(
-    r"\b(nasa|esa|isro|space\s*(agency|mission)|moon|mars|lunar|orbit|"
+    r"\b(space\s*(agency|mission)|moon|mars|lunar|orbit|"
     r"spacecraft|rocket|satellite|astronomy|astronomical|exoplanet|"
     r"telescope|galaxy|black hole|planetary science|solar storm|space weather|"
     r"jwst|asteroid|space exploration)\b",
@@ -77,8 +77,7 @@ AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
     r"frontier model|foundation model|language model|large language model|"
     r"llm|ai model|ai research|ai agent|ai safety|reasoning model|"
-    r"ai agents?|model training|model release|openai|anthropic|deepmind|"
-    r"claude|gemini|gpt)\b",
+    r"neural network|model training|model release|model evaluation)\b",
     re.I,
 )
 TECHNOLOGY_PATTERN = re.compile(
@@ -99,18 +98,47 @@ def infer_primary_category(
     content: object = "",
     source_category: object = None,
 ) -> str | None:
-    """Infer a primary category from strong subject signals, not source names or a single AI mention."""
+    """Choose a category from subject evidence; source metadata cannot override content."""
     text = " ".join(str(value or "") for value in (title, description, content))
-
-    if ASTRO_PATTERN.search(text):
-        return "Astronomy & Space"
-    if ROBOTICS_PATTERN.search(text) or AUTOMATION_PATTERN.search(text):
-        return "Automation & Robotics"
     if CONSUMER_APP_PATTERN.search(text):
         return None
-    if AI_PATTERN.search(text):
-        return "AI"
-    if TECHNOLOGY_PATTERN.search(text):
-        return "Technology"
-
-    return None
+    category_patterns = {
+        "AI": AI_PATTERN,
+        "Technology": TECHNOLOGY_PATTERN,
+        "Automation & Robotics": re.compile(
+            rf"(?:{ROBOTICS_PATTERN.pattern})|(?:{AUTOMATION_PATTERN.pattern})",
+            re.I,
+        ),
+        "Astronomy & Space": ASTRO_PATTERN,
+    }
+    sections = (
+        (str(title or ""), 4),
+        (str(description or ""), 2),
+        (str(content or ""), 1),
+    )
+    scores = {
+        category: sum(
+            weight
+            for section, weight in sections
+            if pattern.search(section)
+        )
+        for category, pattern in category_patterns.items()
+    }
+    for category in (
+        "AI",
+        "Automation & Robotics",
+        "Astronomy & Space",
+    ):
+        if scores[category]:
+            scores[category] += 1
+    best_score = max(scores.values(), default=0)
+    if best_score == 0:
+        return None
+    best = [
+        category
+        for category, score in scores.items()
+        if score == best_score
+    ]
+    if len(best) != 1:
+        return None
+    return best[0]

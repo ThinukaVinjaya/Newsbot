@@ -94,7 +94,7 @@ def test_mongodb_check_cleans_up_temporary_record_after_read_failure():
             self.database = Database()
 
         def __getitem__(self, name):
-            assert name == "test_database"
+            assert name == "newsbot_integration_tests"
             return self.database
 
         def close(self):
@@ -105,7 +105,7 @@ def test_mongodb_check_cleans_up_temporary_record_after_read_failure():
         check_mongodb(
             {
                 "MONGODB_TEST_URI": "mongodb://test.invalid",
-                "MONGODB_TEST_DATABASE": "test_database",
+                "MONGODB_TEST_DATABASE": "newsbot_integration_tests",
             },
             client_factory=lambda *args, **kwargs: client,
         )
@@ -116,6 +116,14 @@ def test_mongodb_check_cleans_up_temporary_record_after_read_failure():
 def test_mongodb_check_reports_missing_existing_uri_mapping():
     with pytest.raises(IntegrationCheckError, match="MONGODB_TEST_URI"):
         check_mongodb({})
+
+
+def test_mongodb_check_rejects_non_test_database_before_connecting():
+    with pytest.raises(IntegrationCheckError, match="newsbot_integration_tests"):
+        check_mongodb({
+            "MONGODB_TEST_URI": "mongodb://test.invalid",
+            "MONGODB_TEST_DATABASE": "production",
+        })
 
 
 def test_telegram_delivery_reports_missing_chat_mapping_without_sending(monkeypatch):
@@ -149,6 +157,22 @@ def test_telegram_delivery_sends_exactly_one_configured_test_message(monkeypatch
             "TELEGRAM_TEST_DELIVERY": "send",
             "TELEGRAM_BOT_TOKEN": "unit-test-token",
             "TELEGRAM_TEST_CHAT_ID": "test-chat",
+            "TELEGRAM_CHAT_ID": "production-chat",
         }
     )
     assert sent == ["Newsbot integration test: Telegram message delivery is working."]
+
+
+def test_telegram_delivery_rejects_the_configured_production_chat(monkeypatch):
+    class Telegram:
+        def __init__(self, *_args, **_kwargs):
+            pytest.fail("No test message may be sent to the production chat")
+
+    monkeypatch.setattr("scripts.integration_checks.TelegramService", Telegram)
+    with pytest.raises(IntegrationCheckError, match="different"):
+        check_telegram_delivery({
+            "TELEGRAM_TEST_DELIVERY": "send",
+            "TELEGRAM_BOT_TOKEN": "unit-test-token",
+            "TELEGRAM_TEST_CHAT_ID": "same-chat",
+            "TELEGRAM_CHAT_ID": "same-chat",
+        })

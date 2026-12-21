@@ -37,14 +37,22 @@ def test_integration_workflow_is_manual_and_maps_existing_secrets():
     assert 'GEMINI_RETRY_BASE_DELAY_SECONDS: "1"' in workflow
     assert 'GEMINI_RETRY_MAX_DELAY_SECONDS: "3"' in workflow
     assert "TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}" in workflow
-    assert "TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}" in workflow
-    assert "TELEGRAM_TEST_DELIVERY: send" in workflow
+    assert "TELEGRAM_TEST_CHAT_ID: ${{ secrets.TELEGRAM_TEST_CHAT_ID }}" in workflow
+    assert "TELEGRAM_TEST_DELIVERY: ${{ inputs.telegram_test_delivery || 'skip' }}" in workflow
+    assert "default: skip" in workflow
+    assert "- send" in workflow
     assert "cancel-in-progress: false" in workflow
 
 
 def test_news_monitor_limits_gemini_work_per_scheduled_run():
     workflow = (WORKFLOWS / "news-monitor.yml").read_text(encoding="utf-8")
-    assert 'MAX_ARTICLES_PER_RUN: "8"' in workflow
+    assert "MAX_ARTICLES_PER_RUN: ${{ vars.MAX_ARTICLES_PER_RUN || '8' }}" in workflow
+    assert "GEMINI_MAX_CONCURRENCY:" in workflow
+    assert "GEMINI_REQUEST_TIMEOUT_MS:" in workflow
+    assert "NEWS_QUEUE_MAX_RETRIES:" in workflow
+    assert "NEWS_QUEUE_LEASE_SECONDS:" in workflow
+    assert "ARTICLE_RETENTION_DAYS:" in workflow
+    assert "DEDUP_RETENTION_DAYS:" in workflow
     assert 'cron: "7,22,37,52 * * * *"' in workflow
     assert "timeout-minutes: 12" in workflow
     assert EXECUTION_LOCK_LEASE_SECONDS > 12 * 60
@@ -64,6 +72,13 @@ def test_news_monitor_dispatch_input_and_completion_reporting():
     assert "python -m scripts.notify_latest_result" in workflow
     assert "GITHUB_TOKEN: ${{ github.token }}" in workflow
     assert "getUpdates" not in workflow
+
+
+def test_digest_workflows_keep_retention_indexes_consistent():
+    for name in ("daily-digest.yml", "weekly-digest.yml"):
+        workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert "ARTICLE_RETENTION_DAYS: ${{ vars.ARTICLE_RETENTION_DAYS || '14' }}" in workflow
+        assert "DEDUP_RETENTION_DAYS: ${{ vars.DEDUP_RETENTION_DAYS || '90' }}" in workflow
 
 
 def test_mongodb_cleanup_workflow_is_daily_and_manual():

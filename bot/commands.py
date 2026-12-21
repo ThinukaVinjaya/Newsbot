@@ -18,13 +18,10 @@ class TelegramCommands:
             return self.delivery_for(command)[0]
         if command in {"/start", "/help"}:
             return (
-                "NEWSBOT — PERSONAL NEWS ASSISTANT\n\n"
-                "/latest — Check for the latest available news.\n"
-                "/daily — View the latest daily briefing.\n"
-                "/weekly — View the latest weekly report.\n"
-                "/sources — Review source coverage and health.\n"
-                "/status — Check monitoring and delivery status.\n"
-                "/help — Show this command guide."
+                "NEXORA AI — SEE BEYOND. KNOW MORE. STAY AHEAD.\n\n"
+                "Inbound Telegram commands are not enabled in the current "
+                "GitHub Actions deployment. Monitoring and digest delivery "
+                "run on their scheduled workflows."
             )
         if command == "/status":
             last_run = self.db.get_state("last_execution_completed")

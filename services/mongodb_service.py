@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from services.category_service import (
 )
 from services.deduplication_service import content_hash, url_fingerprint
 from services.importance_service import score_importance
-from utils.date_utils import normalize_datetime, parse_date, utc_now
+from utils.date_utils import freshness_reference, normalize_datetime, parse_date, utc_now
 from utils.url_utils import article_id, normalize_url
 
 LOG = logging.getLogger(__name__)
@@ -42,7 +43,7 @@ class MongoDBService:
         uri: str,
         database: str,
         client=None,
-        article_retention_days: int = 7,
+        article_retention_days: int = 14,
         dedup_retention_days: int = 90,
     ):
         if not uri and client is None:
@@ -210,6 +211,26 @@ class MongoDBService:
                 )
         return removed_ttl
 
+    def _remove_digest_ttl_indexes(self) -> bool:
+        index_information = getattr(self.digests, "index_information", None)
+        indexes = index_information() if index_information else {}
+        removed_ttl = False
+        for name, details in list(indexes.items()):
+            partial_filter = details.get("partialFilterExpression") or {}
+            if (
+                details.get("expireAfterSeconds") is not None
+                and details.get("key") == [("created_at", ASCENDING)]
+                and partial_filter.get("digest_type") in {"daily", "weekly"}
+            ):
+                self.digests.drop_index(name)
+                removed_ttl = True
+                LOG.warning(
+                    "Removed digest TTL index name=%s; user-visible digest "
+                    "history is retained by default",
+                    name,
+                )
+        return removed_ttl
+
     def _remove_queue_age_ttl_index(self) -> bool:
         index_information = getattr(
             self.article_queue,
@@ -307,6 +328,7 @@ class MongoDBService:
         if queue_ttl_removed:
             self._backfill_queue_fingerprints()
         self._remove_notification_ttl_index()
+        self._remove_digest_ttl_indexes()
 
         index_information = getattr(
             self.articles,
@@ -429,23 +451,7 @@ class MongoDBService:
             unique=True,
         )
 
-        self.digests.create_index(
-            [("created_at", ASCENDING)],
-            expireAfterSeconds=90 * 86400,
-            partialFilterExpression={
-                "digest_type": "weekly",
-            },
-            name="weekly_digest_ttl",
-        )
-
-        self.digests.create_index(
-            [("created_at", ASCENDING)],
-            expireAfterSeconds=30 * 86400,
-            partialFilterExpression={
-                "digest_type": "daily",
-            },
-            name="daily_digest_ttl",
-        )
+        self.digests.create_index([("created_at", ASCENDING)])
 
         self.sources.create_index(
             [("source_id", ASCENDING)],
@@ -659,11 +665,33 @@ class MongoDBService:
         enqueued = existing = updated = duplicates = rejected = 0
         now = utc_now()
         queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
+        max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
+        active_statuses = ["PENDING", "PROCESSING", "RETRY", "RETRY_PENDING"]
+        count_documents = getattr(self.article_queue, "count_documents", None)
+        active_queue_count = (
+            count_documents({"processing_status": {"$in": active_statuses}})
+            if count_documents
+            else 0
+        )
+        find_existing = getattr(self.article_queue, "find_one", None)
         for article in articles:
             url = article.get("original_url") or article.get("url")
             try:
                 normalized = normalize_url(str(url or ""))
             except ValueError:
+                rejected += 1
+                continue
+            freshness_timestamp, freshness_reference_type = freshness_reference(
+                article
+            )
+            if freshness_timestamp is None:
+                rejected += 1
+                continue
+            age_seconds = (now - freshness_timestamp).total_seconds()
+            if (
+                age_seconds > max_article_age_hours * 3600
+                or age_seconds < -6 * 3600
+            ):
                 rejected += 1
                 continue
             category = normalize_category(article.get("category")) or str(
@@ -678,32 +706,17 @@ class MongoDBService:
             collected_at = normalize_datetime(article.get("collected_at")) or now
             first_seen_at = (
                 normalize_datetime(article.get("first_seen_at"))
+                or normalize_datetime(article.get("discovered_at"))
                 or collected_at
-            )
-            created_at = normalize_datetime(article.get("created_at"))
-            freshness_timestamp = (
-                published_at
-                or updated_at
-                or first_seen_at
-                or collected_at
-                or created_at
-            )
-            freshness_reference_type = (
-                "publication"
-                if published_at
-                else "source_update"
-                if updated_at
-                else "first_seen"
-                if first_seen_at
-                else "collection"
-                if collected_at
-                else "undated"
             )
             document = {
                 **article,
                 "category": category,
                 "published_at": published_at,
                 "updated_at": updated_at,
+                "source_updated_at": normalize_datetime(
+                    article.get("source_updated_at")
+                ),
                 "collected_at": collected_at,
                 "first_seen_at": first_seen_at,
                 "freshness_timestamp": freshness_timestamp,
@@ -723,6 +736,103 @@ class MongoDBService:
                 "next_retry_at": now,
             }
             document.pop("_id", None)
+            existing_document = (
+                find_existing({"normalized_url": normalized})
+                if find_existing
+                else None
+            )
+            if existing_document:
+                previous_status = str(
+                    existing_document.get("processing_status") or ""
+                ).upper()
+                old_timestamp, _ = freshness_reference(existing_document)
+                old_title = " ".join(
+                    str(existing_document.get("title") or "").split()
+                )
+                new_title = " ".join(str(article.get("title") or "").split())
+                old_hash = existing_document.get("content_hash")
+                new_hash = document["content_hash"]
+                version_changed = (
+                    bool(new_hash and old_hash and new_hash != old_hash)
+                    or bool(old_title and new_title and old_title != new_title)
+                )
+                newer_source_version = (
+                    old_timestamp is None
+                    or freshness_timestamp > old_timestamp
+                )
+                may_refresh = (
+                    previous_status in {"PROCESSED", "FAILED", "STALE"}
+                    and version_changed
+                    and newer_source_version
+                )
+                sent_notification = self.notifications.find_one(
+                    {
+                        "article_id": document["article_id"],
+                        "delivery_status": {"$in": ["SENT", "sent"]},
+                    }
+                )
+                if may_refresh and sent_notification is None:
+                    old_version = {
+                        "title": existing_document.get("title"),
+                        "content_hash": existing_document.get("content_hash"),
+                        "published_at": existing_document.get("published_at"),
+                        "source_updated_at": existing_document.get(
+                            "source_updated_at"
+                        ),
+                        "recorded_at": now,
+                    }
+                    document["first_seen_at"] = (
+                        existing_document.get("first_seen_at")
+                        or existing_document.get("queued_at")
+                        or first_seen_at
+                    )
+                    document["version"] = int(
+                        existing_document.get("version", 1)
+                    ) + 1
+                    result = self.article_queue.update_one(
+                        {
+                            "normalized_url": normalized,
+                            "content_hash": old_hash,
+                            "processing_status": existing_document.get(
+                                "processing_status"
+                            ),
+                        },
+                        {
+                            "$set": document,
+                            "$push": {
+                                "version_history": {
+                                    "$each": [old_version],
+                                    "$slice": -10,
+                                }
+                            },
+                            "$unset": {
+                                "processed_at": "",
+                                "failed_at": "",
+                                "processing_lease_until": "",
+                                "last_error": "",
+                                "next_retry_at": "",
+                                "gemini_analysis_cache": "",
+                                "gemini_analysis_content_hash": "",
+                            },
+                        },
+                    )
+                    if getattr(result, "matched_count", 0):
+                        updated += 1
+                        self.record_article_fingerprint(
+                            document,
+                            refresh_expiry=False,
+                        )
+                        continue
+                existing += 1
+                duplicates += 1
+                self.record_article_fingerprint(
+                    existing_document,
+                    refresh_expiry=False,
+                )
+                continue
+            if active_queue_count >= queue_max_size:
+                rejected += 1
+                continue
             try:
                 result = self.article_queue.update_one(
                     {"normalized_url": normalized},
@@ -759,6 +869,7 @@ class MongoDBService:
             )
             if result.upserted_id is not None:
                 enqueued += 1
+                active_queue_count += 1
             else:
                 existing += 1
                 duplicates += 1
@@ -787,19 +898,65 @@ class MongoDBService:
             raise ValueError("Queue lease and retry limit must be positive")
         now = now or utc_now()
         stale_cutoff = now - timedelta(hours=max_article_age_hours)
+        future_cutoff = now + timedelta(hours=6)
+        trusted_freshness = {
+            "$or": [
+                {
+                    "$and": [
+                        {
+                            "freshness_reference_type": {
+                                "$in": ["publication", "source_update"]
+                            }
+                        },
+                        {
+                            "freshness_timestamp": {
+                                "$type": "date",
+                                "$gte": stale_cutoff,
+                                "$lte": future_cutoff,
+                            }
+                        },
+                    ]
+                },
+                {
+                    "published_at": {
+                        "$type": "date",
+                        "$gte": stale_cutoff,
+                        "$lte": future_cutoff,
+                    }
+                },
+                {
+                    "source_updated_at": {
+                        "$type": "date",
+                        "$gte": stale_cutoff,
+                        "$lte": future_cutoff,
+                    }
+                },
+                {
+                    "updated_at": {
+                        "$type": "date",
+                        "$gte": stale_cutoff,
+                        "$lte": future_cutoff,
+                    }
+                },
+            ]
+        }
+        pending_retry_states = ["PENDING", "RETRY", "RETRY_PENDING"]
         self.article_queue.update_many(
             {
-                "processing_status": {"$in": ["PENDING", "RETRY", "RETRY_PENDING"]},
                 "$and": [
-                    {"freshness_timestamp": {"$type": "date", "$lt": stale_cutoff}},
-                ],
+                    {
+                        "processing_status": {
+                            "$in": pending_retry_states
+                        }
+                    },
+                    {"$nor": [trusted_freshness]},
+                ]
             },
             {
                 "$set": {
-                    "processing_status": "PROCESSED",
-                    "processed_at": now,
-                    "processing_result": "stale",
-                    "last_error": None,
+                    "processing_status": "STALE",
+                    "stale_at": now,
+                    "processing_result": "stale_or_undated",
                 },
                 "$unset": {"processing_lease_until": "", "next_retry_at": ""},
             },
@@ -827,43 +984,71 @@ class MongoDBService:
                 "$unset": {"processing_lease_until": ""},
             },
         )
+        self.article_queue.update_many(
+            {
+                "$and": [
+                    {"processing_status": "PROCESSING"},
+                    expired_or_missing_lease,
+                    {
+                        "$or": [
+                            {"processing_attempts": {"$exists": False}},
+                            {"processing_attempts": {"$lt": max_attempts}},
+                        ]
+                    },
+                    {"$nor": [trusted_freshness]},
+                ]
+            },
+            {
+                "$set": {
+                    "processing_status": "STALE",
+                    "stale_at": now,
+                    "processing_result": "stale_or_undated",
+                },
+                "$unset": {"processing_lease_until": "", "next_retry_at": ""},
+            },
+        )
 
         claimed = []
         eligible = {
-            "$or": [
+            "$and": [
+                trusted_freshness,
                 {
-                    "$and": [
+                    "$or": [
                         {
-                            "processing_status": {
-                                "$in": ["PENDING", "RETRY", "RETRY_PENDING"]
-                            }
-                        },
-                        {
-                            "$or": [
-                                {"next_retry_at": {"$lte": now}},
-                                {"next_retry_at": {"$exists": False}},
-                                {"next_retry_at": None},
+                            "$and": [
+                                {
+                                    "processing_status": {
+                                        "$in": pending_retry_states
+                                    }
+                                },
+                                {
+                                    "$or": [
+                                        {"next_retry_at": {"$lte": now}},
+                                        {"next_retry_at": {"$exists": False}},
+                                        {"next_retry_at": None},
+                                    ]
+                                },
+                                {
+                                    "$or": [
+                                        {"processing_attempts": {"$lt": max_attempts}},
+                                        {"processing_attempts": {"$exists": False}},
+                                    ]
+                                },
                             ]
                         },
                         {
-                            "$or": [
-                                {"processing_attempts": {"$lt": max_attempts}},
-                                {"processing_attempts": {"$exists": False}},
+                            "$and": [
+                                {"processing_status": "PROCESSING"},
+                                expired_or_missing_lease,
+                                {
+                                    "$or": [
+                                        {"processing_attempts": {"$exists": False}},
+                                        {"processing_attempts": {"$lt": max_attempts}},
+                                    ]
+                                },
                             ]
                         },
                     ]
-                },
-                {
-                    "$and": [
-                        {"processing_status": "PROCESSING"},
-                        expired_or_missing_lease,
-                        {
-                            "$or": [
-                                {"processing_attempts": {"$exists": False}},
-                                {"processing_attempts": {"$lt": max_attempts}},
-                            ]
-                        },
-                    ],
                 },
             ]
         }
@@ -994,7 +1179,21 @@ class MongoDBService:
         if attempts < 1 or max_attempts < 1:
             raise ValueError("Queue attempts and retry limit must be positive")
         now = now or utc_now()
-        if succeeded:
+        if succeeded and result in {
+            "stale",
+            "stale_or_undated",
+            "undated",
+            "invalid_date",
+            "future_dated",
+        }:
+            status = "STALE"
+            fields = {
+                "processing_status": status,
+                "stale_at": now,
+                "processing_result": result,
+                "last_error": None,
+            }
+        elif succeeded:
             status = "PROCESSED"
             fields = {
                 "processing_status": status,
@@ -1006,7 +1205,14 @@ class MongoDBService:
             status = "RETRY"
             delay = min(
                 retry_max_seconds,
-                retry_base_seconds * (2 ** (attempts - 1)),
+                max(
+                    1,
+                    int(
+                        retry_base_seconds
+                        * (2 ** (attempts - 1))
+                        * random.uniform(0.8, 1.2)
+                    ),
+                ),
             )
             fields = {
                 "processing_status": status,
@@ -1067,7 +1273,13 @@ class MongoDBService:
             status.lower(): self.article_queue.count_documents(
                 {"processing_status": status}
             )
-            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED")
+            for status in (
+                "PENDING",
+                "PROCESSING",
+                "PROCESSED",
+                "FAILED",
+                "STALE",
+            )
         }
         metrics["retry"] = self.article_queue.count_documents(
             {"processing_status": {"$in": ["RETRY", "RETRY_PENDING"]}}
@@ -1098,6 +1310,7 @@ class MongoDBService:
                         "PROCESSING",
                         "PROCESSED",
                         "FAILED",
+                        "STALE",
                     )
                 },
                 "retry": self.article_queue.count_documents(
@@ -1121,7 +1334,13 @@ class MongoDBService:
                     "processing_status": status,
                 }
             )
-            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED")
+            for status in (
+                "PENDING",
+                "PROCESSING",
+                "PROCESSED",
+                "FAILED",
+                "STALE",
+            )
         }
         result["Uncategorized"]["retry"] = self.article_queue.count_documents(
             {
@@ -1684,6 +1903,7 @@ class MongoDBService:
         period_start: datetime,
         period_end: datetime,
         limit: int = 100,
+        digest_type: str | None = None,
     ) -> list[dict]:
         period_start = normalize_datetime(period_start)
         period_end = normalize_datetime(period_end)
@@ -1696,16 +1916,35 @@ class MongoDBService:
             "notification_decision": "DIGEST",
             "$or": [
                 {"published_at": {"$gte": period_start, "$lt": period_end}},
-                {"freshness_reference_at": {"$gte": period_start, "$lt": period_end}},
-                {"collected_at": {"$gte": period_start, "$lt": period_end}},
-                {"created_at": {"$gte": period_start, "$lt": period_end}},
-                {"processed_at": {"$gte": period_start, "$lt": period_end}},
+                {"source_updated_at": {"$gte": period_start, "$lt": period_end}},
+                {"updated_at": {"$gte": period_start, "$lt": period_end}},
+                {
+                    "$and": [
+                        {
+                            "freshness_reference_type": {
+                                "$in": ["publication", "source_update"]
+                            }
+                        },
+                        {
+                            "freshness_reference_at": {
+                                "$gte": period_start,
+                                "$lt": period_end,
+                            }
+                        },
+                    ]
+                },
             ],
         }
+        if digest_type is not None:
+            if digest_type not in {"daily", "weekly"}:
+                raise ValueError("digest_type must be 'daily' or 'weekly'")
+            query[f"{digest_type}_digest_status"] = {
+                "$nin": ["sent", "SENT"]
+            }
 
         return list(
             self.articles.find(query)
-            .sort("published_at", DESCENDING)
+            .sort("freshness_reference_at", DESCENDING)
             .limit(limit)
         )
 

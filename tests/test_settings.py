@@ -89,6 +89,17 @@ def test_settings_default_monitoring_batch_is_bounded(monkeypatch):
     assert Settings.from_env().max_articles_per_run == 8
 
 
+def test_queue_processing_limits_are_configurable(monkeypatch):
+    set_required_environment(monkeypatch)
+    monkeypatch.setenv("NEWS_QUEUE_MAX_RETRIES", "7")
+    monkeypatch.setenv("NEWS_QUEUE_LEASE_SECONDS", "600")
+
+    settings = Settings.from_env()
+
+    assert settings.news_queue_max_retries == 7
+    assert settings.news_queue_lease_seconds == 600
+
+
 def test_monitor_lock_retry_settings_have_safe_defaults_and_validate(monkeypatch):
     set_required_environment(monkeypatch)
     monkeypatch.delenv("MONITOR_LOCK_MAX_WAIT_SECONDS", raising=False)
@@ -139,10 +150,10 @@ def test_cleanup_settings_need_only_mongodb_credentials(monkeypatch):
         require_telegram=False,
     )
 
-    assert settings.article_retention_days == 7
+    assert settings.article_retention_days == 14
     assert settings.dedup_retention_days == 90
-    assert settings.resolved_incident_retention_days == 90
-    assert settings.security_alert_retention_days == 90
+    assert settings.resolved_incident_retention_days == 0
+    assert settings.security_alert_retention_days == 0
     assert settings.source_health_retention_days == 30
     assert settings.system_log_retention_days == 30
     assert settings.mongodb_storage_limit_mb == 500

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from main import freshness_status, process_article
+from utils.date_utils import freshness_reference
 
 
 def test_freshness_policy_handles_recent_stale_undated_and_future_articles():
@@ -31,14 +32,14 @@ def test_freshness_policy_parses_iso_date_strings():
     ) == "fresh"
 
 
-def test_freshness_uses_first_seen_for_undated_articles_without_fabricating_publication():
+def test_freshness_does_not_use_first_seen_as_publication_evidence():
     now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc)
     article = {
         "published_at": None,
         "first_seen_at": "2026-12-10T11:00:00+05:30",
     }
 
-    assert freshness_status(article, 48, now) == "fresh"
+    assert freshness_status(article, 48, now) == "undated"
     assert article["published_at"] is None
 
 
@@ -50,12 +51,27 @@ def test_recent_publication_with_non_utc_offset_is_not_marked_stale():
     ) == "fresh"
 
 
-def test_freshness_keeps_unknown_date_distinct_from_stale():
+def test_freshness_distinguishes_invalid_date_from_missing_date():
     assert freshness_status(
         {"published_at": "not a date"},
         48,
         datetime(2026, 12, 10, 12, tzinfo=timezone.utc),
+    ) == "invalid_date"
+    assert freshness_status(
+        {},
+        48,
+        datetime(2026, 12, 10, 12, tzinfo=timezone.utc),
     ) == "undated"
+
+
+def test_freshness_reference_never_falls_back_to_collection_timestamps():
+    reference, reference_type = freshness_reference({
+        "first_seen_at": "2026-12-10T11:00:00Z",
+        "collected_at": "2026-12-10T11:00:00Z",
+        "created_at": "2026-12-10T11:00:00Z",
+    })
+    assert reference is None
+    assert reference_type is None
 
 
 def test_stale_article_is_persisted_without_calling_gemini_or_becoming_pending():
@@ -118,7 +134,7 @@ def test_article_with_no_trustworthy_timestamp_uses_conservative_unknown_policy(
     }
 
     assert process_article(article, database, Gemini(), 48) is False
-    assert database.saved["freshness_status"] == "undated"
-    assert database.saved["notification_status"] == "unknown_date"
+    assert database.saved["freshness_status"] == "invalid_date"
+    assert database.saved["notification_status"] == "invalid_date"
     assert database.saved["notification_decision"] == "SKIP"
     assert database.saved["published_at"] is None

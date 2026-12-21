@@ -41,14 +41,11 @@ def normalize_datetime(value: object) -> datetime | None:
 
 
 def freshness_reference(article: dict) -> tuple[datetime | None, str | None]:
-    """Choose an original timestamp without inventing a publication date."""
+    """Choose a publication or source-update timestamp, never a discovery time."""
     candidates = (
         ("published_at", "publication"),
-        ("updated_at", "source_update"),
         ("source_updated_at", "source_update"),
-        ("first_seen_at", "first_seen"),
-        ("collected_at", "collection"),
-        ("created_at", "collection"),
+        ("updated_at", "source_update"),
     )
     for field, reference_type in candidates:
         parsed = normalize_datetime(article.get(field))

@@ -53,6 +53,7 @@ def collect_releases(token: str = "", repositories: tuple[str, ...] = REPOSITORI
                         "description": release.get("body", "")[:4000],
                         "content": release.get("body", "")[:12000],
                         "published_at": parse_date(release.get("published_at")),
+                        "source_updated_at": parse_date(release.get("updated_at")),
                         "content_status": "partial",
                     }
                 )
