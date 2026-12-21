@@ -49,6 +49,13 @@ def test_validate_analysis_rejects_missing_or_invalid_fields():
         validate_analysis(data)
 
 
+def test_validate_analysis_allows_empty_optional_detailed_explanation():
+    data = valid_analysis()
+    data["detailed_explanation_si"] = ""
+    validated = validate_analysis(data)
+    assert validated["detailed_explanation_si"] == ""
+
+
 def test_gemini_service_uses_structured_output_without_real_credentials():
     class Models:
         def generate_content(self, **kwargs):

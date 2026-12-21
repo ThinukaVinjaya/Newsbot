@@ -33,6 +33,7 @@ from reports.weekly_digest_formatter import format_weekly_digest
 from services.category_service import (
     CANONICAL_GENERAL_CATEGORIES,
     CANONICAL_CATEGORIES,
+    infer_primary_category,
     normalize_category,
 )
 from services.deduplication_service import (
@@ -653,8 +654,15 @@ def _priority_first_candidates(
             eligibility,
             max_age_hours,
         )
-        category = _metric_category(article.get("category"))
+        inferred_category = infer_primary_category(
+            eligibility.get("title"),
+            eligibility.get("description"),
+            eligibility.get("content"),
+            eligibility.get("category"),
+        )
+        category = inferred_category or "unknown"
         eligibility["category"] = category
+        article["category"] = category
         decision = classify_notification(eligibility)
         priority = str(decision.get("priority") or "P3").upper()
         if decision["decision"] == "SKIP":
@@ -1363,6 +1371,16 @@ def process_article(
 
     original_title = article.get("title", "")
     original_category = article.get("category", "")
+    inferred_category = infer_primary_category(
+        original_title,
+        article.get("description"),
+        article.get("content"),
+        original_category,
+    )
+    if inferred_category:
+        article["category"] = inferred_category
+    else:
+        article["category"] = "unknown"
 
     try:
 
@@ -1405,7 +1423,7 @@ def process_article(
     article.update(ranking)
 
     article["title"] = original_title
-    article["category"] = original_category
+    article["category"] = inferred_category or "unknown"
 
     article["verification_status"] = status
     article["importance"] = ranking["importance"]
@@ -2387,11 +2405,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "disabled",
             }
             if general_result.get("status") == "partial_failure":
-                general_error = RuntimeError(
-                    str(
-                        general_result.get("failure_reason")
-                        or "general_pipeline_partial_failure"
-                    )
+                LOG.warning(
+                    "[GENERAL] Pipeline completed with partial source failures: %s",
+                    general_result.get("failure_reason")
+                    or "general_pipeline_partial_failure",
                 )
             elif not general_pipeline_completed:
                 general_error = RuntimeError(
@@ -2755,7 +2772,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "pipeline_terminal_state": (
                 "FAILED"
                 if general_error is not None or security_error is not None
-                else "SUCCEEDED"
+                else (
+                    "PARTIAL_FAILURE"
+                    if (
+                        general_result.get("status") == "partial_failure"
+                        or security_result.get("status") == "partial_failure"
+                    )
+                    else "SUCCEEDED"
+                )
             ),
             "security_pipeline_started_at": security_metrics.get(
                 "pipeline_started_at"
@@ -3032,9 +3056,16 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "failed"
                 if general_error is not None or security_error is not None
                 else (
-                    "no_new_articles"
-                    if not new_candidates and not queue_items
-                    else "succeeded"
+                    "partial_failure"
+                    if (
+                        general_result.get("status") == "partial_failure"
+                        or security_result.get("status") == "partial_failure"
+                    )
+                    else (
+                        "no_new_articles"
+                        if not new_candidates and not queue_items
+                        else "succeeded"
+                    )
                 )
             ),
             "candidate_count": max(len(collected), len(new_candidates)),
@@ -3578,7 +3609,12 @@ def main() -> None:
         output_path = os.getenv("GITHUB_OUTPUT")
         if output_path and result:
             status = result.get("status", "failed")
-            if status not in {"succeeded", "no_new_articles", "skipped"}:
+            if status not in {
+                "succeeded",
+                "no_new_articles",
+                "partial_failure",
+                "skipped",
+            }:
                 status = "failed"
             with open(output_path, "a", encoding="utf-8") as output:
                 output.write(f"status={status}\n")

@@ -8,7 +8,7 @@ def test_source_registry_uses_only_the_four_supported_categories():
     config = load_source_config()
     categories = {
         "Technology",
-        "Artificial Intelligence",
+        "AI",
         "Automation & Robotics",
         "Astronomy & Space",
     }

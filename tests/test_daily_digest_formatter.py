@@ -68,7 +68,7 @@ def test_daily_digest_has_required_sections_and_real_category_counts():
     assert "Total new articles: 4" in text
     assert text.count("The development in AI story may affect its field.") == 1
     for category in (
-        "Artificial Intelligence: 1",
+        "AI: 1",
         "Technology: 1",
         "Automation & Robotics: 1",
         "Astronomy & Space: 1",
@@ -150,7 +150,7 @@ def test_empty_daily_digest_uses_clean_no_articles_message():
     digest = format_articles([])
     assert "No new relevant articles were found" in digest.text
     assert "Reporting period:" in digest.text
-    assert "Artificial Intelligence: 0" in digest.text
+    assert "AI: 0" in digest.text
     assert "No important security developments" in digest.text
     assert len(digest.messages) == 1
 

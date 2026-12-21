@@ -20,7 +20,7 @@ sources:
     language: en
     description: Official ESA news; the configured RSS endpoint returned HTTP 404 during validation. Re-enable only after confirming a replacement feed.
   - name: Google DeepMind
-    category: Artificial Intelligence
+    category: AI
     source_url: https://deepmind.google/blog/rss.xml
     source_type: rss
     source_tier: 1
@@ -30,7 +30,7 @@ sources:
     language: en
     description: Official Google DeepMind blog. Endpoint verified 2026-12-10.
   - name: OpenAI News
-    category: Artificial Intelligence
+    category: AI
     source_url: https://openai.com/news/rss.xml
     source_type: rss
     source_tier: 1
@@ -40,7 +40,7 @@ sources:
     language: en
     description: Official OpenAI product, research, and company news. Endpoint verified 2026-12-10.
   - name: Hugging Face Blog
-    category: Artificial Intelligence
+    category: AI
     source_url: https://huggingface.co/blog/feed.xml
     source_type: rss
     source_tier: 1

@@ -10,7 +10,7 @@ from utils.text_utils import clean_text
 from utils.url_utils import normalize_url
 
 SEARCH_TERMS = {
-    "Artificial Intelligence": [
+    "AI": [
         "new AI models OR AI research OR machine learning OR deep learning",
         "large language models OR AI agents OR generative AI OR multimodal AI",
     ],

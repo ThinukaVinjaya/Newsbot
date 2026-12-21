@@ -32,7 +32,7 @@ def parse_arxiv(xml_text: str, category: str | None = None) -> list[dict]:
         elif "cs.RO" in categories:
             mapped_category = "Automation"
         else:
-            mapped_category = "Artificial Intelligence"
+            mapped_category = "AI"
         papers.append(
             {
                 "title": title,

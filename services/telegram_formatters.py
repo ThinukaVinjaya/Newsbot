@@ -37,7 +37,7 @@ def format_breaking_news(article: dict) -> list[str]:
         4,
     )
     category_emojis = {
-        "Artificial Intelligence": "🤖",
+        "AI": "🤖",
         "Technology": "💻",
         "Automation": "🏭",
         "Automation & Robotics": "🏭",

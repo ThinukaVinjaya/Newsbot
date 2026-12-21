@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import re
 
-from services.category_service import normalize_category
+from services.category_service import infer_primary_category, normalize_category
 
 CATEGORY_RELEVANCE_PATTERNS = {
-    "Artificial Intelligence": re.compile(
+    "AI": re.compile(
         r"\b(ai|artificial intelligence|machine learning|deep learning|"
         r"neural network|language model|llm|foundation model|openai|"
         r"deepmind|gemini|claude|gpt|hugging face)\b",
@@ -37,7 +37,7 @@ CATEGORY_RELEVANCE_PATTERNS = {
 }
 
 CATEGORY_MAJOR_PATTERNS = {
-    "Artificial Intelligence": re.compile(
+    "AI": re.compile(
         r"\b(frontier model|foundation model|reasoning breakthrough|"
         r"state[- ]of[- ]the[- ]art|major model release|"
         r"safety evaluation|ai safety|"

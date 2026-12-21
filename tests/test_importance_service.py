@@ -115,7 +115,7 @@ def test_relevant_metadata_only_story_remains_digest_eligible():
 
     assert decision["decision"] == "DIGEST"
     assert decision["priority"] == "P3"
-    assert decision["primary_category"] == "Artificial Intelligence"
+    assert decision["primary_category"] == "AI"
     assert decision["evidence_confidence"] == "LOW"
 
 

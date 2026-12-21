@@ -15,7 +15,7 @@ def test_candidate_selection_round_robins_categories_and_publishers():
     ]
     selected = _select_diverse_candidates(candidates, 4)
     assert {item["category"] for item in selected} == {
-        "Artificial Intelligence",
+        "AI",
         "Astronomy & Space",
         "Automation & Robotics",
         "Technology",
@@ -60,7 +60,7 @@ def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap()
     candidates = [
         {
             "title": f"AI story {index}",
-            "category": "Artificial Intelligence",
+            "category": "AI",
             "publisher": "A",
             "source_tier": 1,
         }
@@ -75,7 +75,7 @@ def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap()
     ]
     selected = _select_diverse_candidates(candidates, 5)
     ai_count = sum(
-        item["category"] == "Artificial Intelligence"
+        item["category"] == "AI"
         for item in selected
     )
     assert ai_count == 4

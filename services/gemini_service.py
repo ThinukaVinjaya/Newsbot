@@ -7,6 +7,7 @@ import math
 import random
 import re
 import time
+import threading
 from typing import Any
 
 import httpx
@@ -29,16 +30,10 @@ REQUIRED_FIELDS = {
     "importance",
     "english_summary",
     "sinhala_summary",
-    "detailed_explanation_en",
-    "detailed_explanation_si",
     "why_it_matters_en",
     "why_it_matters_si",
     "key_details",
-    "technical_terms",
-    "limitations_en",
-    "limitations_si",
     "verification_status",
-    "claims",
 }
 
 VALID_IMPORTANCE = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
@@ -111,6 +106,14 @@ def validate_analysis(data: Any) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Gemini response must be a JSON object")
 
+    data = dict(data)
+    data.setdefault("detailed_explanation_en", "")
+    data.setdefault("detailed_explanation_si", "")
+    data.setdefault("technical_terms", [])
+    data.setdefault("limitations_en", "")
+    data.setdefault("limitations_si", "")
+    data.setdefault("claims", [])
+
     missing = REQUIRED_FIELDS - data.keys()
     if missing:
         raise ValueError(
@@ -128,14 +131,18 @@ def validate_analysis(data: Any) -> dict:
 
     for field in (
         "sinhala_summary",
-        "detailed_explanation_si",
         "why_it_matters_si",
-        "limitations_si",
     ):
         if not SINHALA_SCRIPT.search(data[field]):
             raise ValueError(
                 f"Gemini field {field} must contain Sinhala script"
             )
+    if data["detailed_explanation_si"] and not SINHALA_SCRIPT.search(
+        data["detailed_explanation_si"]
+    ):
+        raise ValueError(
+            "Gemini field detailed_explanation_si must contain Sinhala script"
+        )
 
     if data["importance"] not in VALID_IMPORTANCE:
         raise ValueError("Invalid importance value")
@@ -204,6 +211,7 @@ class GeminiService:
         client=None,
         request_timeout_ms: int = 20_000,
         circuit_breaker=None,
+        max_concurrency: int = 3,
     ):
         if not api_key and client is None:
             raise ValueError("Gemini API key is required")
@@ -249,6 +257,9 @@ class GeminiService:
         self.retry_max_delay_seconds = retry_max_delay_seconds
         self.request_timeout_ms = request_timeout_ms
         self.circuit_breaker = circuit_breaker
+        if not 1 <= max_concurrency <= 10:
+            raise ValueError("Gemini concurrency limit must be between 1 and 10")
+        self._request_semaphore = threading.BoundedSemaphore(max_concurrency)
 
     @classmethod
     def _status_code(cls, error: Exception) -> int | None:
@@ -330,6 +341,21 @@ class GeminiService:
 
         return "Gemini API request failed"
 
+    @classmethod
+    def _retry_after_seconds(cls, error: Exception) -> float | None:
+        for source in (
+            getattr(error, "headers", None),
+            getattr(error, "response", None),
+        ):
+            headers = getattr(source, "headers", None) if source is not None else source
+            if isinstance(headers, dict):
+                value = headers.get("Retry-After") or headers.get("retry-after")
+                try:
+                    return max(0.0, float(value))
+                except (TypeError, ValueError):
+                    pass
+        return None
+
     def _request(self, operation: str, call):
         if (
             self.circuit_breaker
@@ -347,7 +373,8 @@ class GeminiService:
             )
 
             try:
-                result = call()
+                with self._request_semaphore:
+                    result = call()
 
                 print(
                     f"[Gemini] {operation}: attempt {attempt} succeeded",
@@ -389,6 +416,12 @@ class GeminiService:
                     self.retry_max_delay_seconds,
                     delay * random.uniform(0.8, 1.2),
                 )
+                retry_after = self._retry_after_seconds(exc)
+                if retry_after is not None:
+                    delay = min(
+                        self.retry_max_delay_seconds,
+                        max(delay, retry_after),
+                    )
 
                 LOG.warning(
                     "Gemini %s failed (%s); retrying attempt %d/%d "
