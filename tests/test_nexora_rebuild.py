@@ -613,3 +613,171 @@ def test_security_batch_validation_failure_isolates_bad_alert_and_delivers_valid
     assert len(tg.sent) == 1
     assert ("valid-1", True) in [(aid, kw["succeeded"]) for aid, kw in db.finished]
     assert ("invalid-1", False) in [(aid, kw["succeeded"]) for aid, kw in db.finished]
+
+
+def test_category_metrics_reconcile_when_gemini_reclassifies_article(monkeypatch):
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def is_gemini_circuit_open(self):
+            return False
+
+        def claim_queued_articles(self, *_args, **_kwargs):
+            return [
+                {
+                    "article_id": "reclass-1",
+                    "url": "https://example.com/reclass-1",
+                    "title": "New AI reasoning model",
+                    "category": "Technology",
+                    "processing_attempts": 1,
+                    "normalized_url": "https://example.com/reclass-1",
+                }
+            ]
+
+        def finish_queued_article(self, *_args, **_kwargs):
+            return "PROCESSED"
+
+        def get_pending_notification_count(self):
+            return 0
+
+    def fake_collect_news(*_args, **_kwargs):
+        return [], []
+
+    def fake_process_article(article, *_args, **_kwargs):
+        article["category"] = "AI"
+        article["notification_decision"] = "SEND_NOW"
+        article["notification_persistence_attempted"] = True
+        article["notification_persisted"] = True
+        article["notification_created"] = True
+        article["notification_id"] = "immediate:reclass-1"
+        article["article_persisted"] = True
+        article["freshness_status"] = "fresh"
+        return True
+
+    monkeypatch.setattr(main, "collect_news", fake_collect_news)
+    monkeypatch.setattr(main, "process_article", fake_process_article)
+
+    settings = SimpleNamespace(
+        gemini_api_key="k",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_max_attempts=3,
+        gemini_retry_base_delay_seconds=1.0,
+        gemini_retry_max_delay_seconds=8.0,
+        gemini_max_concurrency=2,
+        gemini_request_timeout_ms=20000,
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_queue_lease_seconds=900,
+        news_queue_max_retries=5,
+    )
+
+    result = main.run_general_news_pipeline({}, settings, FakeDB(), None, "exec-1")
+    assert result["notification_documents_created"] == 1
+    assert result["notification_documents_persisted"] == 1
+    ai_metrics = result["classification_by_category"]["AI"]
+    assert ai_metrics["SEND_NOW"] == 1
+    assert ai_metrics["notifications_created"] == 1
+    assert ai_metrics["notifications_persisted"] == 1
+    assert ai_metrics["notifications_persisted_unique"] == 1
+
+
+def test_security_audit_and_bounded_recovery_only_recovers_valid_unsent_alerts():
+    from services.mongodb_service import MongoDBService
+
+    docs = {
+        "valid-failed": {
+            "alert_id": "valid-failed",
+            "identifier": "CVE-2026-20001",
+            "severity": "ORANGE",
+            "confidence_status": "VERIFIED",
+            "delivery_status": "FAILED",
+            "delivery_attempts": 5,
+            "last_delivery_error": "delivery retry limit exhausted",
+            "what_happened": "High risk issue.",
+            "why_it_matters": "Affects production.",
+            "sinhala_explanation": "නිල ආරක්ෂක උපදේශනයකි.",
+            "sources": [{"source_id": "cisa", "name": "CISA", "url": "https://www.cisa.gov/kev/1"}],
+            "created_at": datetime(2026, 12, 20, tzinfo=timezone.utc),
+            "sent_at": None,
+        },
+        "invalid-failed": {
+            "alert_id": "invalid-failed",
+            "identifier": "CVE-2026-20002",
+            "severity": "RED",
+            "confidence_status": "VERIFIED",
+            "delivery_status": "FAILED",
+            "delivery_attempts": 5,
+            "last_delivery_error": "BilingualAlertValidationError",
+            "what_happened": "Missing Sinhala.",
+            "sinhala_explanation": "",
+            "active_exploitation_verified": True,
+            "active_exploitation_source_id": "cisa",
+            "sources": [{"source_id": "cisa", "name": "CISA", "url": "https://www.cisa.gov/kev/2"}],
+            "created_at": datetime(2026, 12, 20, tzinfo=timezone.utc),
+            "sent_at": None,
+        },
+        "already-sent": {
+            "alert_id": "already-sent",
+            "identifier": "CVE-2026-20003",
+            "severity": "ORANGE",
+            "delivery_status": "FAILED",
+            "delivery_attempts": 5,
+            "sinhala_explanation": "නිල ආරක්ෂක උපදේශනයකි.",
+            "sources": [{"source_id": "cisa", "name": "CISA", "url": "https://www.cisa.gov/kev/3"}],
+            "created_at": datetime(2026, 12, 20, tzinfo=timezone.utc),
+            "sent_at": datetime(2026, 12, 20, 1, tzinfo=timezone.utc),
+        },
+    }
+
+    class FakeAlerts:
+        def find(self, query):
+            statuses = query["delivery_status"]["$in"]
+            return [d for d in docs.values() if d.get("delivery_status") in statuses]
+
+        def update_one(self, query, update):
+            doc = docs.get(query["alert_id"])
+            if doc and doc.get("delivery_status") == "FAILED":
+                doc.update(update.get("$set", {}))
+                for k in update.get("$unset", {}):
+                    doc.pop(k, None)
+
+    class FakeClient:
+        def __getitem__(self, _name):
+            return {
+                "articles": object(),
+                "article_queue": object(),
+                "notifications": object(),
+                "security_alerts": object(),
+                "digests": object(),
+                "sources": object(),
+                "bot_state": object(),
+                "telegram_webhook_updates": object(),
+                "dedup_fingerprints": object(),
+            }
+
+    svc = MongoDBService("", "test", client=FakeClient())
+    svc.security_alerts = FakeAlerts()
+
+    dry = svc.recover_recoverable_failed_security_alerts(dry_run=True)
+    assert dry["inspected"] == 3
+    assert dry["recoverable"] == 1
+    assert dry["recoverable_alert_ids"] == ["valid-failed"]
+    assert dry["permanently_invalid"] == 1
+    assert dry["skipped_already_sent_or_recovered"] == 1
+    assert docs["valid-failed"]["delivery_status"] == "FAILED"
+
+    applied = svc.recover_recoverable_failed_security_alerts(dry_run=False)
+    assert applied["recoverable"] == 1
+    assert docs["valid-failed"]["delivery_status"] == "PENDING"
+    assert docs["valid-failed"]["delivery_attempts"] == 4
+    assert docs["valid-failed"]["recovery_count"] == 1
+    assert docs["invalid-failed"]["delivery_status"] == "FAILED"
+    assert docs["invalid-failed"]["permanently_invalid"] is True
+    assert docs["already-sent"]["delivery_status"] == "FAILED"

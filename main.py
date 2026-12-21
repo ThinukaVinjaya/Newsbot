@@ -1278,6 +1278,7 @@ def collect_news(
         increment_stage(article, "normalized")
         if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
             increment_stage(article, "normalized_fresh")
+    logged_freshness_samples: set[str] = set()
     for article in unseen:
         increment_stage(article, "new")
         if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
@@ -1293,6 +1294,33 @@ def collect_news(
                 article.get("notification_decision_reason") or "unspecified"
             )
             reasons[reason] = reasons.get(reason, 0) + 1
+            if (
+                reason.startswith("article_")
+                and category not in logged_freshness_samples
+            ):
+                logged_freshness_samples.add(category)
+                ref_at = article.get("freshness_reference_at")
+                age_hours = (
+                    round((utc_now() - ref_at).total_seconds() / 3600, 2)
+                    if isinstance(ref_at, datetime)
+                    else None
+                )
+                LOG.info(
+                    "[FRESHNESS_SAMPLE] execution_id=%s category=%s title=%s "
+                    "published_at=%s source_updated_at=%s updated_at=%s "
+                    "collected_at=%s first_seen_at=%s ref_type=%s age_hours=%s reason=%s",
+                    execution_id or "unknown",
+                    category,
+                    str(article.get("title") or "")[:80],
+                    article.get("published_at"),
+                    article.get("source_updated_at"),
+                    article.get("updated_at"),
+                    article.get("collected_at"),
+                    article.get("first_seen_at"),
+                    article.get("freshness_reference_type"),
+                    age_hours,
+                    reason,
+                )
     for category, count in qualified_by_category.items():
         category = normalize_category(category) or "Uncategorized"
         category_stages = collection_stages.setdefault(
@@ -2394,7 +2422,13 @@ def run_general_news_pipeline(
                 article = futures[future]
                 article_id_value = article["article_id"]
                 queue_state = processing_info[article_id_value]
-                category = _metric_category(article.get("category"))
+                try:
+                    processed_article, processed, error = future.result(timeout=120)
+                except Exception as exc:
+                    processed_article = article
+                    processed = False
+                    error = type(exc).__name__
+                category = _metric_category(processed_article.get("category"))
                 category_counts = classification_by_category.setdefault(
                     category,
                     {
@@ -2415,12 +2449,6 @@ def run_general_news_pipeline(
                     },
                 )
                 category_counts["processing_attempted"] += 1
-                try:
-                    processed_article, processed, error = future.result(timeout=120)
-                except Exception as exc:
-                    processed_article = article
-                    processed = False
-                    error = type(exc).__name__
                 persistence_attempted = bool(
                     processed_article.get("notification_persistence_attempted")
                 )
@@ -2428,6 +2456,7 @@ def run_general_news_pipeline(
                     notification_persistence_operations += 1
                     category_counts["notification_persistence_operations"] += 1
                 if processed_article.get("notification_persisted"):
+                    category_counts["notifications_persisted"] += 1
                     notification_id = str(
                         processed_article.get("notification_id")
                         or f"immediate:{processed_article.get('article_id')}"
@@ -2440,6 +2469,7 @@ def run_general_news_pipeline(
                     processed_article.get("notification_created")
                     and processed_article.get("notification_persisted")
                 ):
+                    category_counts["notifications_created"] += 1
                     notification_id = str(
                         processed_article.get("notification_id")
                         or f"immediate:{processed_article.get('article_id')}"
@@ -2482,11 +2512,6 @@ def run_general_news_pipeline(
                 if decision in classification_counts:
                     classification_counts[decision] += 1
                     category_counts[decision] += 1
-                if (
-                    processed_article.get("notification_created")
-                    and processed_article.get("notification_persisted")
-                ):
-                    category_counts["notifications_created"] += 1
                 freshness = processed_article.get("freshness_status")
                 stale_rejected += int(
                     freshness in {"stale", "future_dated"}
@@ -4303,6 +4328,34 @@ def run_queue_audit(settings: Settings) -> dict:
         db.close()
 
 
+def run_security_audit(settings: Settings) -> list[dict]:
+    """Return read-only audit of pending/retry/sending/failed security alerts."""
+    db = MongoDBService(
+        settings.mongodb_uri,
+        settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
+    )
+    try:
+        return db.get_security_alerts_audit()
+    finally:
+        db.close()
+
+
+def run_security_recover(settings: Settings, *, dry_run: bool = True) -> dict:
+    """Safely recover validated FAILED security alerts with bounded retries."""
+    db = MongoDBService(
+        settings.mongodb_uri,
+        settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
+    )
+    try:
+        return db.recover_recoverable_failed_security_alerts(dry_run=dry_run)
+    finally:
+        db.close()
+
+
 def main() -> None:
 
     configure_logging()
@@ -4320,6 +4373,8 @@ def main() -> None:
             "cleanup",
             "database-reset",
             "queue-audit",
+            "security-audit",
+            "security-recover",
         ),
         nargs="?",
         default="monitor",
@@ -4327,7 +4382,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Report cleanup candidates without deleting or redacting data",
+        help="Report cleanup or recovery candidates without mutating data",
     )
     parser.add_argument(
         "--execute",
@@ -4343,6 +4398,8 @@ def main() -> None:
             "cleanup",
             "database-reset",
             "queue-audit",
+            "security-audit",
+            "security-recover",
         },
     )
 
@@ -4350,6 +4407,22 @@ def main() -> None:
         LOG.info(
             "Read-only article queue audit: %s",
             json.dumps(run_queue_audit(settings), sort_keys=True),
+        )
+
+    elif args.task == "security-audit":
+        LOG.info(
+            "Read-only security alert audit: %s",
+            json.dumps(run_security_audit(settings), default=str, sort_keys=True),
+        )
+
+    elif args.task == "security-recover":
+        LOG.info(
+            "Security alert recovery report: %s",
+            json.dumps(
+                run_security_recover(settings, dry_run=args.dry_run),
+                default=str,
+                sort_keys=True,
+            ),
         )
 
     elif args.task == "database-reset":

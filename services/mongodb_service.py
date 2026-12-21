@@ -2081,36 +2081,23 @@ class MongoDBService:
         )
         return status
 
-    def get_pending_security_alerts_audit(
+    def get_security_alerts_audit(
         self,
         *,
+        statuses: tuple[str, ...] = ("PENDING", "RETRY", "SENDING", "FAILED"),
         limit: int = 100,
+        max_attempts: int = 5,
         now: datetime | None = None,
     ) -> list[dict]:
-        """Read-only inspection of pending/retry/sending security alerts."""
+        """Read-only inspection of security alerts including bilingual validation status."""
+        from services.security_alert_renderer import format_security_alerts
+
         now = now or utc_now()
         cursor = self.security_alerts.find(
-            {"delivery_status": {"$in": ["PENDING", "RETRY", "SENDING"]}},
-            {
-                "_id": 0,
-                "alert_id": 1,
-                "incident_fingerprint": 1,
-                "identifier": 1,
-                "severity": 1,
-                "severity_label": 1,
-                "confidence_status": 1,
-                "delivery_status": 1,
-                "created_at": 1,
-                "delivery_attempts": 1,
-                "next_retry_at": 1,
-                "last_delivery_error": 1,
-                "delivery_lease_until": 1,
-                "sent_at": 1,
-                "delivery_update_kind": 1,
-            },
+            {"delivery_status": {"$in": list(statuses)}},
         )
         sort = getattr(cursor, "sort", None)
-        if callable(sort):
+        if not isinstance(cursor, list) and callable(sort):
             cursor = sort("created_at", ASCENDING)
         lim = getattr(cursor, "limit", None)
         if callable(lim):
@@ -2120,15 +2107,131 @@ class MongoDBService:
             lease = item.get("delivery_lease_until")
             if isinstance(lease, datetime) and lease.tzinfo is None:
                 lease = lease.replace(tzinfo=timezone.utc)
+            validation_error = None
+            bilingual_valid = True
+            try:
+                format_security_alerts([item])
+            except Exception as exc:
+                bilingual_valid = False
+                validation_error = f"{type(exc).__name__}: {exc}"
             records.append({
-                **item,
+                "alert_id": item.get("alert_id"),
+                "incident_fingerprint": item.get("incident_fingerprint"),
+                "identifier": item.get("identifier"),
+                "severity": item.get("severity"),
+                "severity_label": item.get("severity_label"),
+                "confidence_status": item.get("confidence_status"),
+                "delivery_status": item.get("delivery_status"),
+                "delivery_attempts": int(item.get("delivery_attempts") or 0),
+                "max_attempts": max_attempts,
+                "last_delivery_error": item.get("last_delivery_error"),
+                "next_retry_at": item.get("next_retry_at"),
+                "delivery_lease_until": item.get("delivery_lease_until"),
                 "lease_expired": (
                     isinstance(lease, datetime) and lease <= now
                     if item.get("delivery_status") == "SENDING"
                     else False
                 ),
+                "created_at": item.get("created_at"),
+                "sent_at": item.get("sent_at"),
+                "recovery_count": int(item.get("recovery_count") or 0),
+                "bilingual_valid": bilingual_valid,
+                "validation_error": validation_error,
             })
         return records
+
+    def get_pending_security_alerts_audit(
+        self,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> list[dict]:
+        """Read-only inspection of pending/retry/sending security alerts."""
+        return self.get_security_alerts_audit(
+            statuses=("PENDING", "RETRY", "SENDING"),
+            limit=limit,
+            now=now,
+        )
+
+    def recover_recoverable_failed_security_alerts(
+        self,
+        *,
+        limit: int = 20,
+        max_attempts: int = 5,
+        dry_run: bool = True,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Safely and idempotently recover FAILED security alerts that pass validation.
+
+        Never touches already-sent alerts, never exceeds one bounded recovery cycle,
+        and leaves permanently invalid alerts as FAILED with their validation reason.
+        """
+        now = now or utc_now()
+        failed_records = self.get_security_alerts_audit(
+            statuses=("FAILED",),
+            limit=limit,
+            max_attempts=max_attempts,
+            now=now,
+        )
+        recoverable = []
+        permanently_invalid = []
+        already_sent_or_recovered = []
+        for record in failed_records:
+            alert_id = record.get("alert_id")
+            if record.get("sent_at") is not None or record.get("recovery_count", 0) >= 1:
+                already_sent_or_recovered.append(alert_id)
+                continue
+            if not record.get("bilingual_valid"):
+                permanently_invalid.append({
+                    "alert_id": alert_id,
+                    "reason": record.get("validation_error") or "validation_failed",
+                })
+                if not dry_run and alert_id:
+                    self.security_alerts.update_one(
+                        {"alert_id": alert_id, "delivery_status": "FAILED"},
+                        {
+                            "$set": {
+                                "permanently_invalid": True,
+                                "validation_error": record.get("validation_error"),
+                            }
+                        },
+                    )
+                continue
+            recoverable.append(alert_id)
+            if not dry_run and alert_id:
+                self.security_alerts.update_one(
+                    {
+                        "alert_id": alert_id,
+                        "delivery_status": "FAILED",
+                        "sent_at": None,
+                        "$or": [
+                            {"recovery_count": {"$exists": False}},
+                            {"recovery_count": {"$lt": 1}},
+                        ],
+                    },
+                    {
+                        "$set": {
+                            "delivery_status": "PENDING",
+                            "delivery_attempts": max(0, max_attempts - 1),
+                            "next_retry_at": now,
+                            "recovery_count": 1,
+                            "recovered_at": now,
+                            "last_recovery_reason": (
+                                "validated_recoverable_after_transient_or_batch_failure"
+                            ),
+                        },
+                        "$unset": {"delivery_lease_until": ""},
+                    },
+                )
+        return {
+            "dry_run": dry_run,
+            "inspected": len(failed_records),
+            "recoverable": len(recoverable),
+            "recoverable_alert_ids": recoverable,
+            "permanently_invalid": len(permanently_invalid),
+            "permanently_invalid_details": permanently_invalid,
+            "skipped_already_sent_or_recovered": len(already_sent_or_recovered),
+        }
 
     def get_security_alert_metrics(
         self,
