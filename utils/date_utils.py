@@ -39,3 +39,20 @@ def normalize_datetime(value: object) -> datetime | None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
 
+
+def freshness_reference(article: dict) -> tuple[datetime | None, str | None]:
+    """Choose an original timestamp without inventing a publication date."""
+    candidates = (
+        ("published_at", "publication"),
+        ("updated_at", "source_update"),
+        ("source_updated_at", "source_update"),
+        ("first_seen_at", "first_seen"),
+        ("collected_at", "collection"),
+        ("created_at", "collection"),
+    )
+    for field, reference_type in candidates:
+        parsed = normalize_datetime(article.get(field))
+        if parsed is not None:
+            return parsed, reference_type
+    return None, None
+

@@ -56,7 +56,7 @@ from services.security_monitor_service import (
 )
 from services.telegram_service import TelegramService
 from services.verification_service import verification_status
-from utils.date_utils import normalize_datetime, utc_now
+from utils.date_utils import freshness_reference, normalize_datetime, utc_now
 from utils.logging_utils import configure_logging
 from utils.url_utils import is_usable_source_url, normalize_url
 
@@ -215,14 +215,8 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
 
 
 def _candidate_priority(article: dict) -> tuple:
-
-    published = article.get("published_at")
-
-    timestamp = (
-        published.timestamp()
-        if isinstance(published, datetime)
-        else 0
-    )
+    reference, _reference_type = freshness_reference(article)
+    timestamp = reference.timestamp() if reference else 0
 
     ranking = score_importance(article)
 
@@ -440,19 +434,14 @@ def freshness_status(
     max_age_hours: int,
     now: datetime | None = None,
 ) -> str:
-    freshness_date = None
-    for field in (
-        "published_at",
-        "first_seen_at",
-        "collected_at",
-        "created_at",
-        "queued_at",
-    ):
-        freshness_date = normalize_datetime(article.get(field))
-        if freshness_date:
-            break
+    freshness_date, reference_type = freshness_reference(article)
     if freshness_date is None:
+        article["freshness_reference_at"] = None
+        article["freshness_reference_type"] = "undated"
+        article["freshness_status"] = "undated"
         return "undated"
+    article["freshness_reference_at"] = freshness_date
+    article["freshness_reference_type"] = reference_type
     reference_time = normalize_datetime(now) or utc_now()
     age = (
         reference_time
@@ -460,13 +449,11 @@ def freshness_status(
     ).total_seconds()
 
     if age < -6 * 3600:
+        article["freshness_status"] = "future_dated"
         return "future_dated"
-
-    return (
-        "fresh"
-        if age <= max_age_hours * 3600
-        else "stale"
-    )
+    status = "fresh" if age <= max_age_hours * 3600 else "stale"
+    article["freshness_status"] = status
+    return status
 
 
 def _extract_if_needed(article: dict) -> dict:
@@ -1038,7 +1025,7 @@ def collect_news(
             continue
         qualified_by_url[qualified_url] = article
     for url, article in selected_by_url.items():
-        qualified_by_url.setdefault(url, article)
+        qualified_by_url[url] = article
     persistence_started = time.perf_counter()
     queue_result = db.enqueue_articles(list(qualified_by_url.values()))
     LOG.info(
@@ -1063,6 +1050,10 @@ def collect_news(
         duplicates_rejected,
     )
     db.set_state("last_collection_articles_enqueued", queue_result["enqueued"])
+    db.set_state("last_collection_candidates_inserted", queue_result.get("inserted", queue_result["enqueued"]))
+    db.set_state("last_collection_candidates_existing", queue_result.get("existing", 0))
+    db.set_state("last_collection_candidates_updated", queue_result.get("updated", 0))
+    db.set_state("last_collection_candidates_rejected", queue_result["rejected"])
     db.set_state("last_collection_articles_selected", len(selected))
     db.set_state("last_collection_articles_queue_duplicates", queue_result["duplicates"])
     db.set_state("last_collection_invalid_articles", queue_result["rejected"])
@@ -1182,7 +1173,7 @@ def process_article(
         and existing_content_hash
         and existing.get("analysis_content_hash") == existing_content_hash
     )
-    if article["freshness_status"] != "fresh" and not reusable_existing_analysis:
+    if article["freshness_status"] in {"stale", "future_dated", "undated"} and not reusable_existing_analysis:
         article.update(score_importance(article))
         article["notification_status"] = (
             "unknown_date"
@@ -1202,7 +1193,7 @@ def process_article(
         article["article_persisted"] = bool(inserted)
         queued_article["article_persisted"] = bool(inserted)
         LOG.info(
-            "[QUEUE] Stale or undated article completed without extraction "
+            "[QUEUE] Article rejected by freshness policy "
             "execution_id=%s article_id=%s category=%s reason=%s",
             execution_id or "unknown",
             article.get("article_id"),
@@ -2248,6 +2239,10 @@ def run_general_news_pipeline(
         "unique_notifications_persisted": len(persisted_notification_ids),
         "notifications_pending": pending_notifications,
         "candidates_persisted_to_queue": candidates_persisted_to_queue,
+        "candidates_inserted": int(db.get_state("last_collection_candidates_inserted", 0)),
+        "candidates_existing_in_queue": int(db.get_state("last_collection_candidates_existing", 0)),
+        "candidates_updated": int(db.get_state("last_collection_candidates_updated", 0)),
+        "candidates_rejected": int(db.get_state("last_collection_candidates_rejected", 0)),
         "articles_claimed": len(queue_items),
         "newly_selected": len(new_candidates),
         "newly_selected_claimed": selected_claimed,
@@ -3221,7 +3216,6 @@ def run_digest(
             and item.get("sinhala_summary")
             and item.get("content_status") != "insufficient_content"
             and item.get("analysis_status") != "failed"
-            and item.get("importance") in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
             and is_usable_source_url(
                 item.get("original_url") or item.get("url")
             )

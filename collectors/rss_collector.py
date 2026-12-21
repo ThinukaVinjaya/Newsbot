@@ -42,9 +42,7 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
             continue
         published = (
             entry.get("published")
-            or entry.get("updated")
             or entry.get("published_parsed")
-            or entry.get("updated_parsed")
         )
         if not isinstance(published, str):
             published = None
@@ -53,6 +51,12 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
             published_at = normalize_datetime(
                 entry.get("published_parsed") or entry.get("updated_parsed")
             )
+        updated = entry.get("updated") or entry.get("updated_parsed")
+        if not isinstance(updated, str):
+            updated = None
+        updated_at = parse_date(updated)
+        if updated_at is None:
+            updated_at = normalize_datetime(entry.get("updated_parsed"))
         summary = clean_text(entry.get("summary", ""))
         content = clean_text(
             " ".join(item.get("value", "") for item in entry.get("content", []))
@@ -68,6 +72,7 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
                 "description": summary,
                 "content": content,
                 "published_at": published_at,
+                "updated_at": updated_at,
                 "collected_at": collected_at,
                 "first_seen_at": collected_at,
                 "content_status": (

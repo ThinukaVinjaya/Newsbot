@@ -314,8 +314,22 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
     result = service.enqueue_articles(articles)
     duplicate_result = service.enqueue_articles([articles[0]])
 
-    assert result == {"enqueued": 2, "duplicates": 0, "rejected": 0}
-    assert duplicate_result == {"enqueued": 0, "duplicates": 1, "rejected": 0}
+    assert result == {
+        "enqueued": 2,
+        "inserted": 2,
+        "existing": 0,
+        "updated": 0,
+        "duplicates": 0,
+        "rejected": 0,
+    }
+    assert duplicate_result == {
+        "enqueued": 0,
+        "inserted": 0,
+        "existing": 1,
+        "updated": 0,
+        "duplicates": 1,
+        "rejected": 0,
+    }
     assert len(service.article_queue.documents) == 2
     assert all(
         document["processing_status"] == "PENDING"
@@ -373,10 +387,10 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
-        ("freshness_timestamp", -1),
+        ("freshness_timestamp", 1),
+        ("queued_at", 1),
         ("published_at", -1),
         ("first_seen_at", -1),
-        ("queued_at", -1),
         ("candidate_priority_rank", -1),
         ("candidate_priority_score", -1),
     ]
@@ -868,7 +882,9 @@ def test_digest_article_query_uses_inclusive_start_and_exclusive_end():
     start = datetime(2026, 12, 9, 15, 30, tzinfo=timezone.utc)
     end = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
     service.get_articles_for_period(start, end)
-    assert service.articles.query == {"published_at": {"$gte": start, "$lt": end}}
+    assert service.articles.query["notification_decision"] == "DIGEST"
+    assert {"published_at": {"$gte": start, "$lt": end}} in service.articles.query["$or"]
+    assert {"freshness_reference_at": {"$gte": start, "$lt": end}} in service.articles.query["$or"]
 
 
 def test_digest_update_persists_formatted_message_chunks():

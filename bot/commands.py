@@ -160,7 +160,14 @@ class TelegramCommands:
                 lines.append("")
                 lines.append("Source health:")
                 for source in sources[:20]:
-                    status = source_health_status(source)
+                    status = source_health_status(
+                        source,
+                        now=(
+                            self._datetime(report["last_global_collection"])
+                            if report["last_global_collection"] is not None
+                            else None
+                        ),
+                    )
                     label = source.get("source_name") or source.get("source_id")
                     line = (
                         f"• {label} — {status}; "

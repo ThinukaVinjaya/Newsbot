@@ -97,7 +97,8 @@ def collect_google_news(
             "source_type": "google_news",
             "description": clean_text(entry.get("summary", "")),
             "content": "",
-            "published_at": parse_date(entry.get("published") or entry.get("updated")),
+            "published_at": parse_date(entry.get("published")),
+            "updated_at": parse_date(entry.get("updated")),
             "content_status": "metadata_only",
         }
     return list(found.values())

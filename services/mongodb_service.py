@@ -359,7 +359,7 @@ class MongoDBService:
             [
                 ("processing_status", ASCENDING),
                 ("next_retry_at", ASCENDING),
-                ("freshness_timestamp", DESCENDING),
+                ("freshness_timestamp", ASCENDING),
             ]
         )
         self.article_queue.create_index(
@@ -655,7 +655,7 @@ class MongoDBService:
         )
 
     def enqueue_articles(self, articles: list[dict]) -> dict[str, int]:
-        enqueued = duplicates = rejected = 0
+        enqueued = existing = updated = duplicates = rejected = 0
         now = utc_now()
         queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
         for article in articles:
@@ -670,6 +670,10 @@ class MongoDBService:
             ).strip()
             ranking = score_importance({**article, "category": category})
             published_at = normalize_datetime(article.get("published_at"))
+            updated_at = normalize_datetime(
+                article.get("updated_at")
+                or article.get("source_updated_at")
+            )
             collected_at = normalize_datetime(article.get("collected_at")) or now
             first_seen_at = (
                 normalize_datetime(article.get("first_seen_at"))
@@ -678,17 +682,32 @@ class MongoDBService:
             created_at = normalize_datetime(article.get("created_at"))
             freshness_timestamp = (
                 published_at
+                or updated_at
                 or first_seen_at
                 or collected_at
                 or created_at
+            )
+            freshness_reference_type = (
+                "publication"
+                if published_at
+                else "source_update"
+                if updated_at
+                else "first_seen"
+                if first_seen_at
+                else "collection"
+                if collected_at
+                else "undated"
             )
             document = {
                 **article,
                 "category": category,
                 "published_at": published_at,
+                "updated_at": updated_at,
                 "collected_at": collected_at,
                 "first_seen_at": first_seen_at,
                 "freshness_timestamp": freshness_timestamp,
+                "freshness_reference_at": freshness_timestamp,
+                "freshness_reference_type": freshness_reference_type,
                 "article_id": article_id(normalized),
                 "normalized_url": normalized,
                 "original_url": str(url),
@@ -740,9 +759,13 @@ class MongoDBService:
             if result.upserted_id is not None:
                 enqueued += 1
             else:
+                existing += 1
                 duplicates += 1
         return {
             "enqueued": enqueued,
+            "inserted": enqueued,
+            "existing": existing,
+            "updated": updated,
             "duplicates": duplicates,
             "rejected": rejected,
         }
@@ -762,6 +785,24 @@ class MongoDBService:
         if lease_seconds < 1 or max_attempts < 1 or max_article_age_hours < 1:
             raise ValueError("Queue lease and retry limit must be positive")
         now = now or utc_now()
+        stale_cutoff = now - timedelta(hours=max_article_age_hours)
+        self.article_queue.update_many(
+            {
+                "processing_status": {"$in": ["PENDING", "RETRY", "RETRY_PENDING"]},
+                "$and": [
+                    {"freshness_timestamp": {"$type": "date", "$lt": stale_cutoff}},
+                ],
+            },
+            {
+                "$set": {
+                    "processing_status": "PROCESSED",
+                    "processed_at": now,
+                    "processing_result": "stale",
+                    "last_error": None,
+                },
+                "$unset": {"processing_lease_until": "", "next_retry_at": ""},
+            },
+        )
         expired_or_missing_lease = {
             "$or": [
                 {"processing_lease_until": {"$type": "date", "$lte": now}},
@@ -839,10 +880,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("freshness_timestamp", DESCENDING),
+                        ("freshness_timestamp", ASCENDING),
+                        ("queued_at", ASCENDING),
                         ("published_at", DESCENDING),
                         ("first_seen_at", DESCENDING),
-                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -879,10 +920,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("freshness_timestamp", DESCENDING),
+                        ("freshness_timestamp", ASCENDING),
+                        ("queued_at", ASCENDING),
                         ("published_at", DESCENDING),
                         ("first_seen_at", DESCENDING),
-                        ("queued_at", DESCENDING),
                         ("candidate_priority_rank", DESCENDING),
                         ("candidate_priority_score", DESCENDING),
                     ],
@@ -1473,17 +1514,22 @@ class MongoDBService:
         period_end: datetime,
         limit: int = 100,
     ) -> list[dict]:
-
+        period_start = normalize_datetime(period_start)
+        period_end = normalize_datetime(period_end)
         if period_start >= period_end:
             raise ValueError(
                 "period_start must be earlier than period_end"
             )
 
         query = {
-            "published_at": {
-                "$gte": period_start,
-                "$lt": period_end,
-            }
+            "notification_decision": "DIGEST",
+            "$or": [
+                {"published_at": {"$gte": period_start, "$lt": period_end}},
+                {"freshness_reference_at": {"$gte": period_start, "$lt": period_end}},
+                {"collected_at": {"$gte": period_start, "$lt": period_end}},
+                {"created_at": {"$gte": period_start, "$lt": period_end}},
+                {"processed_at": {"$gte": period_start, "$lt": period_end}},
+            ],
         }
 
         return list(

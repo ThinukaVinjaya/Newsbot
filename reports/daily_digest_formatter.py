@@ -73,7 +73,14 @@ def _article_url(article: dict) -> tuple[str, str] | None:
 
 
 def _published_at(article: dict) -> datetime | None:
-    value = article.get("published_at")
+    value = (
+        article.get("published_at")
+        or article.get("freshness_reference_at")
+        or article.get("updated_at")
+        or article.get("source_updated_at")
+        or article.get("collected_at")
+        or article.get("created_at")
+    )
     if isinstance(value, str):
         value = parse_date(value)
     if not isinstance(value, datetime):
@@ -99,8 +106,6 @@ def _select_articles(
     for index, article in enumerate(articles):
         decision = article.get("notification_decision")
         if decision and decision != "DIGEST":
-            continue
-        if article.get("importance") not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
             continue
         url = _article_url(article)
         if url is None:

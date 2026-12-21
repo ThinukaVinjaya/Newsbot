@@ -73,10 +73,14 @@ def build_digest(
         return daily.text, start, end
     selected = []
     for item in articles:
-        if item.get("importance") not in {"MEDIUM", "LOW"}:
-            continue
         if filter_by_period:
-            published_at = item.get("published_at")
+            published_at = (
+                item.get("published_at")
+                or item.get("freshness_reference_at")
+                or item.get("updated_at")
+                or item.get("collected_at")
+                or item.get("created_at")
+            )
             if isinstance(published_at, str):
                 published_at = parse_date(published_at)
             if not isinstance(published_at, datetime):

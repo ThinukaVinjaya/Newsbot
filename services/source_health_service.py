@@ -195,6 +195,8 @@ def source_coverage_report(
     duplicates_rejected: int = 0,
     now: datetime | None = None,
 ) -> dict:
+    if now is None and isinstance(last_global_collection, str):
+        now = parse_date(last_global_collection)
     statuses = {
         "HEALTHY": 0,
         "DEGRADED": 0,

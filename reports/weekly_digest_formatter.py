@@ -41,8 +41,6 @@ def _select(articles: list[dict]) -> list[dict]:
         decision = article.get("notification_decision")
         if decision and decision != "DIGEST":
             continue
-        if article.get("importance") not in {"LOW", "MEDIUM"}:
-            continue
         url = str(article.get("original_url") or article.get("url") or "").strip()
         if not is_usable_source_url(url):
             continue
