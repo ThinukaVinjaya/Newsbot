@@ -327,6 +327,22 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
         "updated": 0,
         "duplicates": 0,
         "rejected": 0,
+        "by_category": {
+            "Automation & Robotics": {
+                "enqueued": 1,
+                "updated": 0,
+                "existing": 0,
+                "duplicates": 0,
+                "rejected": 0,
+            },
+            "Uncategorized": {
+                "enqueued": 1,
+                "updated": 0,
+                "existing": 0,
+                "duplicates": 0,
+                "rejected": 0,
+            },
+        },
     }
     assert duplicate_result == {
         "enqueued": 0,
@@ -335,6 +351,15 @@ def test_enqueue_articles_persists_all_candidates_idempotently():
         "updated": 0,
         "duplicates": 1,
         "rejected": 0,
+        "by_category": {
+            "Automation & Robotics": {
+                "enqueued": 0,
+                "updated": 0,
+                "existing": 1,
+                "duplicates": 1,
+                "rejected": 0,
+            },
+        },
     }
     assert len(service.article_queue.documents) == 2
     assert all(
@@ -721,6 +746,64 @@ def test_security_alert_enqueue_is_idempotent_and_tracks_severity():
         document["delivery_status"]
         for document in service.security_alerts.documents.values()
     } == {"PENDING"}
+
+
+def test_security_claim_recovers_missing_leases_and_missing_retry_dates():
+    class Alerts:
+        def __init__(self):
+            self.updates = []
+            self.claim_query = None
+
+        def update_many(self, query, update):
+            self.updates.append((query, update))
+            return SimpleNamespace(acknowledged=True, modified_count=0)
+
+        def find_one_and_update(self, query, _update, **_kwargs):
+            self.claim_query = query
+            return None
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+    assert service.claim_pending_security_alerts(
+        1,
+        now=now,
+        max_attempts=3,
+    ) == []
+
+    exhausted_query = service.security_alerts.updates[0][0]
+    expired_clause = exhausted_query["$and"][1]["$or"]
+    assert {"delivery_lease_until": {"$exists": False}} in expired_clause
+    assert {"delivery_lease_until": None} in expired_clause
+
+    claim_query = service.security_alerts.claim_query
+    pending_clause = claim_query["$and"][0]["$or"][0]["$and"]
+    due_dates = pending_clause[1]["$or"]
+    assert {"next_retry_at": {"$exists": False}} in due_dates
+    assert {"next_retry_at": None} in due_dates
+    assert {"delivery_attempts": {"$exists": False}} in claim_query["$and"][1]["$or"]
+
+
+def test_releasing_unattempted_security_alerts_restores_claim_attempt():
+    class Alerts:
+        update = None
+
+        def update_many(self, query, update):
+            self.update = (query, update)
+            return SimpleNamespace(modified_count=1)
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+
+    assert service.release_pending_security_alerts(["unselected"]) == 1
+
+    query, update = service.security_alerts.update
+    assert query == {
+        "alert_id": {"$in": ["unselected"]},
+        "delivery_status": "SENDING",
+    }
+    assert update["$inc"]["delivery_attempts"] == -1
 
 
 def test_cisa_evidence_escalates_existing_cvss_alert_without_losing_deduplication():

@@ -24,6 +24,38 @@ def test_candidate_selection_round_robins_categories_and_publishers():
     }
 
 
+def test_candidate_importance_is_scored_after_subject_category_inference():
+    article = {
+        "title": "OpenAI releases its new frontier model",
+        "url": "https://example.com/frontier-model",
+        "publisher": "OpenAI",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 1,
+        "published_at": utc_now() - timedelta(minutes=5),
+        "description": (
+            "The model introduces a substantial capability with independent "
+            "evaluation details and implications for users. "
+        ) * 3,
+        "content": (
+            "The frontier model improves reasoning and was evaluated against "
+            "existing systems using published technical benchmarks. "
+        ) * 3,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+
+    qualified, _counts, _by_category = main._priority_first_candidates(
+        [article],
+        digest_max_count=10,
+    )
+
+    assert len(qualified) == 1
+    assert qualified[0]["category"] == "AI"
+    assert qualified[0]["importance"] == "HIGH"
+    assert qualified[0]["priority"] == "P1"
+
+
 def test_candidate_merge_keeps_best_original_source_and_all_references():
     candidates = [
         {
@@ -58,7 +90,7 @@ def test_candidate_merge_does_not_overwrite_tier_one_with_google_link():
     assert merged[0]["publisher"] == "Primary"
 
 
-def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap():
+def test_category_quota_prevents_one_category_from_monopolizing_selection():
     candidates = [
         {
             "title": f"AI story {index}",
@@ -80,7 +112,25 @@ def test_category_can_produce_multiple_selected_candidates_without_a_fixed_cap()
         item["category"] == "AI"
         for item in selected
     )
-    assert ai_count == 4
+    assert ai_count <= 3
+    assert any(item["category"] == "Technology" for item in selected)
+
+
+def test_single_available_category_can_use_the_full_selection_capacity():
+    selected = _select_diverse_candidates(
+        [
+            {
+                "title": f"AI story {index}",
+                "category": "AI",
+                "publisher": "A",
+                "source_tier": 1,
+            }
+            for index in range(5)
+        ],
+        5,
+    )
+
+    assert len(selected) == 5
 
 
 def test_collect_news_handles_empty_results_without_unbound_selected(monkeypatch):
@@ -207,6 +257,16 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
                 "updated": 0,
                 "duplicates": 0,
                 "rejected": 0,
+                "by_category": {
+                    article["category"]: {
+                        "enqueued": 1,
+                        "updated": 0,
+                        "existing": 0,
+                        "duplicates": 0,
+                        "rejected": 0,
+                    }
+                    for article in articles
+                },
             }
 
         def record_source_health(self, _record):
@@ -269,6 +329,11 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
     assert selected[0]["url"] == valid_article["url"]
     assert [item["url"] for item in db.persisted] == [valid_article["url"]]
     assert db.state["last_collection_candidates_qualified"] == 1
+    category_stages = db.state["last_collection_candidate_stages_by_category"]
+    assert sum(stage["discovered"] for stage in category_stages.values()) == 2
+    assert sum(stage["qualified"] for stage in category_stages.values()) == 1
+    assert sum(stage["rejected"] for stage in category_stages.values()) == 1
+    assert sum(stage["persisted"] for stage in category_stages.values()) == 1
 
 
 def test_digest_candidate_limit_excludes_digest_but_not_immediate_candidates():

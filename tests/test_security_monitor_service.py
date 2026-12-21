@@ -278,8 +278,25 @@ def test_github_rate_limit_reset_is_capped_by_retry_budget(monkeypatch):
         headers = {"X-RateLimit-Reset": "120"}
 
     monkeypatch.setattr("services.security_monitor_service.time.time", lambda: 100)
+    monkeypatch.setattr(
+        "services.security_monitor_service.random.uniform",
+        lambda _minimum, _maximum: 1.0,
+    )
 
     assert SecurityMonitorService._retry_delay(1, Response()) == 4
+
+
+def test_security_retry_uses_bounded_exponential_jitter(monkeypatch):
+    observed = []
+    monkeypatch.setattr(
+        "services.security_monitor_service.random.uniform",
+        lambda low, high: observed.append((low, high)) or 1.1,
+    )
+
+    delay = SecurityMonitorService._retry_delay(3)
+
+    assert delay == 2.2
+    assert observed == [(0.8, 1.2)]
 
 
 class FakeDatabase:

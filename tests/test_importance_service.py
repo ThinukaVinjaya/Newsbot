@@ -119,6 +119,43 @@ def test_relevant_metadata_only_story_remains_digest_eligible():
     assert decision["evidence_confidence"] == "LOW"
 
 
+def test_promotional_automation_services_are_skipped():
+    decision = classify_notification({
+        "title": "Festo offers industrial automation consulting services",
+        "description": (
+            "The contractor offers factory control services for manufacturers. "
+            "Request a demo to review packages and pricing. "
+        ) * 3,
+        "category": "Automation & Robotics",
+        "source_tier": 1,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "freshness_status": "fresh",
+        "importance": "MEDIUM",
+    })
+
+    assert decision["decision"] == "SKIP"
+    assert decision["reason"] == "promotional_or_shopping_content"
+
+
+def test_genuine_automation_product_announcement_is_digest_not_advertisement():
+    decision = classify_notification({
+        "title": "Festo launches a new automation platform",
+        "description": (
+            "The platform integrates programmable controllers and pneumatic "
+            "actuators for industrial production lines. "
+        ) * 3,
+        "category": "Automation & Robotics",
+        "source_tier": 1,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "freshness_status": "fresh",
+        "importance": "MEDIUM",
+    })
+
+    assert decision["decision"] == "DIGEST"
+
+
 def test_irrelevant_story_is_skipped():
     article = important_article(
         "Artificial Intelligence",

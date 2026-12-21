@@ -364,7 +364,8 @@ class GeminiService:
             if isinstance(headers, Mapping):
                 value = headers.get("Retry-After") or headers.get("retry-after")
                 try:
-                    return max(0.0, float(value))
+                    seconds = float(value)
+                    return max(0.0, seconds) if math.isfinite(seconds) else None
                 except (TypeError, ValueError):
                     try:
                         retry_at = parsedate_to_datetime(str(value))
@@ -440,10 +441,7 @@ class GeminiService:
                 )
                 retry_after = self._retry_after_seconds(exc)
                 if retry_after is not None:
-                    delay = min(
-                        self.retry_max_delay_seconds,
-                        max(delay, retry_after),
-                    )
+                    delay = max(delay, retry_after)
 
                 LOG.warning(
                     "Gemini %s failed (%s); retrying attempt %d/%d "

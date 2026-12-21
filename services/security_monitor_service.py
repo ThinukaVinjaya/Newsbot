@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import random
 import re
 import threading
 import time
@@ -479,7 +480,11 @@ class SecurityMonitorService:
 
     @staticmethod
     def _retry_delay(attempt: int, response=None) -> float:
-        delay = min(4.0, 0.5 * (2 ** (attempt - 1)))
+        delay = min(
+            SECURITY_RETRY_MAX_DELAY_SECONDS,
+            0.5 * (2 ** (attempt - 1))
+            * random.uniform(0.8, 1.2),
+        )
         headers = getattr(response, "headers", {}) or {}
         retry_after = headers.get("Retry-After")
         if retry_after:

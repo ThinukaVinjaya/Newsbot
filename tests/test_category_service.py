@@ -70,6 +70,30 @@ def test_publisher_names_do_not_override_article_subject():
     ) is None
 
 
+def test_ai_company_and_model_coverage_requires_ai_subject_context():
+    assert infer_primary_category(
+        "Anthropic introduces Claude 4.5 reasoning model",
+        "The model adds a new reasoning capability.",
+    ) == "AI"
+    assert infer_primary_category(
+        "OpenAI announces executive changes",
+        "The company reports corporate changes and quarterly results.",
+        source_category="AI",
+    ) is None
+
+
+def test_festo_industrial_automation_coverage_uses_subject_evidence():
+    assert infer_primary_category(
+        "Festo launches a pneumatic actuator for factory automation",
+        "The control system supports manufacturing equipment.",
+    ) == "Automation & Robotics"
+    assert infer_primary_category(
+        "Festo publishes its annual financial report",
+        "The company reports revenue and executive changes.",
+        source_category="Automation",
+    ) is None
+
+
 def test_specific_scientific_and_robotics_subjects_are_classified():
     assert infer_primary_category(
         "Robot manipulation research improves warehouse automation",

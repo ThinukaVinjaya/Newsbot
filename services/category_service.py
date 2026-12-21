@@ -70,14 +70,32 @@ ROBOTICS_PATTERN = re.compile(
 )
 AUTOMATION_PATTERN = re.compile(
     r"\b(industrial automation|factory automation|manufacturing automation|"
-    r"autonomous system|autonomous systems|process automation)\b",
+    r"autonomous system|autonomous systems|process automation|"
+    r"automation platform|automation technology|industrial control|"
+    r"programmable logic controller|pneumatic actuator|factory equipment)\b",
     re.I,
 )
 AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
     r"frontier model|foundation model|language model|large language model|"
     r"llm|ai model|ai research|ai agent|ai safety|reasoning model|"
-    r"neural network|model training|model release|model evaluation)\b",
+    r"neural network|model training|model release|model evaluation|"
+    r"claude|gemini|gpt(?:-[\w.]+)?)\b",
+    re.I,
+)
+AI_ORGANIZATION_PATTERN = re.compile(
+    r"\b(anthropic|openai|deepmind|mistral ai|hugging face)\b",
+    re.I,
+)
+AI_SUBJECT_CONTEXT_PATTERN = re.compile(
+    r"\b(ai|artificial intelligence|model|language|llm|research|safety|"
+    r"agent|training|reasoning|inference|neural network|generative)\b",
+    re.I,
+)
+FESTO_PATTERN = re.compile(r"\bfesto\b", re.I)
+FESTO_AUTOMATION_CONTEXT_PATTERN = re.compile(
+    r"\b(automation|robot|industrial|factory|manufacturing|pneumatic|"
+    r"motion control|programmable logic controller|plc)\b",
     re.I,
 )
 TECHNOLOGY_PATTERN = re.compile(
@@ -92,6 +110,33 @@ CONSUMER_APP_PATTERN = re.compile(
 )
 
 
+def category_subject_match(category: str, text: object) -> bool:
+    """Match article subject evidence without treating an organization as proof."""
+    subject = str(text or "")
+    if category == "AI":
+        return bool(
+            AI_PATTERN.search(subject)
+            or (
+                AI_ORGANIZATION_PATTERN.search(subject)
+                and AI_SUBJECT_CONTEXT_PATTERN.search(subject)
+            )
+        )
+    if category == "Automation & Robotics":
+        return bool(
+            ROBOTICS_PATTERN.search(subject)
+            or AUTOMATION_PATTERN.search(subject)
+            or (
+                FESTO_PATTERN.search(subject)
+                and FESTO_AUTOMATION_CONTEXT_PATTERN.search(subject)
+            )
+        )
+    pattern = {
+        "Technology": TECHNOLOGY_PATTERN,
+        "Astronomy & Space": ASTRO_PATTERN,
+    }.get(category)
+    return bool(pattern and pattern.search(subject))
+
+
 def infer_primary_category(
     title: object = "",
     description: object = "",
@@ -102,15 +147,6 @@ def infer_primary_category(
     text = " ".join(str(value or "") for value in (title, description, content))
     if CONSUMER_APP_PATTERN.search(text):
         return None
-    category_patterns = {
-        "AI": AI_PATTERN,
-        "Technology": TECHNOLOGY_PATTERN,
-        "Automation & Robotics": re.compile(
-            rf"(?:{ROBOTICS_PATTERN.pattern})|(?:{AUTOMATION_PATTERN.pattern})",
-            re.I,
-        ),
-        "Astronomy & Space": ASTRO_PATTERN,
-    }
     sections = (
         (str(title or ""), 4),
         (str(description or ""), 2),
@@ -120,9 +156,14 @@ def infer_primary_category(
         category: sum(
             weight
             for section, weight in sections
-            if pattern.search(section)
+            if category_subject_match(category, section)
         )
-        for category, pattern in category_patterns.items()
+        for category in (
+            "AI",
+            "Technology",
+            "Automation & Robotics",
+            "Astronomy & Space",
+        )
     }
     for category in (
         "AI",

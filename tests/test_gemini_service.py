@@ -160,7 +160,12 @@ def test_gemini_honors_retry_after_header(monkeypatch):
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
     monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
-    GeminiService("", model="retry-after-test", client=Client()).analyze(
+    GeminiService(
+        "",
+        model="retry-after-test",
+        retry_max_delay_seconds=2,
+        client=Client(),
+    ).analyze(
         {"title": "Title", "content": "Source material"},
         "SINGLE_SOURCE",
         "LOW",

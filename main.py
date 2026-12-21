@@ -98,6 +98,15 @@ def _metric_category(category: object) -> str:
     return normalize_category(category) or str(category or "unknown")
 
 
+def _article_subject_category(article: dict) -> str:
+    return infer_primary_category(
+        article.get("title"),
+        article.get("description"),
+        article.get("content"),
+        article.get("category"),
+    ) or "Uncategorized"
+
+
 def _terminal_state(fatal_failure: bool, partial_failure: bool) -> str:
     if fatal_failure:
         return "FAILED"
@@ -109,25 +118,30 @@ def _terminal_state(fatal_failure: bool, partial_failure: bool) -> str:
 def _telegram_delivery_totals(
     *,
     general_notifications_sent: int,
+    general_messages_sent: int,
     general_message_parts_sent: int,
     general_notifications_failed: int,
     security_incidents_sent: int,
     security_incidents_failed: int,
     security_batches_sent: int,
+    security_messages_sent: int,
     security_message_parts_sent: int,
 ) -> dict[str, int]:
     return {
         "telegram_notifications_sent": (
             general_notifications_sent + security_incidents_sent
         ),
-        "telegram_messages_sent": (
+        "telegram_messages_sent": general_messages_sent + security_messages_sent,
+        "telegram_message_parts_sent": (
             general_message_parts_sent + security_message_parts_sent
         ),
         "telegram_notifications_failed": (
             general_notifications_failed + security_incidents_failed
         ),
         "general_article_notifications_sent": general_notifications_sent,
+        "general_article_telegram_messages_sent": general_messages_sent,
         "security_incidents_delivered": security_incidents_sent,
+        "security_telegram_messages_sent": security_messages_sent,
         "security_notification_batches_sent": security_batches_sent,
         "general_article_notifications_failed": general_notifications_failed,
         "security_incidents_failed": security_incidents_failed,
@@ -300,6 +314,12 @@ def _select_diverse_candidates(
         for category in canonical_categories
         if category in categories
     ]
+    category_cap = (
+        limit
+        if len(category_names) < 2
+        else max(1, (limit + 1) // 2)
+    )
+    selected_by_category: dict[str, int] = {}
     round_index = 0
 
     while len(selected) < limit:
@@ -309,6 +329,8 @@ def _select_diverse_candidates(
         for category in category_names:
 
             publishers = categories[category]
+            if selected_by_category.get(category, 0) >= category_cap:
+                continue
 
             candidates = [
                 (items[0], publisher)
@@ -329,6 +351,9 @@ def _select_diverse_candidates(
             selected_article = publishers[publisher].pop(0)
             selected_article["category"] = category
             selected.append(selected_article)
+            selected_by_category[category] = (
+                selected_by_category.get(category, 0) + 1
+            )
 
             added = True
 
@@ -713,9 +738,7 @@ def _priority_first_candidates(
             continue
         seen.add(fingerprint)
 
-        ranking = score_importance(article)
         eligibility = dict(article)
-        eligibility.update(ranking)
         eligibility["freshness_status"] = freshness_status(
             eligibility,
             max_age_hours,
@@ -741,6 +764,9 @@ def _priority_first_candidates(
         )
         category = inferred_category or "unknown"
         eligibility["category"] = category
+        article["category"] = category
+        ranking = score_importance(eligibility)
+        eligibility.update(ranking)
         article["category"] = category
         decision = classify_notification(eligibility)
         priority = str(decision.get("priority") or "P3").upper()
@@ -1151,11 +1177,10 @@ def collect_news(
     db.set_state("last_global_collection_completed", utc_now())
     db.set_state("last_global_collection_new_articles", queue_result["enqueued"])
     db.set_state("last_global_collection_duplicates_rejected", duplicates_rejected)
-    category_counts = {
-        category: 0 for category in CANONICAL_CATEGORIES
-    }
+    category_counts = {category: 0 for category in CANONICAL_CATEGORIES}
+    category_counts["Uncategorized"] = 0
     for article in articles:
-        category = _metric_category(article.get("category"))
+        category = _article_subject_category(article)
         category_counts[category] = category_counts.get(category, 0) + 1
     db.set_state(
         "last_collection_articles_discovered_by_category",
@@ -1164,15 +1189,91 @@ def collect_news(
     selected_by_category = {
         category: 0 for category in CANONICAL_GENERAL_CATEGORIES
     }
+    selected_by_category["Uncategorized"] = 0
     new_by_category = {category: 0 for category in selected_by_category}
     for article in unseen:
-        category = _metric_category(article.get("category"))
+        category = _article_subject_category(article)
         new_by_category[category] = new_by_category.get(category, 0) + 1
     for article in selected:
-        category = _metric_category(article.get("category"))
+        category = _article_subject_category(article)
         selected_by_category[category] = (
             selected_by_category.get(category, 0) + 1
         )
+
+    collection_stages = {
+        category: {
+            "discovered": 0,
+            "normalized": 0,
+            "new": 0,
+            "fresh": 0,
+            "qualified": 0,
+            "rejected": 0,
+            "selected": 0,
+            "digest_selected": 0,
+            "persisted": 0,
+            "queue_duplicates": 0,
+            "queue_rejected": 0,
+        }
+        for category in (
+            set(CANONICAL_GENERAL_CATEGORIES) | {"Uncategorized"}
+        )
+    }
+
+    def increment_stage(article: dict, stage: str) -> None:
+        category = _article_subject_category(article)
+        category_stages = collection_stages.setdefault(
+            category,
+            {key: 0 for key in next(iter(collection_stages.values()))},
+        )
+        category_stages[stage] += 1
+
+    for article in articles:
+        increment_stage(article, "discovered")
+    for article in unique.values():
+        increment_stage(article, "normalized")
+        if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
+            increment_stage(article, "fresh")
+    for article in unseen:
+        increment_stage(article, "new")
+    for category, count in priority_by_category.items():
+        category = normalize_category(category) or "Uncategorized"
+        category_stages = collection_stages.setdefault(
+            category,
+            {key: 0 for key in next(iter(collection_stages.values()))},
+        )
+        category_stages["qualified"] += count
+    for article in selected:
+        increment_stage(article, "selected")
+        if article.get("notification_decision") == "DIGEST":
+            increment_stage(article, "digest_selected")
+    for category, stages in collection_stages.items():
+        stages["rejected"] = max(
+            0,
+            stages["discovered"] - stages["qualified"],
+        )
+    for category, queue_stages in (
+        queue_result.get("by_category", {}).items()
+        if isinstance(queue_result.get("by_category"), dict)
+        else ()
+    ):
+        category = normalize_category(category) or "Uncategorized"
+        category_stages = collection_stages.setdefault(
+            category,
+            {key: 0 for key in next(iter(collection_stages.values()))},
+        )
+        category_stages["persisted"] = (
+            queue_stages.get("enqueued", 0)
+            + queue_stages.get("updated", 0)
+        )
+        category_stages["queue_duplicates"] = queue_stages.get(
+            "duplicates",
+            0,
+        )
+        category_stages["queue_rejected"] = queue_stages.get("rejected", 0)
+    db.set_state(
+        "last_collection_candidate_stages_by_category",
+        collection_stages,
+    )
     db.set_state(
         "last_collection_articles_new_by_category",
         new_by_category,
@@ -1460,10 +1561,6 @@ def process_article(
 
         return False
 
-    ranking = score_importance(article)
-
-    status = verification_status(article)
-
     original_title = article.get("title", "")
     original_category = article.get("category", "")
     inferred_category = infer_primary_category(
@@ -1472,10 +1569,9 @@ def process_article(
         article.get("content"),
         original_category,
     )
-    if inferred_category:
-        article["category"] = inferred_category
-    else:
-        article["category"] = "unknown"
+    article["category"] = inferred_category or "unknown"
+    ranking = score_importance(article)
+    status = verification_status(article)
 
     try:
 
@@ -1803,6 +1899,8 @@ def deliver_pending_notifications(
                 category,
             )
             message_ids = telegram.send_article(article)
+            messages_sent += len(message_ids)
+            category_metrics["messages_sent"] += len(message_ids)
             LOG.info(
                 "[NOTIFICATION] Telegram send confirmed execution_id=%s article_id=%s "
                 "notification_id=%s category=%s message_ids=%s",
@@ -1876,9 +1974,7 @@ def deliver_pending_notifications(
             )
 
             delivered += 1
-            messages_sent += len(message_ids)
             category_metrics["sent"] += 1
-            category_metrics["messages_sent"] += len(message_ids)
 
             _record_health(
                 db,
@@ -2888,6 +2984,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
         delivery_totals = _telegram_delivery_totals(
             general_notifications_sent=delivered,
+            general_messages_sent=general_message_parts_sent,
             general_message_parts_sent=general_message_parts_sent,
             general_notifications_failed=db.get_state(
                 "last_notification_delivery_failed",
@@ -2901,6 +2998,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             security_batches_sent=security_metrics.get(
                 "security_notification_batches_sent",
                 security_metrics.get("security_alerts_delivered", 0),
+            ),
+            security_messages_sent=security_metrics.get(
+                "security_telegram_message_parts_sent",
+                0,
             ),
             security_message_parts_sent=security_metrics.get(
                 "security_telegram_message_parts_sent",
@@ -2955,6 +3056,10 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "last_collection_candidates_selected_by_category",
             {},
         )
+        collection_stages = db.get_state(
+            "last_collection_candidate_stages_by_category",
+            {},
+        )
         delivery_by_category = db.get_state(
             "last_notification_delivery_by_category",
             {},
@@ -2962,6 +3067,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         category_names = (
             set(CANONICAL_GENERAL_CATEGORIES)
             | set(discovered_by_category)
+            | set(collection_stages)
             | set(classification_by_category)
             | set(delivery_by_category)
         )
@@ -2971,6 +3077,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "new": new_by_category.get(category, 0),
                 "candidates_selected": selected_by_category.get(category, 0),
                 "queue": queue_by_category.get(category, {}),
+                "collection_stages": collection_stages.get(category, {}),
                 **classification_by_category.get(category, {}),
                 **delivery_by_category.get(category, {}),
             }
@@ -3173,7 +3280,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             ),
             "article_notifications_by_category": article_notification_by_category,
             "telegram_message_parts_sent": delivery_totals[
-                "telegram_messages_sent"
+                "telegram_message_parts_sent"
             ],
             "security_alerts_detected": security_metrics["security_alerts_detected"],
             "security_alerts_delivered": security_metrics.get(
@@ -3504,6 +3611,9 @@ def run_digest(
                 window_end,
                 [],
                 "failed",
+                eligible_article_count=len(eligible),
+                selected_article_count=0,
+                included_article_count=0,
             )
             raise
 
@@ -3534,6 +3644,9 @@ def run_digest(
                 "sent",
                 text=text,
                 messages=message_chunks,
+                eligible_article_count=len(eligible),
+                selected_article_count=len(digest_articles),
+                included_article_count=len(digest_articles),
             )
 
             db.mark_digest_articles([
@@ -3558,19 +3671,28 @@ def run_digest(
                 now,
                 [],
                 "failed",
+                eligible_article_count=len(eligible),
+                selected_article_count=len(digest_articles),
+                included_article_count=0,
             )
 
             raise
 
         LOG.info(
-            "Sent %s digest with %d articles",
+            "Sent %s digest eligible_articles=%d selected_articles=%d "
+            "included_articles=%d",
             digest_type,
+            len(eligible),
+            len(digest_articles),
             len(digest_articles),
         )
 
         return {
             "status": "succeeded" if digest_articles else "no_new_articles",
             "article_count": len(digest_articles),
+            "eligible_article_count": len(eligible),
+            "selected_article_count": len(digest_articles),
+            "included_article_count": len(digest_articles),
             "period_start": window_start.isoformat(),
             "period_end": end.isoformat(),
         }

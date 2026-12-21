@@ -63,20 +63,54 @@ class FakeTelegram:
 def test_telegram_metrics_separate_notification_units_from_message_parts():
     totals = main._telegram_delivery_totals(
         general_notifications_sent=1,
+        general_messages_sent=3,
         general_message_parts_sent=2,
         general_notifications_failed=3,
         security_incidents_sent=2,
         security_incidents_failed=1,
         security_batches_sent=1,
+        security_messages_sent=4,
         security_message_parts_sent=4,
     )
 
     assert totals["telegram_notifications_sent"] == 3
-    assert totals["telegram_messages_sent"] == 6
+    assert totals["telegram_messages_sent"] == 7
+    assert totals["telegram_message_parts_sent"] == 6
     assert totals["telegram_notifications_failed"] == 4
     assert totals["general_article_notifications_sent"] == 1
+    assert totals["general_article_telegram_messages_sent"] == 3
     assert totals["security_incidents_delivered"] == 2
+    assert totals["security_telegram_messages_sent"] == 4
     assert totals["security_notification_batches_sent"] == 1
+
+
+def test_confirmed_telegram_send_is_counted_when_status_persistence_fails():
+    class PersistenceFailureDB(FakeDB):
+        def update_notification(
+            self,
+            article_id,
+            notification_type,
+            status,
+            message_ids=None,
+            error=None,
+        ):
+            if status == "sent":
+                raise RuntimeError("database unavailable")
+            super().update_notification(
+                article_id,
+                notification_type,
+                status,
+                message_ids,
+                error,
+            )
+
+    db = PersistenceFailureDB()
+    db.articles = [{"article_id": "one", "title": "Delivered", "importance": "HIGH"}]
+
+    assert deliver_pending_notifications(db, FakeTelegram()) == 0
+    assert db.states["last_notification_delivery_messages_sent"] == 1
+    assert db.states["last_notification_delivery_failed"] == 1
+    assert db.states["last_notification_delivery_state_update_failures"] == 1
 
 
 def test_notification_failures_are_recorded_and_retried_without_stopping_batch():

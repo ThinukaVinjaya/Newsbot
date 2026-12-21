@@ -53,6 +53,20 @@ Telegram does not provide a general idempotency key for `sendMessage`; if
 Telegram accepts a message but the response or subsequent database update is
 lost, a retry can produce a duplicate.
 
+Execution metrics use different units intentionally:
+
+- General article notification counts represent article notifications; security
+  incident counts represent incidents. `telegram_notifications_sent` is their
+  combined compatibility total, while the component metrics remain separate.
+- `telegram_messages_sent` counts confirmed Telegram messages, independent of
+  whether MongoDB later persisted the notification state.
+  `telegram_message_parts_sent` counts delivered content chunks; each chunk is
+  currently one Telegram message.
+- Digest `eligible_article_count` is the bilingual, source-linked DIGEST set;
+  `selected_article_count` is what the formatter chose; and
+  `included_article_count` is nonzero only after successful delivery and
+  persistence. Failed sends remain recoverable and do not mark articles sent.
+
 ## Sources
 
 General sources are configured in [`config/sources.yaml`](./config/sources.yaml)

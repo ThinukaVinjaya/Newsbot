@@ -661,8 +661,23 @@ class MongoDBService:
             .limit(limit)
         )
 
-    def enqueue_articles(self, articles: list[dict]) -> dict[str, int]:
+    def enqueue_articles(self, articles: list[dict]) -> dict[str, object]:
         enqueued = existing = updated = duplicates = rejected = 0
+        by_category: dict[str, dict[str, int]] = {}
+
+        def record(category: str, field: str) -> None:
+            category_metrics = by_category.setdefault(
+                category,
+                {
+                    "enqueued": 0,
+                    "updated": 0,
+                    "existing": 0,
+                    "duplicates": 0,
+                    "rejected": 0,
+                },
+            )
+            category_metrics[field] += 1
+
         now = utc_now()
         queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
         max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
@@ -675,17 +690,20 @@ class MongoDBService:
         )
         find_existing = getattr(self.article_queue, "find_one", None)
         for article in articles:
+            category = normalize_category(article.get("category")) or "Uncategorized"
             url = article.get("original_url") or article.get("url")
             try:
                 normalized = normalize_url(str(url or ""))
             except ValueError:
                 rejected += 1
+                record(category, "rejected")
                 continue
             freshness_timestamp, freshness_reference_type = freshness_reference(
                 article
             )
             if freshness_timestamp is None:
                 rejected += 1
+                record(category, "rejected")
                 continue
             age_seconds = (now - freshness_timestamp).total_seconds()
             if (
@@ -693,10 +711,8 @@ class MongoDBService:
                 or age_seconds < -6 * 3600
             ):
                 rejected += 1
+                record(category, "rejected")
                 continue
-            category = normalize_category(article.get("category")) or str(
-                article.get("category") or ""
-            ).strip()
             ranking = score_importance({**article, "category": category})
             published_at = normalize_datetime(article.get("published_at"))
             updated_at = normalize_datetime(
@@ -818,6 +834,7 @@ class MongoDBService:
                     )
                     if getattr(result, "matched_count", 0):
                         updated += 1
+                        record(category, "updated")
                         self.record_article_fingerprint(
                             document,
                             refresh_expiry=False,
@@ -825,6 +842,8 @@ class MongoDBService:
                         continue
                 existing += 1
                 duplicates += 1
+                record(category, "existing")
+                record(category, "duplicates")
                 self.record_article_fingerprint(
                     existing_document,
                     refresh_expiry=False,
@@ -832,6 +851,7 @@ class MongoDBService:
                 continue
             if active_queue_count >= queue_max_size:
                 rejected += 1
+                record(category, "rejected")
                 continue
             try:
                 result = self.article_queue.update_one(
@@ -841,6 +861,8 @@ class MongoDBService:
                 )
             except DuplicateKeyError:
                 duplicates += 1
+                record(category, "existing")
+                record(category, "duplicates")
                 self.record_article_fingerprint(
                     document,
                     refresh_expiry=False,
@@ -848,6 +870,7 @@ class MongoDBService:
                 continue
             except Exception as exc:
                 rejected += 1
+                record(category, "rejected")
                 LOG.error(
                     "[QUEUE] Persistence failed article_id=%s normalized_url=%s error=%s",
                     document["article_id"],
@@ -858,6 +881,7 @@ class MongoDBService:
             acknowledged = getattr(result, "acknowledged", True)
             if not acknowledged:
                 rejected += 1
+                record(category, "rejected")
                 LOG.error(
                     "[QUEUE] Unacknowledged persistence result article_id=%s",
                     document["article_id"],
@@ -869,10 +893,13 @@ class MongoDBService:
             )
             if result.upserted_id is not None:
                 enqueued += 1
+                record(category, "enqueued")
                 active_queue_count += 1
             else:
                 existing += 1
                 duplicates += 1
+                record(category, "existing")
+                record(category, "duplicates")
         return {
             "enqueued": enqueued,
             "inserted": enqueued,
@@ -880,6 +907,7 @@ class MongoDBService:
             "updated": updated,
             "duplicates": duplicates,
             "rejected": rejected,
+            "by_category": by_category,
         }
 
     def claim_queued_articles(
@@ -1702,11 +1730,21 @@ class MongoDBService:
         if lease_seconds < 1 or max_attempts < 1:
             raise ValueError("Alert lease and retry limit must be positive")
         now = now or utc_now()
+        expired_or_missing_lease = {
+            "$or": [
+                {"delivery_lease_until": {"$type": "date", "$lte": now}},
+                {"delivery_lease_until": {"$exists": False}},
+                {"delivery_lease_until": None},
+                {"delivery_lease_until": {"$not": {"$type": "date"}}},
+            ]
+        }
         self.security_alerts.update_many(
             {
-                "delivery_status": "SENDING",
-                "delivery_lease_until": {"$lte": now},
-                "delivery_attempts": {"$gte": max_attempts},
+                "$and": [
+                    {"delivery_status": "SENDING"},
+                    expired_or_missing_lease,
+                    {"delivery_attempts": {"$gte": max_attempts}},
+                ]
             },
             {
                 "$set": {
@@ -1718,16 +1756,38 @@ class MongoDBService:
             },
         )
         eligible = {
-            "$or": [
+            "$and": [
                 {
-                    "delivery_status": {"$in": ["PENDING", "RETRY"]},
-                    "next_retry_at": {"$lte": now},
-                    "delivery_attempts": {"$lt": max_attempts},
+                    "$or": [
+                        {
+                            "$and": [
+                                {
+                                    "delivery_status": {
+                                        "$in": ["PENDING", "RETRY"]
+                                    }
+                                },
+                                {
+                                    "$or": [
+                                        {"next_retry_at": {"$lte": now}},
+                                        {"next_retry_at": {"$exists": False}},
+                                        {"next_retry_at": None},
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "$and": [
+                                {"delivery_status": "SENDING"},
+                                expired_or_missing_lease,
+                            ]
+                        },
+                    ]
                 },
                 {
-                    "delivery_status": "SENDING",
-                    "delivery_lease_until": {"$lte": now},
-                    "delivery_attempts": {"$lt": max_attempts},
+                    "$or": [
+                        {"delivery_attempts": {"$lt": max_attempts}},
+                        {"delivery_attempts": {"$exists": False}},
+                    ]
                 },
             ]
         }
@@ -1770,6 +1830,7 @@ class MongoDBService:
                     "delivery_status": "PENDING",
                     "next_retry_at": now,
                 },
+                "$inc": {"delivery_attempts": -1},
                 "$unset": {"delivery_lease_until": ""},
             },
         )
@@ -3039,6 +3100,9 @@ class MongoDBService:
         status: str,
         text: str = "",
         messages: list[str] | None = None,
+        eligible_article_count: int | None = None,
+        selected_article_count: int | None = None,
+        included_article_count: int | None = None,
     ) -> None:
 
         digest_update = {
@@ -3051,6 +3115,12 @@ class MongoDBService:
         }
         if messages is not None:
             digest_update["messages"] = messages
+        if eligible_article_count is not None:
+            digest_update["eligible_article_count"] = eligible_article_count
+        if selected_article_count is not None:
+            digest_update["selected_article_count"] = selected_article_count
+        if included_article_count is not None:
+            digest_update["included_article_count"] = included_article_count
 
         self.digests.update_one(
             {

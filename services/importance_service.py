@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import re
 
-from services.category_service import infer_primary_category, normalize_category
+from services.category_service import (
+    category_subject_match,
+    infer_primary_category,
+    normalize_category,
+)
 
 CATEGORY_RELEVANCE_PATTERNS = {
     "AI": re.compile(
         r"\b(ai|artificial intelligence|machine learning|deep learning|"
-        r"neural network|language model|llm|foundation model|openai|"
-        r"deepmind|gemini|claude|gpt|hugging face)\b",
+        r"neural network|language model|llm|foundation model|gemini|"
+        r"claude|gpt(?:-[\w.]+)?)\b",
         re.I,
     ),
     "Technology": re.compile(
@@ -337,8 +341,19 @@ def classify_notification(article: dict) -> dict[str, object]:
     )
     relevant = bool(
         category
-        and category in CATEGORY_RELEVANCE_PATTERNS
-        and CATEGORY_RELEVANCE_PATTERNS[category].search(text)
+        and (
+            category_subject_match(category, text)
+            if category in {
+                "AI",
+                "Technology",
+                "Automation & Robotics",
+                "Astronomy & Space",
+            }
+            else (
+                category in CATEGORY_RELEVANCE_PATTERNS
+                and CATEGORY_RELEVANCE_PATTERNS[category].search(text)
+            )
+        )
     )
     verification = str(
         article.get("verification_status") or "UNKNOWN"
@@ -406,7 +421,11 @@ def classify_notification(article: dict) -> dict[str, object]:
 
     promotional_text = re.compile(
         r"\b(best deal|buy now|sale|discount|coupon|shopping|"
-        r"price drop|black friday|affiliate|promo code)\b",
+        r"price drop|black friday|affiliate|promo code|limited[- ]time "
+        r"offer|free trial|request (?:a )?demo|book (?:a )?demo|"
+        r"contact (?:our|the) sales team|request (?:a )?quote|"
+        r"we(?:'|’)re hiring|job opening|career opportunity|"
+        r"apply now|join our team)\b",
         re.I,
     )
     if promotional_text.search(text):
