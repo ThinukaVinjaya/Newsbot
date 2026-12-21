@@ -1295,3 +1295,339 @@ def test_collection_stages_known_fresh_reconciles_normalized_fresh_vs_fresh(monk
     assert ai_stages["known_fresh"] == 1
     assert ai_stages["fresh"] == 1
     assert ai_stages["normalized_fresh"] == ai_stages["known_fresh"] + ai_stages["fresh"]
+
+
+def test_select_diverse_candidates_prevents_ai_monopolization():
+    now = utc_now()
+    candidates = [
+        {
+            "article_id": f"ai-{i}",
+            "title": f"AI Model Release {i}",
+            "url": f"https://example.com/ai-{i}",
+            "category": "AI",
+            "publisher": f"AI Pub {i}",
+            "published_at": now - timedelta(minutes=i + 1),
+        }
+        for i in range(10)
+    ]
+    for category in ("Technology", "Automation & Robotics", "Astronomy & Space"):
+        candidates.append({
+            "article_id": f"{category}-1",
+            "title": f"{category} Breakthrough",
+            "url": f"https://example.com/{category.lower().replace(' ', '-')}-1",
+            "category": category,
+            "publisher": f"{category} Pub",
+            "published_at": now - timedelta(minutes=20),
+        })
+
+    selected = main._select_diverse_candidates(candidates, limit=6)
+    selected_categories = {item["category"] for item in selected}
+    assert selected_categories == {
+        "AI",
+        "Technology",
+        "Automation & Robotics",
+        "Astronomy & Space",
+    }
+    assert sum(1 for item in selected if item["category"] == "AI") <= 3
+
+
+def test_digest_human_stories_robotics_article_persists_without_immediate_send(monkeypatch):
+    saved_articles = {}
+    persisted_notifications = []
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def find_existing_article(self, _article):
+            return None
+
+        def find_similar_articles(self, _article):
+            return []
+
+        def is_duplicate(self, _article):
+            return False
+
+        def save_article(self, article):
+            inserted = article["article_id"] not in saved_articles
+            doc = dict(article)
+            saved_articles[article["article_id"]] = doc
+            return doc, inserted
+
+        def persist_immediate_notification(self, article):
+            persisted_notifications.append(dict(article))
+            return {"notification_id": f"immediate:{article['article_id']}"}, True
+
+        def get_articles_for_period(self, window_start, window_end, limit=120, include_sent=False):
+            return [
+                dict(item)
+                for item in saved_articles.values()
+                if item.get("daily_digest_status") == "eligible"
+                and item.get("published_at")
+                and window_start <= item["published_at"] <= window_end
+            ][:limit]
+
+    class FakeGemini:
+        def analyze_general_news(self, _article, verification_status):
+            payload = _valid_general_gemini_payload(
+                title="Human Stories Behind the Robot: the human doubt behind intelligent robots",
+                category="Automation & Robotics",
+                delivery_decision="DIGEST",
+                subject="Human perspectives on intelligent robotics",
+                relevance_reason="Insightful commentary suited for daily/weekly robotics digest.",
+            )
+            payload["verification_status"] = verification_status
+            return payload
+
+    monkeypatch.setattr(
+        main,
+        "extract_article",
+        lambda url, **_kw: {
+            "content": "Engineers and ethicists reflect on human trust and doubt around intelligent robots.",
+            "content_status": "full_article",
+        },
+    )
+    monkeypatch.setattr(main, "verification_status", lambda _art: "SINGLE_SOURCE")
+
+    now = utc_now()
+    article = {
+        "article_id": "robotics-digest-1",
+        "title": "Human Stories Behind the Robot: the human doubt behind intelligent robots",
+        "url": "https://example.com/human-stories-robot",
+        "normalized_url": "https://example.com/human-stories-robot",
+        "source": "Robotics Feed",
+        "category": "Automation & Robotics",
+        "published_at": now - timedelta(hours=3),
+        "description": "Engineers reflect on human trust and doubt around intelligent robots.",
+    }
+    db = FakeDB()
+    assert main.process_article(article, db, FakeGemini(), max_age_hours=48, execution_id="exec-rob") is True
+    persisted = saved_articles["robotics-digest-1"]
+    assert persisted["category"] == "Automation & Robotics"
+    assert persisted["notification_decision"] == "DIGEST"
+    assert persisted["daily_digest_status"] == "eligible"
+    assert persisted["weekly_digest_status"] == "eligible"
+    assert persisted_notifications == []
+    assert len(db.get_articles_for_period(now - timedelta(hours=24), now + timedelta(minutes=1))) == 1
+    assert len(db.get_articles_for_period(now - timedelta(days=7), now + timedelta(minutes=1))) == 1
+
+
+def test_queue_retry_recovery_after_503_exhaustion_succeeds_without_duplicates(monkeypatch):
+    queue = [
+        {
+            "article_id": "retry-ai-1",
+            "url": "https://example.com/retry-ai-1",
+            "normalized_url": "https://example.com/retry-ai-1",
+            "title": "AI Infrastructure Update",
+            "category": "AI",
+            "status": "PENDING",
+            "processing_attempts": 0,
+            "published_at": utc_now() - timedelta(hours=2),
+            "description": "Detailed AI infrastructure update for engineering teams.",
+        }
+    ]
+    notifications = {}
+    saved_articles = {}
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def is_gemini_circuit_open(self):
+            return False
+
+        def claim_queued_articles(self, *_args, **_kwargs):
+            claimed = []
+            for item in queue:
+                if item["status"] in {"PENDING", "RETRY"}:
+                    item["status"] = "PROCESSING"
+                    item["processing_attempts"] += 1
+                    claimed.append(dict(item))
+            return claimed
+
+        def finish_queued_article(self, article_id_value, *, succeeded, **_kwargs):
+            for item in queue:
+                if item["article_id"] == article_id_value:
+                    item["status"] = "PROCESSED" if succeeded else "RETRY"
+                    return item["status"]
+            return "FAILED"
+
+        def get_pending_notification_count(self):
+            return sum(1 for n in notifications.values() if n["status"] in {"PENDING", "RETRY"})
+
+        def get_article_queue_metrics(self):
+            return {
+                "pending": sum(1 for i in queue if i["status"] == "PENDING"),
+                "processing": sum(1 for i in queue if i["status"] == "PROCESSING"),
+                "retry": sum(1 for i in queue if i["status"] == "RETRY"),
+                "failed": sum(1 for i in queue if i["status"] == "FAILED"),
+                "processed": sum(1 for i in queue if i["status"] == "PROCESSED"),
+            }
+
+    calls = 0
+
+    def flaky_process(article, *_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("temporary Gemini service failure (HTTP 503)")
+        aid = article["article_id"]
+        saved_articles[aid] = dict(article)
+        nid = f"immediate:{aid}"
+        created = nid not in notifications
+        if created:
+            notifications[nid] = {"notification_id": nid, "status": "PENDING"}
+        article["category"] = "AI"
+        article["notification_decision"] = "SEND_NOW"
+        article["notification_persistence_attempted"] = True
+        article["notification_persisted"] = True
+        article["notification_created"] = created
+        article["notification_id"] = nid
+        article["article_persisted"] = True
+        article["freshness_status"] = "fresh"
+        return True
+
+    monkeypatch.setattr(main, "collect_news", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(main, "process_article", flaky_process)
+
+    settings = SimpleNamespace(
+        gemini_api_key="k",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_max_attempts=3,
+        gemini_retry_base_delay_seconds=1.0,
+        gemini_retry_max_delay_seconds=8.0,
+        gemini_max_concurrency=2,
+        gemini_request_timeout_ms=20000,
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_queue_lease_seconds=900,
+        news_queue_max_retries=5,
+    )
+    db = FakeDB()
+    run1 = main.run_general_news_pipeline({}, settings, db, None, "exec-retry-1")
+    assert run1["status"] == "partial_failure"
+    assert run1["articles_processing_failed"] == 1
+    assert queue[0]["status"] == "RETRY"
+    assert notifications == {}
+
+    run2 = main.run_general_news_pipeline({}, settings, db, None, "exec-retry-2")
+    assert run2["status"] == "success"
+    assert run2["articles_processing_succeeded"] == 1
+    assert queue[0]["status"] == "PROCESSED"
+    assert len(notifications) == 1
+
+
+def test_security_detection_outcomes_traceable_when_two_detected_zero_selected():
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+            self.health = []
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, record):
+            self.health.append(record)
+
+        def enqueue_security_alerts(self, _alerts):
+            return {
+                "enqueued": 0,
+                "duplicates": 1,
+                "suppressed": 1,
+                "updated": 0,
+                "severity_escalated": 0,
+                "outcomes": [
+                    {
+                        "alert_id": "dup-alert-1",
+                        "identifier": "CVE-2026-0001",
+                        "severity": "ORANGE",
+                        "outcome": "suppressed_duplicate",
+                    }
+                ],
+            }
+
+        def enqueue_security_digest_items(self, items):
+            return {"enqueued": len(items)}
+
+        def claim_pending_security_alerts(self, limit=40):
+            return []
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 20}
+
+    now = utc_now()
+    two_alerts = [
+        {
+            "alert_id": "dup-alert-1",
+            "identifier": "CVE-2026-0001",
+            "threat": "CVE-2026-0001",
+            "severity": "ORANGE",
+            "cisa_known_exploited": True,
+            "affected_systems": ["VendorA Appliance", "VendorA Gateway"],
+            "protective_actions": ["Apply vendor security update."],
+            "sources": [{"source_id": "cisa_kev", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-0001"}],
+            "confidence_status": "VERIFIED",
+            "what_happened": "CISA added CVE-2026-0001 to KEV.",
+            "why_it_matters": "Known exploited vulnerability.",
+            "english_explanation": "Patch promptly.",
+            "sinhala_explanation": "ඉක්මනින් යාවත්කාලීන කරන්න.",
+            "detection_time": now,
+        },
+        {
+            "alert_id": "low-alert-2",
+            "identifier": "CVE-2026-0002",
+            "threat": "CVE-2026-0002",
+            "severity": "BLUE",
+            "affected_systems": [],
+            "protective_actions": [],
+            "sources": [{"source_id": "nvd_cve", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-0002"}],
+            "confidence_status": "VERIFIED",
+            "what_happened": "Minor advisory.",
+            "why_it_matters": "Limited impact.",
+            "english_explanation": "Monitor release notes.",
+            "sinhala_explanation": "නිකුතු සටහන් පරීක්ෂා කරන්න.",
+            "detection_time": now,
+        },
+    ]
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **_kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = b'{"vulnerabilities": []}' if "cisa" in url or "nvd" in url else b"<feed/>"
+            if "github.com" in url:
+                response._content = b"[]"
+            response._content_consumed = True
+            return response
+
+    db = FakeDB()
+    service = SecurityMonitorService(db, object(), session=FakeSession())
+    service._collect_cisa_kev = lambda _cursor: two_alerts
+    metrics = service.run()
+    assert metrics["security_alerts_detected"] == 2
+    assert metrics["security_events_selected"] == 0
+    assert metrics["security_alerts_failed"] == 20
+    outcomes = {item["identifier"]: item["outcome"] for item in metrics["security_detection_outcomes"]}
+    assert outcomes["CVE-2026-0001"] == "suppressed_duplicate"
+    assert outcomes["CVE-2026-0002"] == "below_threshold_skipped"

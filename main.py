@@ -2820,10 +2820,16 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             settings.max_articles_per_run,
         )
 
+        extra_health_log = db.get_state("last_collection_extra_source_health", [])
+        if not isinstance(extra_health_log, list):
+            extra_health_log = []
         LOG.info(
-            "Source health: %d healthy, %d failed",
-            sum(1 for item in health if item["ok"]),
-            sum(1 for item in health if not item["ok"]),
+            "RSS source health: %d healthy, %d failed "
+            "(extra_general_sources: %d healthy, %d failed)",
+            sum(1 for item in health if item.get("ok")),
+            sum(1 for item in health if not item.get("ok")),
+            sum(1 for item in extra_health_log if item.get("ok")),
+            sum(1 for item in extra_health_log if not item.get("ok")),
         )
 
         security_error = None
@@ -3162,7 +3168,19 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         security_sources_attempted = int(security_metrics.get("security_sources_attempted", 0))
         security_sources_failed = int(security_metrics.get("security_sources_failed", 0))
         security_sources_healthy = max(0, security_sources_attempted - security_sources_failed)
+        rss_sources_attempted = len(health)
+        rss_sources_healthy = sum(item.get("ok") is True for item in health)
+        rss_sources_failed = sum(item.get("ok") is False for item in health)
+        extra_general_sources_attempted = len(extra_health)
+        extra_general_sources_healthy = sum(item.get("ok") is True for item in extra_health)
+        extra_general_sources_failed = sum(item.get("ok") is False for item in extra_health)
         source_metrics = {
+            "rss_sources_attempted": rss_sources_attempted,
+            "rss_sources_healthy": rss_sources_healthy,
+            "rss_sources_failed": rss_sources_failed,
+            "extra_general_sources_attempted": extra_general_sources_attempted,
+            "extra_general_sources_healthy": extra_general_sources_healthy,
+            "extra_general_sources_failed": extra_general_sources_failed,
             "general_sources_attempted": general_sources_attempted,
             "general_sources_healthy": general_sources_healthy,
             "general_sources_failed": general_sources_failed,
