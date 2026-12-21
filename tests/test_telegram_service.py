@@ -214,5 +214,5 @@ def test_telegram_link_label_distinguishes_resolved_and_unresolved_google_urls()
     }))
     assert 'href="https://news.google.com/rss/articles/id"' in unresolved
     assert "Open available Google News source link" in unresolved
-    assert "Read original publisher article" in resolved
+    assert "Read original article (Publisher)" in resolved
 

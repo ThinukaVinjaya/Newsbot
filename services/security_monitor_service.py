@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlsplit
 
+import certifi
 import feedparser
 import requests
 import urllib3
@@ -162,6 +163,18 @@ class SecurityCancellation:
         self.check()
 
 
+SEVERITY_LABEL_MAP = {
+    "RED": "CRITICAL",
+    "ORANGE": "HIGH",
+    "BLUE": "MEDIUM",
+    "GREEN": "LOW",
+}
+
+
+def severity_label_for(severity: object) -> str:
+    return SEVERITY_LABEL_MAP.get(str(severity or "").upper(), "MEDIUM")
+
+
 def score_security_alert(alert: dict) -> dict:
     """Deterministic S0-S3 qualification; CVSS is only one impact hint."""
     text = " ".join(
@@ -171,28 +184,53 @@ def score_security_alert(alert: dict) -> dict:
 
     active = (
         alert.get("active_exploitation_verified") is True
-        or bool(ACTIVE_EXPLOITATION_PATTERN.search(text))
-        and not bool(NEGATED_EXPLOITATION_PATTERN.search(text))
+        or (
+            bool(ACTIVE_EXPLOITATION_PATTERN.search(text))
+            and not bool(NEGATED_EXPLOITATION_PATTERN.search(text))
+        )
     )
     zero_day = "zero-day" in text or "zero day" in text
     affected = alert.get("affected_systems") or alert.get("affected_products") or []
-    reach = 3 if len(affected) >= 2 or any(
-        term in text for term in (
+    widely_used = any(
+        term in text
+        for term in (
             "windows", "android", "chrome", "apple", "ios", "macos",
+            "linux kernel", "openssh", "openssl", "apache", "nginx",
+            "exchange", "sharepoint", "kubernetes", "docker",
             "github", "npm", "python", "google", "cloud",
         )
-    ) else 2 if affected else 1
-    impact = 3 if (
-        active or zero_day or "ransomware" in text
-        or "data breach" in text or "supply-chain" in text
-    ) else 2 if alert.get("cvss_score") is not None else 1
+    )
+    reach = 3 if len(affected) >= 2 or widely_used else 2 if affected else 1
+    cvss_score = None
+    if alert.get("cvss_score") is not None:
+        try:
+            cvss_score = float(alert["cvss_score"])
+        except (TypeError, ValueError):
+            cvss_score = None
+    has_high_impact_signal = (
+        active
+        or zero_day
+        or "ransomware" in text
+        or "data breach" in text
+        or "supply-chain" in text
+        or "remote code execution" in text
+        or "authentication bypass" in text
+    )
+    impact = (
+        3
+        if has_high_impact_signal
+        else 2
+        if (cvss_score is not None and cvss_score >= 7.0)
+        or alert.get("cisa_known_exploited") is True
+        else 1
+    )
     relevance = 3 if reach >= 2 else 1
     actions = alert.get("protective_actions") or alert.get("english_actions") or []
     actionability = 3 if actions else 1
     sources = alert.get("sources") or []
     evidence = 3 if len(sources) >= 2 else 2 if sources else 0
     novel = 1 if alert.get("what_changed") or alert.get("detection_time") else 0
-    urgency = 3 if active or zero_day else 2 if actions else 1
+    urgency = 3 if active or zero_day else 2 if (actions and impact >= 2) else 1
 
     exploitation_score = 3 if active else 0
     weighted = (
@@ -247,19 +285,29 @@ def qualify_security_alert(alert: dict) -> dict:
     alert["security_level"] = qualification["level"]
     alert["security_qualification_score"] = qualification["score"]
     alert["security_score_dimensions"] = qualification["dimensions"]
+    alert["severity_label"] = severity_label_for(alert.get("severity"))
     return alert
 
 
 def filter_security_alerts(alerts: list[dict]) -> dict:
+    """Separate immediate alerts (S0/S1) from digest items (S2) and low/ignored (S3/IGNORE)."""
     qualified = []
+    digest_items = []
     counts = {"S0": 0, "S1": 0, "S2": 0, "S3": 0, "IGNORE": 0}
     for raw_alert in alerts:
         alert = qualify_security_alert(raw_alert)
         level = alert["security_level"]
         counts[level] = counts.get(level, 0) + 1
         if level in {"S0", "S1"}:
+            alert["delivery_route"] = "IMMEDIATE"
             qualified.append(alert)
-    return {"alerts": qualified, "counts": counts}
+        elif level == "S2":
+            alert["delivery_route"] = "DIGEST"
+            digest_items.append(alert)
+        elif alert.get("severity") == "GREEN" and alert.get("resolved_verified") is True:
+            alert["delivery_route"] = "IMMEDIATE"
+            qualified.append(alert)
+    return {"alerts": qualified, "digest_items": digest_items, "counts": counts}
 
 
 def classify_security_event(event: dict) -> str:
@@ -755,6 +803,7 @@ class SecurityMonitorService:
                     assert_hostname=hostname,
                     server_hostname=hostname,
                     cert_reqs="CERT_REQUIRED",
+                    ca_certs=certifi.where(),
                 )
             else:
                 pool = urllib3.HTTPConnectionPool(host=address, port=port)
@@ -1282,6 +1331,7 @@ class SecurityMonitorService:
     def _persist(self, alert: dict) -> dict:
         self.cancellation.check()
         alert["severity"] = classify_security_event(alert)
+        alert["severity_label"] = severity_label_for(alert["severity"])
         alert["confidence_status"], alert["confidence_basis"] = (
             _confidence_assessment(alert)
         )
@@ -1427,6 +1477,9 @@ class SecurityMonitorService:
         alerts_queued = 0
         attempted = 0
         failed_sources = 0
+        severity_counts = {"S0": 0, "S1": 0, "S2": 0, "S3": 0, "IGNORE": 0}
+        evidence_counts = {"VERIFIED": 0, "CORROBORATED": 0, "UNCONFIRMED": 0, "DISPUTED": 0}
+        digest_retained = 0
         for source in SECURITY_SOURCES:
             self.cancellation.check()
             cursor = _to_utc(
@@ -1445,9 +1498,24 @@ class SecurityMonitorService:
             if alerts:
                 self.cancellation.check()
                 filtered = filter_security_alerts(alerts)
+                for level, count in filtered.get("counts", {}).items():
+                    severity_counts[level] = severity_counts.get(level, 0) + count
+                for alert in alerts:
+                    label = str(alert.get("confidence_status") or "UNCONFIRMED").upper()
+                    evidence_counts[label] = evidence_counts.get(label, 0) + 1
                 qualified_alerts = filtered["alerts"]
+                digest_items = filtered.get("digest_items", [])
                 self.cancellation.check()
                 persisted = self.database.enqueue_security_alerts(qualified_alerts)
+                if digest_items:
+                    digest_writer = getattr(
+                        self.database,
+                        "enqueue_security_digest_items",
+                        None,
+                    )
+                    if callable(digest_writer):
+                        digest_result = digest_writer(digest_items)
+                        digest_retained += int(digest_result.get("enqueued", 0))
                 detected += len(alerts)
                 unique_incident_ids.update(
                     alert["alert_id"] for alert in alerts if alert.get("alert_id")
@@ -1543,6 +1611,9 @@ class SecurityMonitorService:
             "green_alerts_delivered": delivery["green"],
             "security_events_selected": delivery["selected"],
             "security_events_retained": delivery["retained"],
+            "security_digest_items_retained": digest_retained,
+            "security_severity_distribution": severity_counts,
+            "security_evidence_distribution": evidence_counts,
         }
         self.database.set_state("last_security_run_metrics", metrics)
         return metrics

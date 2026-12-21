@@ -24,7 +24,7 @@ def test_candidate_selection_round_robins_categories_and_publishers():
     }
 
 
-def test_candidate_importance_is_scored_after_subject_category_inference():
+def test_candidate_screening_infers_subject_category_without_priority_gate():
     article = {
         "title": "OpenAI releases its new frontier model",
         "url": "https://example.com/frontier-model",
@@ -45,15 +45,17 @@ def test_candidate_importance_is_scored_after_subject_category_inference():
         "verification_status": "PRIMARY_SOURCE",
     }
 
-    qualified, _counts, _by_category = main._priority_first_candidates(
+    qualified, counts, _by_category = main._screen_general_candidates(
         [article],
         digest_max_count=10,
     )
 
     assert len(qualified) == 1
     assert qualified[0]["category"] == "AI"
-    assert qualified[0]["importance"] == "HIGH"
-    assert qualified[0]["priority"] == "P1"
+    assert qualified[0]["notification_decision"] == "SEND_NOW"
+    assert counts["SEND_NOW"] == 1
+    assert "priority" not in qualified[0]
+    assert "importance_score" not in qualified[0]
 
 
 def test_current_technology_story_can_qualify_for_the_candidate_queue():
@@ -78,7 +80,7 @@ def test_current_technology_story_can_qualify_for_the_candidate_queue():
         "verification_status": "PRIMARY_SOURCE",
     }
 
-    qualified, _counts, by_category = main._priority_first_candidates(
+    qualified, _counts, by_category = main._screen_general_candidates(
         [article],
         digest_max_count=10,
     )
@@ -109,7 +111,7 @@ def test_siri_ai_agent_story_is_qualified_as_ai_without_brand_based_inference():
         "verification_status": "CONFIGURED_SOURCE",
     }
 
-    qualified, _counts, by_category = main._priority_first_candidates(
+    qualified, _counts, by_category = main._screen_general_candidates(
         [article],
         digest_max_count=10,
     )
@@ -134,7 +136,7 @@ def test_promotional_technology_rejection_records_its_reason():
         "verification_status": "PRIMARY_SOURCE",
     }
 
-    qualified, _counts, _by_category = main._priority_first_candidates(
+    qualified, _counts, _by_category = main._screen_general_candidates(
         [article],
         digest_max_count=10,
     )
@@ -437,24 +439,24 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
     assert sum(stage["persisted"] for stage in category_stages.values()) == 1
 
 
-def test_digest_candidate_limit_excludes_digest_but_not_immediate_candidates():
+def test_digest_candidate_limit_excludes_digest_but_not_send_now_candidates():
     now = utc_now()
     digest_candidates = [
         {
-            "title": f"Software package release {index}",
+            "title": f"Weekly progress update for software team {index}",
             "url": f"https://example.com/package-{index}",
             "publisher": f"Publisher {index}",
             "category": "Technology",
             "source_tier": 1,
             "published_at": now - timedelta(minutes=index + 1),
-            "description": "A useful software package update for developers. " * 3,
-            "content": "The software release adds a maintained feature. " * 3,
+            "description": "A weekly progress update about routine software maintenance. " * 3,
+            "content": "A routine status update about ongoing software engineering work. " * 3,
             "content_status": "partial",
             "verification_status": "PRIMARY_SOURCE",
         }
         for index in range(2)
     ]
-    immediate_candidate = {
+    send_now_candidate = {
         "title": "Frontier model launch",
         "url": "https://example.com/model-release",
         "publisher": "Research Lab",
@@ -465,15 +467,14 @@ def test_digest_candidate_limit_excludes_digest_but_not_immediate_candidates():
         "content": "The new model reports a substantial research result. " * 4,
         "content_status": "full",
         "verification_status": "PRIMARY_SOURCE",
-        "importance": "HIGH",
     }
 
-    qualified, counts, _by_category = main._priority_first_candidates(
-        [*digest_candidates, immediate_candidate],
+    qualified, counts, _by_category = main._screen_general_candidates(
+        [*digest_candidates, send_now_candidate],
         digest_max_count=1,
     )
 
     assert counts["digest_limit_excluded"] == 1
     assert len([item for item in qualified if item["notification_decision"] == "DIGEST"]) == 1
-    assert len([item for item in qualified if item["notification_decision"] == "IMMEDIATE"]) == 1
+    assert len([item for item in qualified if item["notification_decision"] == "SEND_NOW"]) == 1
 

@@ -15,8 +15,14 @@ from services.category_service import (
     normalize_category,
 )
 from services.deduplication_service import content_hash, url_fingerprint
-from services.importance_service import score_importance
-from utils.date_utils import freshness_reference, normalize_datetime, parse_date, utc_now
+from services.general_news_classifier import normalize_general_decision
+from utils.date_utils import (
+    evaluate_freshness,
+    freshness_reference,
+    normalize_datetime,
+    parse_date,
+    utc_now,
+)
 from utils.url_utils import article_id, normalize_url
 
 LOG = logging.getLogger(__name__)
@@ -567,9 +573,7 @@ class MongoDBService:
         normalized = normalize_url(article["url"])
         article_id_value = article_id(normalized)
         immediate_decision = (
-            article.get("notification_decision") == "IMMEDIATE"
-            if "notification_decision" in article
-            else article.get("importance") in {"HIGH", "CRITICAL"}
+            normalize_general_decision(article.get("notification_decision")) == "SEND_NOW"
         )
 
         document = {
@@ -672,7 +676,13 @@ class MongoDBService:
             .limit(limit)
         )
 
-    def enqueue_articles(self, articles: list[dict]) -> dict[str, object]:
+    def enqueue_articles(
+        self,
+        articles: list[dict],
+        *,
+        queue_max_size: int | None = None,
+        max_article_age_hours: int | None = None,
+    ) -> dict[str, object]:
         enqueued = existing = updated = duplicates = rejected = 0
         by_category: dict[str, dict[str, int]] = {}
 
@@ -690,8 +700,10 @@ class MongoDBService:
             category_metrics[field] += 1
 
         now = utc_now()
-        queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
-        max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
+        if queue_max_size is None:
+            queue_max_size = int(os.getenv("NEWS_QUEUE_MAX_SIZE", "200"))
+        if max_article_age_hours is None:
+            max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
         active_statuses = ["PENDING", "PROCESSING", "RETRY", "RETRY_PENDING"]
         count_documents = getattr(self.article_queue, "count_documents", None)
         active_queue_count = (
@@ -709,22 +721,15 @@ class MongoDBService:
                 rejected += 1
                 record(category, "rejected")
                 continue
-            freshness_timestamp, freshness_reference_type = freshness_reference(
-                article
+            status, freshness_timestamp, freshness_reference_type = evaluate_freshness(
+                article,
+                max_age_hours=max_article_age_hours,
+                now=now,
             )
-            if freshness_timestamp is None:
+            if status != "fresh" or freshness_timestamp is None:
                 rejected += 1
                 record(category, "rejected")
                 continue
-            age_seconds = (now - freshness_timestamp).total_seconds()
-            if (
-                age_seconds > max_article_age_hours * 3600
-                or age_seconds < -6 * 3600
-            ):
-                rejected += 1
-                record(category, "rejected")
-                continue
-            ranking = score_importance({**article, "category": category})
             published_at = normalize_datetime(article.get("published_at"))
             updated_at = normalize_datetime(
                 article.get("updated_at")
@@ -754,9 +759,6 @@ class MongoDBService:
                 "original_url": str(url),
                 "url": str(url),
                 "content_hash": content_hash(article),
-                "candidate_priority": ranking["priority"],
-                "candidate_priority_rank": ranking["priority_rank"],
-                "candidate_priority_score": ranking["importance_score"],
                 "queued_at": now,
                 "processing_status": "PENDING",
                 "processing_attempts": 0,
@@ -1758,6 +1760,36 @@ class MongoDBService:
             "green": green,
         }
 
+    def enqueue_security_digest_items(self, items: list[dict]) -> dict[str, int]:
+        """Persist MEDIUM security items for daily/weekly digests without immediate alerting."""
+        enqueued = duplicates = 0
+        now = utc_now()
+        for item in items:
+            alert_id = item.get("alert_id")
+            if not alert_id:
+                continue
+            document = {
+                **item,
+                "created_at": now,
+                "delivery_status": "DIGEST_ONLY",
+                "delivery_attempts": 0,
+            }
+            document.pop("_id", None)
+            try:
+                result = self.security_alerts.update_one(
+                    {"alert_id": alert_id},
+                    {"$setOnInsert": document},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                duplicates += 1
+                continue
+            if getattr(result, "upserted_id", None) is not None:
+                enqueued += 1
+            else:
+                duplicates += 1
+        return {"enqueued": enqueued, "duplicates": duplicates}
+
     def claim_pending_security_alerts(
         self,
         limit: int = 20,
@@ -2536,8 +2568,6 @@ class MongoDBService:
             "notification_type": "immediate",
             "delivery_status": "created",
             "category": _category_for_notification(article.get("category")),
-            "priority": str(article.get("priority") or "P3").upper(),
-            "priority_rank": int(article.get("priority_rank") or 0),
             "created_at": now,
             "updated_at": now,
             "attempts": 0,
@@ -2779,6 +2809,7 @@ class MongoDBService:
         status: str,
         message_ids=None,
         error: str | None = None,
+        max_attempts: int = 5,
     ) -> None:
 
         now = utc_now()
@@ -2796,7 +2827,7 @@ class MongoDBService:
         )
         attempts = int((notification or {}).get("attempts", 0))
         persisted_status = status
-        if status == "failed" and attempts < 5:
+        if status == "failed" and attempts < max_attempts:
             persisted_status = "retry_pending"
         elif status == "failed":
             persisted_status = "failed"
@@ -2824,7 +2855,8 @@ class MongoDBService:
             update["$set"]["last_error"] = error
             update["$set"]["last_failed_at"] = now
             if persisted_status == "retry_pending":
-                delay_seconds = min(3600, 60 * (2 ** max(0, attempts - 1)))
+                base_delay = min(3600, 60 * (2 ** max(0, attempts - 1)))
+                delay_seconds = max(1, int(base_delay * random.uniform(0.8, 1.2)))
                 update["$set"]["next_retry_at"] = now + timedelta(seconds=delay_seconds)
         elif status == "sent":
             update["$unset"]["last_error"] = ""
@@ -2919,8 +2951,8 @@ class MongoDBService:
     def record_gemini_failure(
         self,
         *,
-        threshold: int = 2,
-        cooldown_seconds: int = 900,
+        threshold: int = 4,
+        cooldown_seconds: int = 600,
     ) -> None:
         if threshold < 1 or cooldown_seconds < 1:
             raise ValueError("Circuit threshold and cooldown must be positive")

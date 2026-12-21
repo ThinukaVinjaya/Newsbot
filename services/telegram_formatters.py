@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+from services.category_service import category_display_name, normalize_category
 from services.security_alert_renderer import (
     format_security_alert,
     format_security_alerts,
 )
-from services.importance_service import priority_for_importance
 from utils.telegram_utils import (
     escape_telegram_html,
     paginate_html_sections,
@@ -23,83 +23,99 @@ def _list(values: object, limit: int = 4) -> list[str]:
 
 
 def format_breaking_news(article: dict) -> list[str]:
+    """Format an individual General News Telegram message.
+
+    General News intentionally contains NO priority (P0/P1/P2/P3), importance
+    score, or cybersecurity severity badge.
+    """
     source_url = str(article.get("original_url") or article.get("url") or "")
     escaped_url = validated_telegram_url(source_url)
-    title = escape_telegram_html(article.get("title") or "Headline unavailable", 250)
-    category = escape_telegram_html(article.get("category") or "Not available", 100)
-    importance = escape_telegram_html(
-        article.get("importance") or "Not available",
-        40,
+    title = escape_telegram_html(
+        article.get("title") or "Headline unavailable",
+        250,
     )
-    priority = escape_telegram_html(
-        article.get("priority")
-        or priority_for_importance(article.get("importance")),
-        4,
+    canonical_category = normalize_category(article.get("category"))
+    category_label = escape_telegram_html(
+        category_display_name(canonical_category or article.get("category")),
+        100,
     )
     category_emojis = {
         "AI": "🤖",
         "Technology": "💻",
-        "Automation": "🏭",
         "Automation & Robotics": "🏭",
-        "Astronomy and Space": "🔭",
         "Astronomy & Space": "🔭",
-        "Cybersecurity": "🛡",
     }
-    emoji = category_emojis.get(str(article.get("category") or ""), "📰")
-    confidence = escape_telegram_html(
-        article.get("verification_status") or "UNVERIFIED",
-        30,
+    emoji = category_emojis.get(canonical_category or "", "📰")
+    source = escape_telegram_html(
+        article.get("publisher") or "Unknown source",
+        120,
     )
-    source = escape_telegram_html(article.get("publisher") or "Not available", 120)
-    published = escape_telegram_html(article.get("published_at") or "Not available", 100)
+    published_raw = article.get("published_at")
+    if hasattr(published_raw, "isoformat"):
+        published_str = published_raw.isoformat()
+    else:
+        published_str = str(published_raw or "Not specified")
+    published = escape_telegram_html(published_str, 100)
     link_label = (
         "Open available Google News source link"
         if article.get("source_link_note")
-        else "Read original publisher article"
+        else f"Read original article ({source})"
     )
     summary = escape_telegram_html(
         article.get("english_summary") or "A summary is not available.",
         1200,
-    )
-    impact = escape_telegram_html(
-        article.get("why_it_matters_en") or "No impact explanation is available.",
-        700,
-    )
-    impact_si = escape_telegram_html(
-        article.get("why_it_matters_si")
-        or "මෙම පුවතේ ප්‍රායෝගික බලපෑම සඳහන් කර නැත.",
-        700,
     )
     sinhala = escape_telegram_html(
         article.get("sinhala_summary")
         or "විශ්වාසදායක සිංහල සාරාංශයක් ලබාගත නොහැක.",
         1000,
     )
+    impact = escape_telegram_html(
+        article.get("why_it_matters_en") or "No impact explanation is available.",
+        700,
+    )
+    impact_si = escape_telegram_html(
+        article.get("why_it_matters_si") or "",
+        700,
+    )
     details = _list(article.get("key_details"))
+    limitations = str(article.get("limitations_en") or "").strip()
+
     sections = [
         (
-            f"<b>{emoji} NEXORA AI — NEWS INTELLIGENCE</b>\n\n"
-            f"<b>{title}</b>\n"
-            f"<i>Priority: {priority} · Category: {category} · "
-            f"Confidence: {confidence} · Importance: {importance} · "
-            f"Source: {source}</i>\n"
-            f"Published: {published}"
+            "🌐 <b>NEXORA AI — GENERAL NEWS</b>\n\n"
+            f"📂 <b>Category:</b> {emoji} {category_label}\n\n"
+            f"📰 <b>{title}</b>\n"
+            f"<i>Published: {published}</i>"
         ),
-        f"<b>What happened</b>\n{summary}",
-        f"<b>Why it matters / practical implications</b>\n{impact}\n\n{impact_si}",
+        f"<b>English Summary</b>\n{summary}",
+        f"<b>සිංහල සාරාංශය</b>\n{sinhala}",
+        (
+            f"💡 <b>Why It Matters</b>\n{impact}"
+            + (f"\n\n{impact_si}" if impact_si else "")
+        ),
     ]
     if details:
         sections.append(
-            "<b>Key details</b>\n"
+            "<b>Key Details</b>\n"
             + "\n".join(
                 f"• {escape_telegram_html(detail, 300)}"
                 for detail in details
             )
         )
-    sections.extend(
-        [
-            f"<b>🇱🇰 Sinhala summary</b>\n{sinhala}",
-            f'<a href="{escaped_url}">{link_label}</a>',
-        ]
+    if article.get("content_status") == "metadata_only" or limitations:
+        note = limitations or "Based on available RSS metadata; full article text was not accessible."
+        sections.append(
+            f"<i>Note: {escape_telegram_html(note, 300)}</i>"
+        )
+    sections.append(
+        f'🔗 <b>Source:</b> <a href="{escaped_url}">{link_label}</a>'
     )
     return paginate_html_sections(sections)
+
+
+__all__ = [
+    "format_breaking_news",
+    "format_security_alert",
+    "format_security_alerts",
+]

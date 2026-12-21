@@ -54,14 +54,11 @@ class Settings:
     security_notification_cooldown_hours: int = 24
     general_news_immediate_alerts_enabled: bool = True
     general_news_parallel_enabled: bool = True
-    general_news_priority_engine_enabled: bool = False
     general_news_relevance_first_delivery: bool = True
-    general_news_priority_required: bool = False
     security_pipeline_enabled: bool = True
     security_pipeline_deadline_seconds: int = 180
     general_news_pipeline_enabled: bool = True
     parallel_monitor_enabled: bool = True
-    news_persistence_priority_first: bool = False
     news_digest_candidate_max_count: int = 100
     news_queue_max_size: int = 200
     news_queue_max_retries: int = 5
@@ -154,17 +151,9 @@ class Settings:
                 "GENERAL_NEWS_PARALLEL_ENABLED",
                 True,
             )
-            general_news_priority_engine_enabled = _env_bool(
-                "GENERAL_NEWS_PRIORITY_ENGINE_ENABLED",
-                False,
-            )
             general_news_relevance_first_delivery = _env_bool(
                 "GENERAL_NEWS_RELEVANCE_FIRST_DELIVERY",
                 True,
-            )
-            general_news_priority_required = _env_bool(
-                "GENERAL_NEWS_PRIORITY_REQUIRED",
-                False,
             )
             security_pipeline_enabled = _env_bool(
                 "SECURITY_PIPELINE_ENABLED",
@@ -180,10 +169,6 @@ class Settings:
             parallel_monitor_enabled = _env_bool(
                 "PARALLEL_MONITOR_ENABLED",
                 True,
-            )
-            news_persistence_priority_first = _env_bool(
-                "NEWS_PERSISTENCE_PRIORITY_FIRST",
-                False,
             )
             news_digest_candidate_max_count = int(
                 os.getenv("NEWS_DIGEST_CANDIDATE_MAX_COUNT", "100")
@@ -308,14 +293,11 @@ class Settings:
             security_notification_cooldown_hours=security_notification_cooldown_hours,
             general_news_immediate_alerts_enabled=general_news_immediate_alerts_enabled,
             general_news_parallel_enabled=general_news_parallel_enabled,
-            general_news_priority_engine_enabled=general_news_priority_engine_enabled,
             general_news_relevance_first_delivery=general_news_relevance_first_delivery,
-            general_news_priority_required=general_news_priority_required,
             security_pipeline_enabled=security_pipeline_enabled,
             security_pipeline_deadline_seconds=security_pipeline_deadline_seconds,
             general_news_pipeline_enabled=general_news_pipeline_enabled,
             parallel_monitor_enabled=parallel_monitor_enabled,
-            news_persistence_priority_first=news_persistence_priority_first,
             news_digest_candidate_max_count=news_digest_candidate_max_count,
             news_queue_max_size=news_queue_max_size,
             news_queue_max_retries=news_queue_max_retries,

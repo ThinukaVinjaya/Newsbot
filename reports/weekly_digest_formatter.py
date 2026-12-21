@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from services.category_service import CANONICAL_GENERAL_CATEGORIES, normalize_category
+from services.general_news_classifier import normalize_general_decision
+from utils.date_utils import freshness_reference
 from utils.telegram_utils import (
     escape_telegram_html,
     paginate_html_sections,
@@ -36,29 +38,49 @@ def _category(article: dict) -> str:
 
 
 def _select(articles: list[dict]) -> list[dict]:
+    """Select unique DIGEST articles balanced across categories by freshness (no priority score)."""
     candidates = []
     for index, article in enumerate(articles):
         decision = article.get("notification_decision")
-        if decision and decision != "DIGEST":
+        normalized_decision = normalize_general_decision(decision) if decision else None
+        if normalized_decision and normalized_decision != "DIGEST":
             continue
         url = str(article.get("original_url") or article.get("url") or "").strip()
         if not is_usable_source_url(url):
             continue
         normalized = normalize_url(url)
-        try:
-            score = int(article.get("importance_score", 0))
-        except (TypeError, ValueError):
-            score = 0
-        candidates.append((-score, index, article, normalized))
-    candidates.sort(key=lambda candidate: candidate[:2])
-    selected = []
+        published_at, _ref = freshness_reference(article)
+        timestamp = published_at.timestamp() if isinstance(published_at, datetime) else 0.0
+        candidates.append((timestamp, index, article, normalized, _category(article)))
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[1]))
+    deduped = []
     seen = set()
-    for _, _, article, normalized in candidates:
+    for timestamp, index, article, normalized, category in candidates:
         if normalized in seen:
             continue
         seen.add(normalized)
-        selected.append(article)
-        if len(selected) == 20:
+        deduped.append((timestamp, index, article, category))
+
+    by_category: dict[str, list[tuple[float, int, dict, str]]] = {}
+    for item in deduped:
+        by_category.setdefault(item[3], []).append(item)
+    ordered_categories = [
+        category for category in CATEGORIES if category in by_category
+    ] + [
+        category for category in by_category if category not in CATEGORIES
+    ]
+    selected: list[dict] = []
+    while len(selected) < 20:
+        added = False
+        for category in ordered_categories:
+            items = by_category.get(category)
+            if not items:
+                continue
+            selected.append(items.pop(0)[2])
+            added = True
+            if len(selected) >= 20:
+                break
+        if not added:
             break
     return selected
 

@@ -43,9 +43,9 @@ from services.deduplication_service import (
     url_fingerprint,
 )
 from services.gemini_service import GeminiService
-from services.importance_service import (
-    classify_notification,
-    score_importance,
+from services.general_news_classifier import (
+    classify_general_news,
+    normalize_general_decision,
 )
 from services.mongodb_service import MongoDBService, QUEUE_CATEGORY_ORDER
 from services.mongodb_cleanup_service import MongoDBCleanupService
@@ -58,7 +58,13 @@ from services.security_monitor_service import (
 )
 from services.telegram_service import TelegramService
 from services.verification_service import verification_status
-from utils.date_utils import freshness_reference, normalize_datetime, utc_now
+from utils.date_utils import (
+    evaluate_freshness,
+    freshness_reference,
+    normalize_datetime,
+    normalize_freshness_fields,
+    utc_now,
+)
 from utils.logging_utils import configure_logging
 from utils.url_utils import is_usable_source_url, normalize_url
 
@@ -266,7 +272,7 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
     return data
 
 
-def _candidate_priority(article: dict) -> tuple:
+def _candidate_order(article: dict) -> tuple:
     reference, _reference_type = freshness_reference(article)
     timestamp = reference.timestamp() if reference else 0
     return (
@@ -305,7 +311,7 @@ def _select_diverse_candidates(
 
     for publishers in categories.values():
         for items in publishers.values():
-            items.sort(key=_candidate_priority)
+            items.sort(key=_candidate_order)
 
     selected = []
 
@@ -342,7 +348,7 @@ def _select_diverse_candidates(
                 continue
 
             candidates.sort(
-                key=lambda pair: _candidate_priority(pair[0])
+                key=lambda pair: _candidate_order(pair[0])
             )
 
             article, publisher = candidates[
@@ -446,7 +452,7 @@ def _merge_candidates(articles: list[dict]) -> list[dict]:
             for item in references
         }.values())
 
-        if _candidate_priority(article) < _candidate_priority(existing):
+        if _candidate_order(article) < _candidate_order(existing):
 
             candidate = dict(article)
             candidate["source_references"] = references
@@ -493,48 +499,19 @@ def freshness_status(
     max_age_hours: int,
     now: datetime | None = None,
 ) -> str:
-    freshness_date, reference_type = freshness_reference(article)
-    if freshness_date is None:
-        article["freshness_reference_at"] = None
-        invalid = bool(article.get("_invalid_freshness_timestamp")) or any(
-            article.get(field) not in (None, "")
-            and normalize_datetime(article.get(field)) is None
-            for field in ("published_at", "source_updated_at", "updated_at")
-        )
-        status = "invalid_date" if invalid else "undated"
-        article["freshness_reference_type"] = status
-        article["freshness_status"] = status
-        return status
+    status, freshness_date, reference_type = evaluate_freshness(
+        article,
+        max_age_hours=max_age_hours,
+        now=now,
+    )
     article["freshness_reference_at"] = freshness_date
     article["freshness_reference_type"] = reference_type
-    reference_time = normalize_datetime(now) or utc_now()
-    age = (
-        reference_time
-        - freshness_date
-    ).total_seconds()
-
-    if age < -6 * 3600:
-        article["freshness_status"] = "future_dated"
-        return "future_dated"
-    status = "fresh" if age <= max_age_hours * 3600 else "stale"
     article["freshness_status"] = status
     return status
 
 
 def _normalize_freshness_timestamps(article: dict) -> None:
-    invalid = bool(article.get("_invalid_freshness_timestamp"))
-    for field in ("published_at", "source_updated_at", "updated_at"):
-        if field not in article:
-            continue
-        raw_value = article[field]
-        normalized = normalize_datetime(raw_value)
-        if raw_value not in (None, "") and normalized is None:
-            invalid = True
-        article[field] = normalized
-    if invalid:
-        article["_invalid_freshness_timestamp"] = True
-    else:
-        article.pop("_invalid_freshness_timestamp", None)
+    normalize_freshness_fields(article)
 
 
 def _extract_if_needed(article: dict) -> dict:
@@ -690,20 +667,21 @@ def _extract_if_needed(article: dict) -> dict:
     return article
 
 
-def _priority_first_candidates(
+def _screen_general_candidates(
     articles: list[dict],
     *,
     digest_max_count: int,
     max_age_hours: int = 48,
 ) -> tuple[list[dict], dict[str, int], dict[str, int]]:
-    """Relevance gate before MongoDB queue/fingerprint persistence."""
+    """Relevance-only candidate screening before MongoDB persistence.
+
+    NO priority scores, P0/P1/P2/P3, or mandatory importance checks are used.
+    """
     seen: set[str] = set()
     qualified: list[dict] = []
     counts = {
-        "P0": 0,
-        "P1": 0,
-        "P2": 0,
-        "P3": 0,
+        "SEND_NOW": 0,
+        "DIGEST": 0,
         "SKIP": 0,
         "duplicates": 0,
         "undated": 0,
@@ -713,14 +691,13 @@ def _priority_first_candidates(
         "digest_limit_excluded": 0,
     }
     by_category: dict[str, int] = {}
-    immediate_candidates: list[dict] = []
+    send_now_candidates: list[dict] = []
     digest_candidates: list[dict] = []
 
     def mark_rejected(article: dict, reason: str) -> None:
         article["category"] = _article_subject_category(article)
         article["notification_decision"] = "SKIP"
         article["notification_decision_reason"] = reason
-        article["priority"] = "SKIP"
 
     for article in articles:
         _normalize_freshness_timestamps(article)
@@ -774,47 +751,29 @@ def _priority_first_candidates(
             counts["SKIP"] += 1
             mark_rejected(article, f"article_{freshness_key}")
             continue
+
         eligibility["category"] = category
-        ranking = score_importance(eligibility)
-        eligibility.update(ranking)
+        decision = classify_general_news(eligibility)
+        verdict = str(decision["decision"])
         article["category"] = category
-        decision = classify_notification(eligibility)
-        priority = str(decision.get("priority") or "P3").upper()
-        article["category"] = category
-        article["notification_decision"] = decision["decision"]
+        article["notification_decision"] = verdict
         article["notification_decision_reason"] = decision["reason"]
-        article["priority"] = priority
-        if decision["decision"] == "SKIP":
+        if verdict == "SKIP":
             counts["SKIP"] += 1
             continue
-        if decision["decision"] == "DIGEST" and priority not in {"P2", "P3"}:
-            priority = "P3"
-        if priority not in counts:
-            priority = "P3"
 
         category = _metric_category(article.get("category"))
         article["category"] = category
-        by_category.setdefault(category, 0)
-        candidate = dict(article)
-        candidate.update(ranking)
-        candidate["notification_decision"] = decision["decision"]
-        candidate["notification_decision_reason"] = decision["reason"]
-        candidate["intelligence_classification"] = decision.get(
-            "intelligence_classification",
-            "STANDARD" if decision["decision"] == "DIGEST" else "IMPORTANT",
-        )
-        candidate["classification_confidence"] = decision.get(
-            "classification_confidence",
-            "LOW",
-        )
-        candidate["priority"] = priority
-        candidate["priority_rank"] = ranking["priority_rank"]
-        counts[priority] += 1
         by_category[category] = by_category.get(category, 0) + 1
-        if decision["decision"] == "DIGEST":
+        candidate = dict(article)
+        candidate["notification_decision"] = verdict
+        candidate["notification_decision_reason"] = decision["reason"]
+        candidate["content_usefulness"] = decision.get("content_usefulness", "MEDIUM")
+        counts[verdict] += 1
+        if verdict == "DIGEST":
             digest_candidates.append(candidate)
         else:
-            immediate_candidates.append(candidate)
+            send_now_candidates.append(candidate)
 
     selected_digests = _select_diverse_candidates(
         digest_candidates,
@@ -824,7 +783,7 @@ def _priority_first_candidates(
         0,
         len(digest_candidates) - len(selected_digests),
     )
-    qualified.extend(immediate_candidates)
+    qualified.extend(send_now_candidates)
     qualified.extend(selected_digests)
     return qualified, counts, by_category
 
@@ -1122,7 +1081,7 @@ def collect_news(
         if url not in known_urls
     ]
     dedup_started = time.perf_counter()
-    qualified, priority_counts, priority_by_category = _priority_first_candidates(
+    qualified, decision_counts, qualified_by_category = _screen_general_candidates(
         unseen,
         digest_max_count=settings.news_digest_candidate_max_count,
         max_age_hours=settings.max_article_age_hours,
@@ -1149,7 +1108,14 @@ def collect_news(
             continue
         selected_by_url[selected_url] = article
     persistence_started = time.perf_counter()
-    queue_result = db.enqueue_articles(list(selected_by_url.values()))
+    try:
+        queue_result = db.enqueue_articles(
+            list(selected_by_url.values()),
+            queue_max_size=getattr(settings, "news_queue_max_size", None),
+            max_article_age_hours=settings.max_article_age_hours,
+        )
+    except TypeError:
+        queue_result = db.enqueue_articles(list(selected_by_url.values()))
     LOG.info(
         "[GENERAL_STAGE] execution_id=%s stage=MONGODB_PERSISTENCE_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
@@ -1165,8 +1131,8 @@ def collect_news(
         + queue_result["duplicates"]
     )
     db.set_state("last_collection_articles_discovered", len(articles))
-    db.set_state("last_collection_priority_counts", priority_counts)
-    db.set_state("last_collection_priority_by_category", priority_by_category)
+    db.set_state("last_collection_decision_counts", decision_counts)
+    db.set_state("last_collection_qualified_by_category", qualified_by_category)
     db.set_state(
         "last_collection_duplicates_rejected",
         duplicates_rejected,
@@ -1179,7 +1145,7 @@ def collect_news(
     db.set_state("last_collection_articles_selected", len(selected))
     db.set_state(
         "last_collection_digest_limit_excluded",
-        priority_counts["digest_limit_excluded"],
+        decision_counts["digest_limit_excluded"],
     )
     db.set_state("last_collection_candidates_qualified", len(qualified))
     db.set_state(
@@ -1272,7 +1238,7 @@ def collect_news(
                 article.get("notification_decision_reason") or "unspecified"
             )
             reasons[reason] = reasons.get(reason, 0) + 1
-    for category, count in priority_by_category.items():
+    for category, count in qualified_by_category.items():
         category = normalize_category(category) or "Uncategorized"
         category_stages = collection_stages.setdefault(
             category,
@@ -1417,8 +1383,7 @@ def process_article(
         and existing_content_hash
         and existing.get("analysis_content_hash") == existing_content_hash
     )
-    if article["freshness_status"] in {"stale", "future_dated", "undated"} and not reusable_existing_analysis:
-        article.update(score_importance(article))
+    if article["freshness_status"] in {"stale", "future_dated", "undated", "invalid_date"} and not reusable_existing_analysis:
         article["notification_status"] = (
             "unknown_date"
             if article["freshness_status"] == "undated"
@@ -1459,7 +1424,7 @@ def process_article(
         and existing.get("analysis_content_hash") == current_content_hash
     ):
         article.update(existing)
-        if article.get("notification_decision") == "IMMEDIATE":
+        if normalize_general_decision(article.get("notification_decision")) == "SEND_NOW":
             notification_writer = getattr(
                 db,
                 "persist_immediate_notification",
@@ -1513,10 +1478,6 @@ def process_article(
         article["verification_status"] = (
             "INSUFFICIENT_CONTENT"
         )
-
-        ranking = score_importance(article)
-
-        article.update(ranking)
 
         article["english_summary"] = (
             "Insufficient source material is available "
@@ -1578,10 +1539,6 @@ def process_article(
 
     if article["freshness_status"] != "fresh":
 
-        article.update(
-            score_importance(article)
-        )
-
         article["notification_status"] = (
             article["freshness_status"]
         )
@@ -1616,8 +1573,7 @@ def process_article(
         article.get("content"),
         original_category,
     )
-    article["category"] = inferred_category or "unknown"
-    ranking = score_importance(article)
+    article["category"] = inferred_category or normalize_category(original_category) or "unknown"
     status = verification_status(article)
 
     try:
@@ -1654,11 +1610,11 @@ def process_article(
                 article.get("article_id"),
             )
         else:
-            analysis = gemini.analyze(
-                article,
-                status,
-                ranking["importance"],
-            )
+            general_analyzer = getattr(gemini, "analyze_general_news", None)
+            if callable(general_analyzer):
+                analysis = general_analyzer(article, status)
+            else:
+                analysis = gemini.analyze(article, status, "GENERAL")
             cache_writer = getattr(
                 db,
                 "persist_queue_gemini_analysis",
@@ -1705,14 +1661,29 @@ def process_article(
 
         raise
 
+    gemini_category = normalize_category(analysis.get("category"))
+    gemini_decision = analysis.get("delivery_decision")
+    gemini_reason = analysis.get("relevance_reason")
+    credibility_status = analysis.get("credibility_status")
+
     article.update(analysis)
-    article.update(ranking)
 
     article["title"] = original_title
-    article["category"] = inferred_category or "unknown"
+    article["category"] = (
+        gemini_category
+        if gemini_category in CANONICAL_GENERAL_CATEGORIES
+        else inferred_category or "unknown"
+    )
 
     article["verification_status"] = status
-    article["importance"] = ranking["importance"]
+    if gemini_decision:
+        article["gemini_delivery_decision"] = gemini_decision
+    if credibility_status:
+        article["credibility_status"] = credibility_status
+
+    # Ensure no priority/importance fields leak onto General News records.
+    for forbidden in ("importance", "importance_score", "priority", "priority_rank", "severity"):
+        article.pop(forbidden, None)
 
     article["content_status"] = article.get(
         "content_status",
@@ -1721,19 +1692,24 @@ def process_article(
 
     article["source_url"] = article.get("url")
 
-    classification = classify_notification(article)
+    classification = classify_general_news(
+        article,
+        gemini_decision=gemini_decision,
+        gemini_reason=gemini_reason,
+        credibility_status=credibility_status,
+    )
     decision = classification["decision"]
-    immediate = decision == "IMMEDIATE"
+    send_now = decision == "SEND_NOW"
 
     article["notification_status"] = (
         "pending"
-        if immediate
+        if send_now
         else "digest_eligible" if decision == "DIGEST" else "skipped"
     )
     article["analysis_status"] = "analyzed"
     article["analysis_content_hash"] = content_hash(article)
     article["immediate_notification_status"] = (
-        "pending" if immediate else "skipped"
+        "pending" if send_now else "skipped"
     )
     digest_status = "eligible" if decision == "DIGEST" else "excluded"
     article["daily_digest_status"] = digest_status
@@ -1746,16 +1722,7 @@ def process_article(
         )
     else:
         article["digest_eligible_at"] = None
-    article["priority"] = classification["priority"]
-    article["priority_rank"] = classification["priority_rank"]
-    article["intelligence_classification"] = classification.get(
-        "intelligence_classification",
-        "STANDARD" if decision == "DIGEST" else "LOW_VALUE",
-    )
-    article["classification_confidence"] = classification.get(
-        "classification_confidence",
-        "LOW",
-    )
+    article["content_usefulness"] = classification.get("content_usefulness", "MEDIUM")
 
     article.pop("_extraction_attempted", None)
 
@@ -1800,10 +1767,10 @@ def process_article(
         inserted,
         not inserted,
     )
-    if decision == "IMMEDIATE":
+    if decision == "SEND_NOW":
         LOG.info(
             "[NOTIFICATION] Classification completed execution_id=%s "
-            "article_id=%s category=%s decision=IMMEDIATE",
+            "article_id=%s category=%s decision=SEND_NOW",
             execution_id or "unknown",
             saved_article.get("article_id"),
             _metric_category(saved_article.get("category")),
@@ -1837,7 +1804,7 @@ def process_article(
             notification.get("category"),
             notification_inserted,
         )
-    elif decision != "IMMEDIATE":
+    else:
         LOG.info(
             "[NOTIFICATION] Classification completed execution_id=%s "
             "article_id=%s category=%s decision=%s reason=%s",
@@ -1854,10 +1821,9 @@ def process_article(
     )
 
     LOG.info(
-        "[ARTICLE] %s | score=%s | priority=%s | notification=%s",
+        "[ARTICLE] %s | category=%s | decision=%s",
         article.get("title", "untitled")[:100],
-        article.get("importance_score", 0),
-        article.get("importance", "UNKNOWN"),
+        _metric_category(article.get("category")),
         decision,
     )
 
@@ -2044,8 +2010,8 @@ def deliver_pending_notifications(
             )
 
             LOG.info(
-                "[TELEGRAM] Successfully sent %s alert: %s",
-                article.get("importance", "UNKNOWN"),
+                "[TELEGRAM] Successfully sent General News (%s): %s",
+                category,
                 article.get("title", "untitled")[:100],
             )
         except Exception:
@@ -2235,7 +2201,7 @@ def run_general_news_pipeline(
             "successful": 0,
             "collected": [],
             "stale_rejected": 0,
-            "classification_counts": {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0},
+            "classification_counts": {"SEND_NOW": 0, "DIGEST": 0, "SKIP": 0},
             "classification_by_category": {},
             "candidates_persisted_to_queue": 0,
             "articles_claimed": 0,
@@ -2326,7 +2292,7 @@ def run_general_news_pipeline(
     notification_persistence_operations = 0
     created_notification_ids: set[str] = set()
     persisted_notification_ids: set[str] = set()
-    classification_counts = {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0}
+    classification_counts = {"SEND_NOW": 0, "DIGEST": 0, "SKIP": 0}
     classification_by_category: dict[str, dict[str, int]] = {}
     fresh_articles_processed = 0
     undated_articles = 0
@@ -2383,7 +2349,7 @@ def run_general_news_pipeline(
                         "classification_confidence_high": 0,
                         "classification_confidence_medium": 0,
                         "classification_confidence_low": 0,
-                        "IMMEDIATE": 0,
+                        "SEND_NOW": 0,
                         "DIGEST": 0,
                         "SKIP": 0,
                     },
@@ -2426,17 +2392,13 @@ def run_general_news_pipeline(
                     articles_persisted += int(
                         bool(processed_article.get("article_persisted"))
                     )
-                    decision = processed_article.get("notification_decision")
+                    decision = normalize_general_decision(
+                        processed_article.get("notification_decision")
+                    )
                     if decision in classification_counts:
                         classification_counts[decision] += 1
                         category_counts[decision] += 1
-                        confidence = str(
-                            processed_article.get("classification_confidence", "LOW")
-                        ).lower()
-                        confidence_key = f"classification_confidence_{confidence}"
-                        if confidence_key in category_counts:
-                            category_counts[confidence_key] += 1
-                    if persistence_attempted and not article.get(
+                    if persistence_attempted and not processed_article.get(
                         "notification_persisted"
                     ):
                         notification_persistence_failed += 1
@@ -2454,16 +2416,12 @@ def run_general_news_pipeline(
                     bool(processed_article.get("article_persisted"))
                 )
                 category_counts["processing_succeeded"] += int(processed)
-                decision = processed_article.get("notification_decision")
+                decision = normalize_general_decision(
+                    processed_article.get("notification_decision")
+                )
                 if decision in classification_counts:
                     classification_counts[decision] += 1
                     category_counts[decision] += 1
-                    confidence = str(
-                        processed_article.get("classification_confidence", "LOW")
-                    ).lower()
-                    confidence_key = f"classification_confidence_{confidence}"
-                    if confidence_key in category_counts:
-                        category_counts[confidence_key] += 1
                 if (
                     processed_article.get("notification_created")
                     and processed_article.get("notification_persisted")
@@ -2502,6 +2460,23 @@ def run_general_news_pipeline(
         "Gemini request metrics: %s",
         json.dumps(gemini_metrics, sort_keys=True),
     )
+    # Deliver General News notifications independently inside the General News pipeline
+    # so Cybersecurity latency or failure never delays General News delivery.
+    delivered_inside_pipeline = 0
+    if telegram is not None:
+        try:
+            delivered_inside_pipeline = deliver_pending_notifications(
+                db,
+                telegram,
+                max(40, settings.max_articles_per_run),
+                execution_id=execution_id,
+            )
+        except Exception as exc:
+            LOG.exception(
+                "[GENERAL_STAGE] execution_id=%s stage=TELEGRAM_DELIVERY_FAILED error=%s",
+                execution_id or "unknown",
+                type(exc).__name__,
+            )
     pending_reader = getattr(db, "get_pending_notification_count", None)
     pending_notifications = pending_reader() if pending_reader else 0
     LOG.info(
@@ -2511,8 +2486,8 @@ def run_general_news_pipeline(
         "classified=%s notifications_created=%d "
         "notifications_persisted=%d persistence_failures=%d "
         "persistence_operations=%d "
-        "notifications_pending=%d candidates_persisted_to_queue=%d "
-        "articles_persisted=%d",
+        "notifications_delivered=%d notifications_pending=%d "
+        "candidates_persisted_to_queue=%d articles_persisted=%d",
         execution_id or "unknown",
         time.perf_counter() - pipeline_started,
         len(queue_items),
@@ -2522,6 +2497,7 @@ def run_general_news_pipeline(
         notification_documents_persisted,
         notification_persistence_failed,
         notification_persistence_operations,
+        delivered_inside_pipeline,
         pending_notifications,
         candidates_persisted_to_queue,
         articles_persisted,
@@ -2594,6 +2570,7 @@ def run_general_news_pipeline(
             values.get("processing_failed", 0)
             for values in classification_by_category.values()
         ),
+        "delivered": delivered_inside_pipeline,
         "gemini_metrics": gemini_metrics,
     }
 
@@ -2711,7 +2688,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 if general_future is not None
                 else {"new_candidates": [], "health": [], "successful": 0,
                       "collected": [], "stale_rejected": 0,
-                      "classification_counts": {"IMMEDIATE": 0, "DIGEST": 0, "SKIP": 0},
+                      "classification_counts": {"SEND_NOW": 0, "DIGEST": 0, "SKIP": 0},
                       "classification_by_category": {}, "delivered": 0,
                       "status": "disabled"}
             )
@@ -2934,7 +2911,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             articles_processing_succeeded = 0
             articles_processing_failed = 0
             classification_counts = {
-                "IMMEDIATE": 0,
+                "SEND_NOW": 0,
                 "DIGEST": 0,
                 "SKIP": 0,
             }
@@ -2943,17 +2920,22 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         stage_started = time.perf_counter()
 
-        LOG.info(
-            "[MONITOR] General notification dispatch started after pipeline "
-            "results collected execution_id=%s",
-            execution_id,
-        )
-        delivered = deliver_pending_notifications(
-            db,
-            telegram,
-            max(40, settings.max_articles_per_run),
-            execution_id=execution_id,
-        )
+        delivered_in_general = int(general_result.get("delivered", 0)) if general_pipeline_completed else 0
+        # Drain any remaining pending General News notifications (e.g. if the general worker
+        # persisted notifications before timing out or an earlier run left pending items).
+        extra_delivered = 0
+        if delivered_in_general == 0:
+            LOG.info(
+                "[MONITOR] General notification drain started execution_id=%s",
+                execution_id,
+            )
+            extra_delivered = deliver_pending_notifications(
+                db,
+                telegram,
+                max(40, settings.max_articles_per_run),
+                execution_id=execution_id,
+            )
+        delivered = delivered_in_general + extra_delivered
         pending_reader = getattr(db, "get_pending_notification_count", None)
         pending_notifications = pending_reader() if pending_reader else 0
         LOG.info(
@@ -3242,12 +3224,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "articles_processing_attempted": articles_processing_attempted,
             "articles_processing_succeeded": articles_processing_succeeded,
             "articles_processing_failed": articles_processing_failed,
-            "priority_qualification_counts": db.get_state(
-                "last_collection_priority_counts",
+            "decision_qualification_counts": db.get_state(
+                "last_collection_decision_counts",
                 {},
             ),
-            "priority_qualification_by_category": db.get_state(
-                "last_collection_priority_by_category",
+            "qualified_by_category": db.get_state(
+                "last_collection_qualified_by_category",
                 {},
             ),
             "articles_discovered": db.get_state(
@@ -3277,8 +3259,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "articles_failed": queue_metrics.get("failed", 0),
             "articles_scheduled_for_retry": queue_metrics.get("retry", 0),
             "article_telegram_notifications_sent": delivered,
-            "article_notification_classified_immediate": classification_counts[
-                "IMMEDIATE"
+            "article_notification_classified_send_now": classification_counts[
+                "SEND_NOW"
             ],
             "article_notification_classified_digest": classification_counts[
                 "DIGEST"
@@ -3286,8 +3268,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "article_notification_classified_skip": classification_counts[
                 "SKIP"
             ],
-            "general_notifications_classified_immediate": classification_counts[
-                "IMMEDIATE"
+            "general_notifications_classified_send_now": classification_counts[
+                "SEND_NOW"
             ],
             "general_notifications_classified_digest": classification_counts[
                 "DIGEST"
@@ -3777,24 +3759,23 @@ def run_digest(
                             "category_subject_mismatch"
                         )
                     else:
-                        current_classification = classify_notification(item)
-                        if current_classification["decision"] != "DIGEST":
+                        current_classification = classify_general_news(
+                            item,
+                            gemini_decision="DIGEST",
+                        )
+                        if current_classification["decision"] == "SKIP":
                             item["_digest_exclusion_reason"] = (
                                 current_classification["reason"]
                             )
                 continue
-            classification = classify_notification(item)
+            classification = classify_general_news(item)
             item["notification_decision"] = classification["decision"]
             item["notification_decision_reason"] = classification["reason"]
-            item["priority"] = classification["priority"]
-            item["priority_rank"] = classification["priority_rank"]
             updates = {
                 "notification_decision": item["notification_decision"],
                 "notification_decision_reason": item[
                     "notification_decision_reason"
                 ],
-                "priority": item["priority"],
-                "priority_rank": item["priority_rank"],
             }
             if item["notification_decision"] == "DIGEST":
                 item["digest_eligible_at"] = (

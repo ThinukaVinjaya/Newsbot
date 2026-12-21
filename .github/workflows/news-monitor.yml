@@ -3,6 +3,7 @@ name: News monitor
 
 on:
   schedule:
+    # Every 15 minutes (staggered off :00/:15/:30/:45 UTC to reduce runner contention)
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
@@ -76,7 +77,6 @@ jobs:
           NEWS_QUEUE_LEASE_SECONDS: ${{ vars.NEWS_QUEUE_LEASE_SECONDS || '900' }}
           NEWS_DIGEST_CANDIDATE_MAX_COUNT: ${{ vars.NEWS_DIGEST_CANDIDATE_MAX_COUNT || '100' }}
           GENERAL_NEWS_RELEVANCE_FIRST_DELIVERY: ${{ vars.GENERAL_NEWS_RELEVANCE_FIRST_DELIVERY || 'true' }}
-          GENERAL_NEWS_PRIORITY_REQUIRED: ${{ vars.GENERAL_NEWS_PRIORITY_REQUIRED || 'false' }}
           GENERAL_NEWS_PIPELINE_ENABLED: ${{ vars.GENERAL_NEWS_PIPELINE_ENABLED || 'true' }}
           SECURITY_PIPELINE_ENABLED: ${{ vars.SECURITY_PIPELINE_ENABLED || 'true' }}
           PARALLEL_MONITOR_ENABLED: ${{ vars.PARALLEL_MONITOR_ENABLED || 'true' }}

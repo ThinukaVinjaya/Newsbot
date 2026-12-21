@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from services.category_service import CANONICAL_GENERAL_CATEGORIES, normalize_category
+from services.general_news_classifier import normalize_general_decision
 from utils.date_utils import freshness_reference
 from utils.text_utils import truncate
 from utils.telegram_utils import (
@@ -91,16 +92,18 @@ def _select_articles(
     period_end: datetime,
     filter_by_period: bool,
 ) -> list[dict]:
+    """Select unique DIGEST articles balanced across categories by freshness (no priority score)."""
     candidates = []
     for index, article in enumerate(articles):
         decision = article.get("notification_decision")
-        if decision and decision != "DIGEST":
+        normalized_decision = normalize_general_decision(decision) if decision else None
+        if normalized_decision and normalized_decision != "DIGEST":
             continue
         url = _article_url(article)
         if url is None:
             continue
+        published_at = _published_at(article)
         if filter_by_period:
-            published_at = _published_at(article)
             if published_at is None:
                 continue
             if not (
@@ -109,29 +112,41 @@ def _select_articles(
                 < period_end.astimezone(timezone.utc)
             ):
                 continue
-        try:
-            score = int(article.get("importance_score", 0))
-        except (TypeError, ValueError):
-            score = 0
-        candidates.append(
-            (
-                -score,
-                0 if article.get("importance") == "MEDIUM" else 1,
-                index,
-                article,
-                url[1],
-            )
-        )
+        timestamp = published_at.timestamp() if published_at is not None else 0.0
+        candidates.append((timestamp, index, article, url[1], _category(article)))
 
-    candidates.sort(key=lambda candidate: candidate[:3])
-    selected = []
+    # Order newest first, deduplicating normalized URLs.
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[1]))
+    deduped = []
     seen_urls = set()
-    for _, _, _, article, normalized_url in candidates:
+    for timestamp, index, article, normalized_url, category in candidates:
         if normalized_url in seen_urls:
             continue
         seen_urls.add(normalized_url)
-        selected.append(article)
-        if len(selected) == MAX_ARTICLES:
+        deduped.append((timestamp, index, article, category))
+
+    # Balance across the 4 General News categories via round-robin.
+    by_category: dict[str, list[tuple[float, int, dict, str]]] = {}
+    for item in deduped:
+        by_category.setdefault(item[3], []).append(item)
+
+    ordered_categories = [
+        category for category in CATEGORIES if category in by_category
+    ] + [
+        category for category in by_category if category not in CATEGORIES
+    ]
+    selected: list[dict] = []
+    while len(selected) < MAX_ARTICLES:
+        added = False
+        for category in ordered_categories:
+            items = by_category.get(category)
+            if not items:
+                continue
+            selected.append(items.pop(0)[2])
+            added = True
+            if len(selected) >= MAX_ARTICLES:
+                break
+        if not added:
             break
     return selected
 

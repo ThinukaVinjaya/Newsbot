@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from urllib.parse import urljoin, urlsplit
 
+import certifi
 import dns.exception
 import dns.resolver
 import urllib3
@@ -117,6 +118,7 @@ def _open_pinned_url(url: str, headers: dict, timeout: tuple[int, int]):
             assert_hostname=hostname,
             server_hostname=hostname,
             cert_reqs="CERT_REQUIRED",
+            ca_certs=certifi.where(),
         )
     else:
         pool = urllib3.HTTPConnectionPool(host=address, port=port)

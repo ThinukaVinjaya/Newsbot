@@ -600,12 +600,11 @@ def test_non_immediate_classifications_do_not_persist_immediate_notifications(
     monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
     monkeypatch.setattr(
         main,
-        "classify_notification",
-        lambda *_args: {
+        "classify_general_news",
+        lambda *_args, **_kwargs: {
             "decision": decision,
             "reason": "test decision",
-            "priority": "P3",
-            "priority_rank": 0,
+            "content_usefulness": "MEDIUM",
         },
     )
     article = {
@@ -656,12 +655,11 @@ def test_immediate_notification_persistence_errors_are_not_silenced(monkeypatch)
     monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)
     monkeypatch.setattr(
         main,
-        "classify_notification",
-        lambda *_args: {
-            "decision": "IMMEDIATE",
-            "reason": "test immediate",
-            "priority": "P3",
-            "priority_rank": 0,
+        "classify_general_news",
+        lambda *_args, **_kwargs: {
+            "decision": "SEND_NOW",
+            "reason": "test send now",
+            "content_usefulness": "HIGH",
         },
     )
     article = {
@@ -736,10 +734,12 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
     database = Database()
 
     assert main.process_article(article, database, Gemini()) is True
-    assert database.saved["notification_decision"] == "IMMEDIATE"
+    assert database.saved["notification_decision"] == "SEND_NOW"
     assert database.saved["immediate_notification_status"] == "pending"
     assert database.saved["daily_digest_status"] == "excluded"
     assert database.saved["weekly_digest_status"] == "excluded"
+    assert "priority" not in database.saved
+    assert "importance_score" not in database.saved
 
 
 def test_undated_recently_collected_article_is_excluded_without_inventing_published_at(
@@ -772,12 +772,11 @@ def test_undated_recently_collected_article_is_excluded_without_inventing_publis
     monkeypatch.setattr(main, "verification_status", lambda _article: "PRIMARY_SOURCE")
     monkeypatch.setattr(
         main,
-        "classify_notification",
-        lambda *_args: {
+        "classify_general_news",
+        lambda *_args, **_kwargs: {
             "decision": "DIGEST",
             "reason": "recently collected, publication date unknown",
-            "priority": "P3",
-            "priority_rank": 0,
+            "content_usefulness": "MEDIUM",
         },
     )
     article = {

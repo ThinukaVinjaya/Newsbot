@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+import main
+from services.gemini_service import (
+    GeminiService,
+    validate_general_news_analysis,
+)
+from services.general_news_classifier import classify_general_news
+from services.security_monitor_service import (
+    SecurityMonitorService,
+    classify_security_event,
+    filter_security_alerts,
+    severity_label_for,
+)
+from services.telegram_formatters import format_breaking_news
+from utils.date_utils import evaluate_freshness, utc_now
+
+
+def _valid_general_gemini_payload(**overrides):
+    payload = {
+        "title": "OpenAI unveils a new reasoning model",
+        "category": "AI",
+        "subject": "AI reasoning model release",
+        "delivery_decision": "SEND_NOW",
+        "relevance_reason": "Significant AI model release with documented capabilities.",
+        "main_development": "A new reasoning model was released for developers and researchers.",
+        "english_summary": "The organization released a reasoning model with improved benchmark performance.",
+        "sinhala_summary": "ආයතනය විසින් වැඩිදියුණු කළ කාර්ය සාධනයක් සහිත නව reasoning model එකක් නිකුත් කරන ලදී.",
+        "detailed_explanation_en": "The release documents architecture updates and evaluation details.",
+        "detailed_explanation_si": "මෙම නිකුතුව මගින් තාක්ෂණික වෙනස්කම් සහ ඇගයීම් විස්තර දක්වා ඇත.",
+        "why_it_matters_en": "It expands capabilities available to AI researchers and developers.",
+        "why_it_matters_si": "එය AI පර්යේෂකයින්ට සහ සංවර්ධකයින්ට ඇති හැකියාවන් පුළුල් කරයි.",
+        "key_details": ["New reasoning benchmarks published"],
+        "entities": {
+            "people": [],
+            "organizations": ["OpenAI"],
+            "technologies": ["LLM"],
+            "products": [],
+            "research": [],
+        },
+        "technical_terms": [],
+        "limitations_en": "",
+        "limitations_si": "",
+        "credibility_status": "CREDIBLE",
+        "verification_status": "PRIMARY_SOURCE",
+        "claims": [{"claim": "Model released", "evidence": "Official announcement"}],
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("category", "title", "body", "extra"),
+    [
+        (
+            "AI",
+            "Research lab releases a new open-weight language model",
+            "The AI model release includes technical benchmarks and model evaluation results for developers.",
+            {},
+        ),
+        (
+            "AI",
+            "AI lab announces a major agentic reasoning model",
+            "The large language model introduces improved reasoning and tool-use benchmarks for researchers.",
+            {"priority": "P3", "importance": "LOW", "importance_score": 1},
+        ),
+        (
+            "Technology",
+            "Cloud platform launches a new semiconductor processor",
+            "The new hardware processor improves compute efficiency for enterprise cloud infrastructure.",
+            {},
+        ),
+        (
+            "Automation & Robotics",
+            "Robotics company deploys humanoid robots in factory automation",
+            "The autonomous robotic systems perform warehouse manipulation and manufacturing tasks.",
+            {"priority": "LOW", "importance": "LOW"},
+        ),
+        (
+            "Astronomy & Space",
+            "Space telescope confirms discovery of a new exoplanet",
+            "Astronomers measured the exoplanet orbit and atmospheric signature with space telescope data.",
+            {},
+        ),
+    ],
+)
+def test_general_news_all_four_categories_send_now_without_priority_gate(
+    category,
+    title,
+    body,
+    extra,
+):
+    article = {
+        "title": title,
+        "description": body,
+        "content": body,
+        "category": category,
+        "freshness_status": "fresh",
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        **extra,
+    }
+    result = classify_general_news(article, gemini_decision="SEND_NOW")
+    assert result["decision"] == "SEND_NOW"
+    assert "priority" not in result
+    assert "priority_rank" not in result
+    assert "importance" not in result
+    assert "importance_score" not in result
+
+
+def test_general_news_routine_is_digest_and_ad_is_skip():
+    routine = {
+        "title": "Weekly progress update on AI research",
+        "description": "A weekly progress update summarizing ongoing software experiments.",
+        "category": "AI",
+        "freshness_status": "fresh",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+    assert classify_general_news(routine, gemini_decision="DIGEST")["decision"] == "DIGEST"
+
+    ad = {
+        "title": "AI platform discount: buy now with promo code",
+        "description": "Limited-time offer for our AI software. Request a demo today.",
+        "category": "AI",
+        "freshness_status": "fresh",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+    assert classify_general_news(ad, gemini_decision="SEND_NOW")["decision"] == "SKIP"
+
+
+def test_general_news_telegram_message_has_no_priority_or_severity_badge():
+    messages = format_breaking_news({
+        "title": "New robotics manipulation breakthrough",
+        "category": "Automation & Robotics",
+        "publisher": "Robohub",
+        "published_at": "2026-12-21T08:00:00Z",
+        "english_summary": "Researchers demonstrated reliable robotic object manipulation.",
+        "sinhala_summary": "පර්යේෂකයින් විශ්වාසදායක රොබෝ වස්තු හැසිරවීමක් පෙන්වා දී ඇත.",
+        "why_it_matters_en": "It improves industrial automation reliability.",
+        "why_it_matters_si": "එය කාර්මික ස්වයංක්‍රීයකරණයේ විශ්වාසනීයත්වය වැඩි දියුණු කරයි.",
+        "priority": "P0",
+        "importance": "CRITICAL",
+        "severity": "RED",
+        "url": "https://robohub.org/example-article",
+    })
+    rendered = "\n".join(messages)
+    assert "NEXORA AI — GENERAL NEWS" in rendered
+    assert "Automation &amp; Robotics" in rendered
+    assert "English Summary" in rendered
+    assert "සිංහල සාරාංශය" in rendered
+    assert "Why It Matters" in rendered
+    for forbidden in ("Priority:", "P0", "P1", "P2", "P3", "Importance:", "Severity:"):
+        assert forbidden not in rendered
+
+
+def test_gemini_general_news_analysis_strips_forbidden_priority_fields():
+    raw = _valid_general_gemini_payload(
+        importance="CRITICAL",
+        importance_score=9,
+        priority="P0",
+        severity="RED",
+    )
+    validated = validate_general_news_analysis(raw)
+    assert validated["delivery_decision"] == "SEND_NOW"
+    for forbidden in ("importance", "importance_score", "priority", "priority_rank", "severity"):
+        assert forbidden not in validated
+
+
+def test_gemini_general_news_parses_markdown_fenced_json():
+    class Models:
+        def generate_content(self, **kwargs):
+            text = "```json\n" + json.dumps(_valid_general_gemini_payload()) + "\n```"
+            return type("Response", (), {"text": text})()
+
+    class Client:
+        models = Models()
+
+    service = GeminiService("", model="gemini-3.5-flash-lite", client=Client())
+    result = service.analyze_general_news(
+        {
+            "title": "OpenAI unveils a new reasoning model",
+            "description": "Official release announcement.",
+            "content": "Detailed announcement content.",
+            "content_status": "metadata_only",
+            "category": "AI",
+        },
+        "INSUFFICIENT_CONTENT",
+    )
+    assert result["delivery_decision"] == "SEND_NOW"
+    assert result["category"] == "AI"
+
+
+def test_gemini_distinguishes_hard_quota_exhaustion_from_transient_rate_limit(monkeypatch):
+    class QuotaError(Exception):
+        code = 429
+        status = "RESOURCE_EXHAUSTED"
+        message = "You exceeded your current quota, please check your plan and billing details."
+
+    calls = 0
+    circuit_calls = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise QuotaError()
+
+    class Circuit:
+        def is_gemini_circuit_open(self):
+            return False
+
+        def record_gemini_failure(self, threshold=4, cooldown_seconds=600):
+            circuit_calls.append((threshold, cooldown_seconds))
+
+        def reset_gemini_circuit(self):
+            pass
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", lambda _s: None)
+    service = GeminiService(
+        "",
+        model="gemini-3.5-flash-lite",
+        max_attempts=4,
+        client=type("Client", (), {"models": Models()})(),
+        circuit_breaker=Circuit(),
+    )
+    with pytest.raises(RuntimeError, match="quota exhausted \\(non-retryable\\)"):
+        service.analyze_general_news({"title": "Test", "content": "Details"}, "SINGLE_SOURCE")
+
+    assert calls == 1
+    assert circuit_calls == [(1, 1800)]
+    metrics = service.get_metrics()
+    assert metrics["quota_exhausted"] == 1
+    assert metrics["permanent_failures"] == 1
+    assert metrics["retries"] == 0
+
+
+def test_gemini_caps_extreme_retry_after_header(monkeypatch):
+    class OverloadError(Exception):
+        code = 503
+        status = "UNAVAILABLE"
+        message = "temporarily unavailable"
+        headers = {"Retry-After": "3600"}
+
+    calls = 0
+    sleeps = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OverloadError()
+            return type("Response", (), {"text": json.dumps(_valid_general_gemini_payload())})()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", sleeps.append)
+    service = GeminiService(
+        "",
+        model="gemini-3.5-flash-lite",
+        max_attempts=2,
+        max_retry_after_seconds=30.0,
+        client=type("Client", (), {"models": Models()})(),
+    )
+    service.analyze_general_news({"title": "Test", "content": "Details"}, "SINGLE_SOURCE")
+    assert sleeps == [30.0]
+
+
+def test_cybersecurity_cvss_alone_never_triggers_critical_or_active_exploitation():
+    event = {
+        "source_id": "nvd_cve",
+        "identifier": "CVE-2026-99999",
+        "cvss_score": 10.0,
+        "what_happened": "A vulnerability was published in NVD without exploitation reports.",
+        "sources": [
+            {
+                "source_id": "nvd_cve",
+                "name": "NVD",
+                "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-99999",
+            }
+        ],
+    }
+    severity = classify_security_event(event)
+    assert severity == "ORANGE"
+    assert severity_label_for(severity) == "HIGH"
+    assert severity != "RED"
+    assert severity_label_for(severity) != "CRITICAL"
+
+
+def test_cybersecurity_medium_items_routed_to_digest_not_dropped():
+    medium_alert = {
+        "alert_id": "sec-medium-1",
+        "severity": "BLUE",
+        "threat": "Routine library advisory",
+        "what_happened": "A moderate issue was disclosed in a specialized library.",
+        "affected_systems": [],
+        "protective_actions": [],
+        "cvss_score": 7.2,
+        "sources": [
+            {
+                "source_id": "github_advisories",
+                "name": "GitHub",
+                "url": "https://github.com/advisories/GHSA-1234",
+            }
+        ],
+    }
+    filtered = filter_security_alerts([medium_alert])
+    assert filtered["alerts"] == []
+    assert len(filtered["digest_items"]) == 1
+    assert filtered["digest_items"][0]["delivery_route"] == "DIGEST"
+    assert filtered["digest_items"][0]["severity_label"] == "MEDIUM"
+
+
+def test_slcert_ssl_error_isolated_without_stopping_other_sources():
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+            self.health = []
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, record):
+            self.health.append(record)
+
+        def enqueue_security_alerts(self, _alerts):
+            return {"enqueued": 0, "duplicates": 0, "updated": 0, "severity_escalated": 0}
+
+        def claim_pending_security_alerts(self, limit=40):
+            return []
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 0}
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **_kwargs):
+            if "slcert.gov.lk" in url:
+                raise requests.exceptions.SSLError("certificate verify failed")
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = b'{"vulnerabilities": []}' if "cisa" in url or "nvd" in url else b"<feed/>"
+            if "github.com" in url:
+                response._content = b"[]"
+            response._content_consumed = True
+            return response
+
+    db = FakeDB()
+    service = SecurityMonitorService(db, object(), session=FakeSession())
+    metrics = service.run()
+    assert metrics["security_sources_attempted"] == 5
+    assert metrics["security_sources_failed"] == 1
+    assert service.source_metrics["slcert"]["ok"] is False
+    assert service.source_metrics["slcert"]["error"] == "SSLError"
+    assert service.source_metrics["cisa_kev"]["ok"] is True
+    assert service.source_metrics["github_advisories"]["ok"] is True
+
+
+def test_shared_freshness_rule_rejects_collection_timestamps():
+    now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    status, ref, ref_type = evaluate_freshness(
+        {
+            "collected_at": now,
+            "first_seen_at": now,
+            "discovered_at": now,
+        },
+        max_age_hours=48,
+        now=now,
+    )
+    assert status == "undated"
+    assert ref is None
+    assert ref_type == "undated"
+
+
+def test_parallel_monitor_executes_both_pipelines_concurrently_and_isolates_failures(monkeypatch):
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class FakeDB:
+        def __init__(self, *_args, **_kwargs):
+            self.state = {}
+
+        def initialize(self):
+            pass
+
+        def close(self):
+            pass
+
+        def acquire_execution_lock(self, *_args, **_kwargs):
+            return "token-1"
+
+        def release_execution_lock(self, *_args, **_kwargs):
+            pass
+
+        def record_source_health(self, *_args, **_kwargs):
+            pass
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def get_article_queue_metrics(self):
+            return {"pending": 0, "processing": 0, "retry": 0, "failed": 0}
+
+        def get_pending_notification_count(self):
+            return 0
+
+    class FakeTelegram:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    def fake_general(*_args, **_kwargs):
+        barrier.wait()
+        return {
+            "status": "success",
+            "new_candidates": [],
+            "health": [],
+            "successful": 1,
+            "collected": [],
+            "stale_rejected": 0,
+            "classification_counts": {"SEND_NOW": 1, "DIGEST": 0, "SKIP": 0},
+            "classification_by_category": {},
+            "delivered": 1,
+            "gemini_metrics": {},
+        }
+
+    def fake_security(*_args, **_kwargs):
+        barrier.wait()
+        raise RuntimeError("security boom")
+
+    monkeypatch.setattr(main, "MongoDBService", FakeDB)
+    monkeypatch.setattr(main, "TelegramService", FakeTelegram)
+    monkeypatch.setattr(main, "load_source_config", lambda: {"sources": []})
+    monkeypatch.setattr(main, "run_general_news_pipeline", fake_general)
+    monkeypatch.setattr(main, "run_cybersecurity_pipeline", fake_security)
+
+    settings = SimpleNamespace(
+        mongodb_uri="mongodb://unused",
+        mongodb_database="newsbot_integration_tests",
+        article_retention_days=14,
+        dedup_retention_days=90,
+        telegram_bot_token="unused",
+        telegram_chat_id="unused",
+        github_token="",
+        max_articles_per_run=8,
+        monitor_lock_max_wait_seconds=10,
+        monitor_lock_retry_initial_delay_seconds=1,
+        monitor_lock_retry_max_delay_seconds=2,
+        security_pipeline_deadline_seconds=60,
+        security_pipeline_enabled=True,
+        general_news_parallel_enabled=True,
+        general_news_pipeline_enabled=True,
+    )
+
+    result = main.run_monitor(settings)
+    assert result["processed_count"] == 1
+    assert result["alert_count"] == 1
+    assert result["status"] == "failed"

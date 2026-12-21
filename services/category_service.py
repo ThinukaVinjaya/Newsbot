@@ -11,14 +11,25 @@ CANONICAL_GENERAL_CATEGORIES = (
 )
 CANONICAL_CATEGORIES = (*CANONICAL_GENERAL_CATEGORIES, "Cybersecurity")
 
+CATEGORY_DISPLAY_NAMES = {
+    "AI": "Artificial Intelligence",
+    "Technology": "Technology",
+    "Automation & Robotics": "Automation & Robotics",
+    "Astronomy & Space": "Astronomy & Space",
+    "Cybersecurity": "Cybersecurity",
+}
+
 _CATEGORY_ALIASES = {
     "ai": "AI",
     "artificial intelligence": "AI",
     "technology": "Technology",
+    "tech": "Technology",
     "automation": "Automation & Robotics",
+    "robotics": "Automation & Robotics",
     "automation & robotics": "Automation & Robotics",
     "automation and robotics": "Automation & Robotics",
     "astronomy": "Astronomy & Space",
+    "space": "Astronomy & Space",
     "astronomy & space": "Astronomy & Space",
     "astronomy and space": "Astronomy & Space",
     "cybersecurity": "Cybersecurity",
@@ -47,6 +58,13 @@ def normalize_category(value: object) -> str | None:
     return _CATEGORY_ALIASES.get(normalized)
 
 
+def category_display_name(value: object) -> str:
+    canonical = normalize_category(value)
+    if canonical:
+        return CATEGORY_DISPLAY_NAMES[canonical]
+    return str(value or "General News").strip() or "General News"
+
+
 def category_aliases(value: object) -> list[str]:
     canonical = normalize_category(value)
     if canonical is None:
@@ -56,45 +74,54 @@ def category_aliases(value: object) -> list[str]:
 
 
 ASTRO_PATTERN = re.compile(
-    r"\b(space\s*(agency|mission)|moon|mars|lunar|orbit|"
-    r"spacecraft|rocket|satellite|astronomy|astronomical|exoplanet|"
-    r"telescope|galaxy|black hole|planetary science|solar storm|space weather|"
-    r"jwst|asteroid|space exploration|solstice|northern lights|aurora(?:e)?|"
-    r"geomagnetic storm)\b",
+    r"\b(space\s*(agency|mission|launch|station|shuttle|flight|telescope|probe)|"
+    r"moon|mars|lunar|orbit(?:al)?|spacecraft|rocket|satellite|astronomy|"
+    r"astronomical|astrophysics|exoplanet|telescope|galaxy|black hole|"
+    r"planetary science|planetary defense|solar storm|space weather|"
+    r"jwst|james webb|starship|artemis|"
+    r"asteroid|comet|nebula|supernova|cosmos|cosmic|space exploration|"
+    r"solstice|northern lights|aurora(?:e)?|geomagnetic storm|gravitational wave)\b",
     re.I,
 )
 ROBOTICS_PATTERN = re.compile(
-    r"\b(robotics|robotic|humanoid|industrial robot|robot arm|"
-    r"robotics framework|robot software framework|robot operating system|"
-    r"autonomous manufacturing|sim-to-real|robot control|robot perception|"
-    r"robot manipulation|physical ai|autonomous robotic)\b",
+    r"\b(robots?|robotics|robotic|humanoid|industrial robot|robot arm|"
+    r"robotic arm|robotics framework|robot software framework|"
+    r"robot operating system|ros\s*2|ros2|autonomous manufacturing|"
+    r"sim-to-real|robot control|robot perception|robot manipulation|"
+    r"physical ai|autonomous robotic|drone swarm|autonomous vehicle|"
+    r"self-driving|lidar|actuator|manipulator|dexterous hand)\b",
     re.I,
 )
 AUTOMATION_PATTERN = re.compile(
     r"\b(industrial automation|factory automation|manufacturing automation|"
     r"autonomous system|autonomous systems|process automation|"
     r"automation platform|automation technology|industrial control|"
-    r"programmable logic controller|pneumatic actuator|factory equipment)\b",
+    r"programmable logic controller|pneumatic actuator|factory equipment|"
+    r"warehouse automation|robotic automation|cobots?|collaborative robot)\b",
     re.I,
 )
 AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
     r"frontier model|foundation model|language model|large language model|"
-    r"llm|ai model|ai research|ai security|ai applications?|"
-    r"ai policy|ai governance|"
+    r"multimodal model|multimodal ai|vision[- ]language|llm|vlm|"
+    r"ai model|ai research|ai security|ai applications?|ai system|"
+    r"ai policy|ai governance|ai regulation|ai chip|ai infrastructure|"
     r"ai and human development|ai in social life|ai[- ]agents?|agentic ai|"
-    r"ai[- ]powered agents?|ai safety|reasoning model|"
-    r"neural network|model training|model release|model evaluation|"
-    r"claude|gemini|gpt(?:-[\w.]+)?)\b",
+    r"ai[- ]powered|ai safety|reasoning model|diffusion model|"
+    r"neural network|transformer model|model training|model release|"
+    r"model evaluation|open[- ]weights?|fine[- ]tuning|benchmark|"
+    r"reinforcement learning|computer vision|nlp|inference|"
+    r"claude|gemini|gpt(?:-[\w.]+)?|llama|deepseek|qwen|mistral)\b",
     re.I,
 )
 AI_ORGANIZATION_PATTERN = re.compile(
-    r"\b(anthropic|openai|deepmind|mistral ai|hugging face)\b",
+    r"\b(anthropic|openai|deepmind|mistral ai|hugging face|xai|cohere|stability ai)\b",
     re.I,
 )
 AI_SUBJECT_CONTEXT_PATTERN = re.compile(
     r"\b(ai|artificial intelligence|model|language|llm|research|safety|"
-        r"agents?|training|reasoning|inference|neural network|generative)\b",
+    r"agents?|training|reasoning|inference|neural network|generative|"
+    r"benchmark|weights|token|multimodal|assistant|chatbot)\b",
     re.I,
 )
 FESTO_PATTERN = re.compile(r"\bfesto\b", re.I)
@@ -105,22 +132,24 @@ FESTO_AUTOMATION_CONTEXT_PATTERN = re.compile(
 )
 TECHNOLOGY_PATTERN = re.compile(
     r"\b(software|software package|package release|packages?|operating system|"
-        r"hardware|semiconductor|processor|chip|cloud computing|cloud platform|"
-        r"cloud service|internet infrastructure|developer tools?|developer "
-        r"platform|software engineering|software development|enterprise "
-        r"technology|enterprise software|business software|programming language|"
-        r"database system|software framework|application framework|"
-        r"cybersecurity|technology product|data center|it infrastructure)\b",
+    r"hardware|semiconductor|processor|microchip|chipmaker|chips?|gpu|cpu|tpu|"
+    r"quantum computing|cloud computing|cloud platform|cloud service|"
+    r"internet infrastructure|developer tools?|developer platform|"
+    r"software engineering|software development|enterprise technology|"
+    r"enterprise software|business software|programming language|"
+    r"open[- ]source|database system|software framework|application framework|"
+    r"web browser|smartphone|laptop|silicon|data center|it infrastructure|"
+    r"technology product|tech company|telecom|5g|6g|cybersecurity)\b",
     re.I,
 )
 CONSUMER_APP_PATTERN = re.compile(
-    r"\b(astrology|dating app|astrology app)\b",
+    r"\b(astrology|dating app|astrology app|horoscope)\b",
     re.I,
 )
 
 
 def category_subject_match(category: str, text: object) -> bool:
-    """Match article subject evidence without treating an organization as proof."""
+    """Match article subject evidence without treating an organization name alone as proof."""
     subject = str(text or "")
     if category == "AI":
         return bool(
@@ -152,7 +181,7 @@ def infer_primary_category(
     content: object = "",
     source_category: object = None,
 ) -> str | None:
-    """Choose a category from subject evidence; source metadata cannot override content."""
+    """Choose a category from subject evidence; use source_category only to break genuine ties."""
     text = " ".join(str(value or "") for value in (title, description, content))
     if CONSUMER_APP_PATTERN.search(text):
         return None
@@ -167,12 +196,7 @@ def infer_primary_category(
             for section, weight in sections
             if category_subject_match(category, section)
         )
-        for category in (
-            "AI",
-            "Technology",
-            "Automation & Robotics",
-            "Astronomy & Space",
-        )
+        for category in CANONICAL_GENERAL_CATEGORIES
     }
     subject_sections = (str(title or ""), str(description or ""))
     for category in (
@@ -193,6 +217,10 @@ def infer_primary_category(
         for category, score in scores.items()
         if score == best_score
     ]
-    if len(best) != 1:
-        return None
-    return best[0]
+    if len(best) == 1:
+        return best[0]
+    # Break genuine multi-category ties using the source category if it is among the tied winners.
+    normalized_source = normalize_category(source_category)
+    if normalized_source in best:
+        return normalized_source
+    return None

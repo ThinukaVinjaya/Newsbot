@@ -136,10 +136,18 @@ def test_html_escaping_expansion_still_respects_message_limits():
     )
 
 
-def test_duplicate_urls_are_only_included_once_and_higher_rank_wins():
+def test_duplicate_urls_are_only_included_once_and_freshest_wins():
     digest = format_articles([
-        article("Earlier duplicate", url="https://example.com/story?utm_source=feed", score=3),
-        article("Best duplicate", url="https://example.com/story", score=8),
+        article(
+            "Earlier duplicate",
+            url="https://example.com/story?utm_source=feed",
+            published_at=START + timedelta(hours=1),
+        ),
+        article(
+            "Best duplicate",
+            url="https://example.com/story",
+            published_at=START + timedelta(hours=3),
+        ),
     ])
     assert len(digest.articles) == 1
     assert digest.articles[0]["title"] == "Best duplicate"

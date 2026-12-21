@@ -2,6 +2,7 @@ name: Daily digest
 
 on:
   schedule:
+    # 15:30 UTC = 21:00 Asia/Colombo (UTC+5:30)
     - cron: "30 15 * * *"
   workflow_dispatch:
 

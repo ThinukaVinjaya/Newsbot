@@ -57,10 +57,14 @@ def test_breaking_news_template_escapes_text_and_validates_original_link():
         "url": "https://example.com/news?a=1&b=2",
     })
     rendered = "\n".join(messages)
-    assert "NEXORA AI — NEWS INTELLIGENCE" in rendered
-    assert "Priority: P1" in rendered
-    assert "Importance: HIGH" in rendered
-    assert "practical implications" in rendered
+    assert "NEXORA AI — GENERAL NEWS" in rendered
+    assert "Category:" in rendered
+    assert "Technology" in rendered
+    assert "English Summary" in rendered
+    assert "සිංහල සාරාංශය" in rendered
+    assert "Why It Matters" in rendered
+    assert "Priority:" not in rendered
+    assert "Importance:" not in rendered
     assert "&lt;headline&gt;" in rendered
     assert "Publisher &amp; Co" in rendered
     assert 'href="https://example.com/news?a=1&amp;b=2"' in rendered

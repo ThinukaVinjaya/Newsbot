@@ -1128,8 +1128,9 @@ def test_gemini_circuit_breaker_persists_failures_and_resets_after_success():
     service = MongoDBService("", "test", client=Client())
     service.bot_state = State()
 
-    service.record_gemini_failure()
-    assert not service.is_gemini_circuit_open()
+    for _ in range(3):
+        service.record_gemini_failure()
+        assert not service.is_gemini_circuit_open()
     service.record_gemini_failure()
     assert service.is_gemini_circuit_open()
     service.reset_gemini_circuit()
