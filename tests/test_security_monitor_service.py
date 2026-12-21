@@ -748,7 +748,11 @@ def test_security_alert_delivery_is_independent_of_gemini_and_retries_telegram()
     ]
 
 
-def test_partial_multipart_delivery_resumes_without_resending_sent_parts():
+def test_partial_multipart_delivery_resumes_without_resending_sent_parts(monkeypatch):
+    monkeypatch.setattr(
+        "services.security_monitor_service.format_security_alert",
+        lambda _alert: ["Part 1 advisory", "Part 2 advisory"],
+    )
     alert = {
         "alert_id": "alert-long",
         "incident_fingerprint": "incident-long-12345678",

@@ -1738,3 +1738,79 @@ def test_run_digest_preserves_gemini_reclassified_digest_articles(monkeypatch):
     assert result["included_article_count"] == 1
     assert len(sent_chunks) >= 1
     assert "category_subject_mismatch" not in result.get("digest_articles_excluded_by_reason", {})
+
+
+def test_two_cybersecurity_incidents_deliver_one_message_each_without_splitting():
+    alerts = [
+        {
+            "alert_id": "sec-one-1",
+            "identifier": "CVE-2026-41001",
+            "severity": "ORANGE",
+            "threat": "Vendor X Gateway Authentication Bypass",
+            "what_happened": "An authentication bypass flaw allows remote access.",
+            "why_it_matters": "Exposed management interfaces can be compromised.",
+            "affected_systems": ["Vendor X Gateway 2.x"],
+            "protective_actions": ["Upgrade to Gateway 2.4.1 immediately."],
+            "confidence_status": "VERIFIED",
+            "sinhala_explanation": "Vendor X Gateway පද්ධතියේ ආරක්ෂක දෝෂයක් හඳුනාගෙන ඇත.",
+            "sinhala_actions": "Gateway 2.4.1 වෙත වහාම යාවත්කාලීන කරන්න.",
+            "sources": [{"source_id": "cisa_kev", "name": "CISA", "url": "https://www.cisa.gov/kev/1"}],
+            "delivery_attempts": 1,
+        },
+        {
+            "alert_id": "sec-two-2",
+            "identifier": "CVE-2026-41002",
+            "severity": "ORANGE",
+            "threat": "Vendor Y Runtime Remote Code Execution",
+            "what_happened": "Improper input handling enables arbitrary code execution.",
+            "why_it_matters": "Production workloads may execute untrusted commands.",
+            "affected_systems": ["Vendor Y Runtime 4.0"],
+            "protective_actions": ["Apply patch 4.0.3."],
+            "confidence_status": "CORROBORATED",
+            "sinhala_explanation": "Vendor Y Runtime තුළ දුරස්ථ කේත ක්‍රියාත්මක වීමේ අවදානමක් ඇත.",
+            "sinhala_actions": "4.0.3 යාවත්කාලීනය යොදන්න.",
+            "sources": [{"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-41002"}],
+            "delivery_attempts": 1,
+        },
+    ]
+
+    class FakeDB:
+        def __init__(self):
+            self.finished = []
+
+        def claim_pending_security_alerts(self, limit=40):
+            return [dict(a) for a in alerts]
+
+        def release_pending_security_alerts(self, _ids):
+            return 0
+
+        def record_security_alert_progress(self, *_args, **_kwargs):
+            return 1
+
+        def finish_security_alert(self, alert_id, **kwargs):
+            self.finished.append((alert_id, kwargs))
+            return "SENT"
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 0}
+
+    class FakeTelegram:
+        def __init__(self):
+            self.calls = []
+
+        def send_html_messages(self, messages, **_kwargs):
+            self.calls.append(messages)
+            return [800 + len(self.calls)]
+
+    db = FakeDB()
+    tg = FakeTelegram()
+    delivery = SecurityMonitorService(db, tg)._deliver_pending()
+
+    assert delivery["sent"] == 1
+    assert delivery["incidents_sent"] == 2
+    assert delivery["parts_sent"] == 2
+    assert len(tg.calls) == 2
+    assert all(len(call) == 1 for call in tg.calls)
+    rendered = "\n".join(call[0] for call in tg.calls)
+    assert "CVE-2026-41001" in rendered
+    assert "CVE-2026-41002" in rendered

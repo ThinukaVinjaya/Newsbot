@@ -86,37 +86,35 @@ def test_breaking_news_rejects_missing_or_unsafe_source_url():
 @pytest.mark.parametrize(
     ("severity", "label"),
     [
-        ("RED", "CRITICAL CYBERSECURITY ALERT"),
-        ("ORANGE", "HIGH PRIORITY SECURITY ALERT"),
-        ("BLUE", "CYBERSECURITY INFORMATION"),
-        ("GREEN", "SECURITY INCIDENT UPDATE — RESOLVED"),
+        ("RED", "SEVERITY: CRITICAL"),
+        ("ORANGE", "SEVERITY: HIGH"),
+        ("BLUE", "SEVERITY: MEDIUM"),
+        ("GREEN", "SEVERITY: RESOLVED"),
     ],
 )
 def test_security_alert_templates_include_evidence_and_safe_links(severity, label):
     alert = _security_alert(severity)
     alert["english_explanation"] = "No device scanning was performed."
     messages = format_security_alert(alert)
-    rendered = "\n".join(messages)
+    assert len(messages) == 1
+    rendered = messages[0]
+    assert "NEXORA AI | CYBERSECURITY ALERT" in rendered
     assert label in rendered
     assert "Threat &lt;example&gt;" in rendered
     assert "Alert ID:" in rendered
     assert "Incident ID:" in rendered
     assert "CORROBORATED" in rendered
-    assert "Severity:" in rendered
-    assert "Priority:" in rendered
-    assert "Relevance:" in rendered
-    assert "PROTECT YOUR PERSONAL DEVICES" in rendered
-    assert "PROTECT YOUR DEVELOPMENT ENVIRONMENT" in rendered
+    assert "WHAT HAPPENED" in rendered
+    assert "WHO IS AFFECTED" in rendered
+    assert "IMPACT" in rendered
+    assert "EXPLOITATION STATUS" in rendered
+    assert "WHAT TO DO" in rendered
     assert "Check the vendor advisory." in rendered
-    assert "සිංහල පැහැදිලි කිරීම" in rendered
-    assert "සාමාන්‍ය පරිශීලකයන් කළ යුත්තේ කුමක්ද?" in rendered
+    assert "සිංහල සාරාංශය" in rendered
+    assert "ආරක්ෂක උපදෙස්" in rendered
     assert 'href="https://www.cisa.gov/advisory?a=1&amp;b=2"' in rendered
-    assert "device scanning was performed" in rendered
-    assert "Safety notice" in rendered
-    assert "ආරක්ෂක සටහන" in rendered
-    assert "Published:" in rendered
-    assert "Last updated:" in rendered
-    assert all(telegram_text_length(message) <= SAFE_MESSAGE_LIMIT for message in messages)
+    assert "NEXORA AI | See Beyond. Know More. Stay Ahead." in rendered
+    assert telegram_text_length(rendered) <= SAFE_MESSAGE_LIMIT
 
 
 def test_security_alert_requires_source_evidence_and_valid_severity():
@@ -146,11 +144,12 @@ def test_long_security_alert_is_split_at_section_boundaries():
         "mitigation": "Use the official mitigation. " * 300,
     })
     messages = format_security_alert(alert)
-    assert len(messages) > 1
-    assert "PART 1 OF" in messages[0]
-    assert all("CRITICAL CYBERSECURITY ALERT" in message for message in messages)
-    assert all("Incident ID:" in message for message in messages)
-    assert all(telegram_text_length(message) <= SAFE_MESSAGE_LIMIT for message in messages)
+    # Compact local compression fits long alerts into a single Telegram message
+    assert len(messages) == 1
+    assert "SEVERITY: CRITICAL" in messages[0]
+    assert "Incident ID:" in messages[0]
+    assert 'href="https://www.cisa.gov/advisory?a=1&amp;b=2"' in messages[0]
+    assert telegram_text_length(messages[0]) <= SAFE_MESSAGE_LIMIT
 
 
 def test_consolidated_alerts_keep_each_incident_identity_and_bilingual_content():
@@ -164,11 +163,12 @@ def test_consolidated_alerts_keep_each_incident_identity_and_bilingual_content()
     messages = format_security_alerts([first, second])
     rendered = "\n".join(messages)
 
-    assert "CVE-2026-12345" in rendered
-    assert "CVE-2026-98765" in rendered
-    assert "CYBERSECURITY INFORMATION" in rendered
-    assert "HIGH PRIORITY SECURITY ALERT" in rendered
-    assert rendered.count("සිංහල පැහැදිලි කිරීම") == 2
+    assert len(messages) == 2
+    assert "CVE-2026-12345" in messages[0]
+    assert "CVE-2026-98765" in messages[1]
+    assert "SEVERITY: MEDIUM" in rendered
+    assert "SEVERITY: HIGH" in rendered
+    assert rendered.count("සිංහල සාරාංශය") == 2
 
 
 def test_missing_sinhala_explanation_fails_validation():

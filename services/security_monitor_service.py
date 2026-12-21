@@ -18,6 +18,7 @@ from requests.structures import CaseInsensitiveDict
 
 from collectors.article_extractor import _resolve_public_ip
 from services.telegram_formatters import (
+    format_security_alert,
     format_security_alerts,
 )
 from services.security_alert_renderer import BilingualAlertValidationError
@@ -1701,219 +1702,148 @@ class SecurityMonitorService:
         if release:
             release([alert["alert_id"] for alert in unselected])
 
-        message_ids = []
-        batch_id = ""
+        all_message_ids = []
+        delivered_alerts: list[dict] = []
+        failed_alerts: list[dict] = []
         sinhala_validation_failures = 0
-        try:
+
+        for alert in selected:
             self.cancellation.check()
-            messages = format_security_alerts(selected)
-            if any(
-                telegram_text_length(message) > SAFE_MESSAGE_LIMIT
-                for message in messages
-            ):
-                raise ValueError("Consolidated security alert exceeds Telegram message limit")
-            batch_id = hashlib.sha256(
-                "\n".join(messages).encode("utf-8")
-            ).hexdigest()
-            alert_ids = [alert["alert_id"] for alert in selected]
-            part_indexes = {
-                int(alert.get("delivery_part_index") or 0)
-                for alert in selected
-            }
-            stored_batch_ids = {
-                alert.get("delivery_batch_id") for alert in selected
-            }
-            stored_ids = selected[0].get("delivery_message_ids") or []
-            resume_index = next(iter(part_indexes)) if len(part_indexes) == 1 else 0
-            can_resume = (
-                len(stored_batch_ids) == 1
-                and next(iter(stored_batch_ids)) == batch_id
-                and len(part_indexes) == 1
-                and len(stored_ids) == resume_index
-                and 0 <= resume_index <= len(messages)
-                and all(
-                    alert.get("delivery_message_ids") == stored_ids
-                    for alert in selected
+            alert_id = alert["alert_id"]
+            alert_message_ids: list[int] = []
+            try:
+                messages = format_security_alert(alert)
+                if any(
+                    telegram_text_length(message) > SAFE_MESSAGE_LIMIT
+                    for message in messages
+                ):
+                    raise ValueError("Security alert exceeds Telegram message limit")
+                batch_id = hashlib.sha256(
+                    "\n".join(messages).encode("utf-8")
+                ).hexdigest()
+                stored_ids = alert.get("delivery_message_ids") or []
+                resume_index = int(alert.get("delivery_part_index") or 0)
+                can_resume = (
+                    alert.get("delivery_batch_id") == batch_id
+                    and len(stored_ids) == resume_index
+                    and 0 <= resume_index <= len(messages)
                 )
-            )
-            if can_resume:
-                message_ids = list(stored_ids)
-            else:
-                resume_index = 0
-                progress = self.database.record_security_alert_progress(
-                    alert_ids,
-                    batch_id=batch_id,
-                    next_part_index=0,
-                    total_parts=len(messages),
-                    message_ids=[],
-                )
-                if progress != len(selected):
-                    raise RuntimeError("Unable to initialize security delivery progress")
-            for index in range(resume_index, len(messages)):
-                self.cancellation.check()
-                part_ids = self.telegram.send_html_messages(
-                    [messages[index]],
-                    max_attempts=1,
-                    cancellation_check=self.cancellation.check,
-                )
-                if len(part_ids) != 1:
-                    raise RuntimeError(
-                        "Telegram did not return exactly one message ID for a part"
+                if can_resume:
+                    alert_message_ids = list(stored_ids)
+                else:
+                    resume_index = 0
+                    progress = self.database.record_security_alert_progress(
+                        [alert_id],
+                        batch_id=batch_id,
+                        next_part_index=0,
+                        total_parts=len(messages),
+                        message_ids=[],
                     )
-                message_ids.extend(part_ids)
-                self.cancellation.check()
-                progress = self.database.record_security_alert_progress(
-                    alert_ids,
-                    batch_id=batch_id,
-                    next_part_index=index + 1,
-                    total_parts=len(messages),
-                    message_ids=message_ids,
-                )
-                if progress != len(selected):
-                    raise RuntimeError("Unable to persist security delivery progress")
-        except SecurityPipelineCancelled:
-            raise
-        except (BilingualAlertValidationError, ValueError) as exc:
-            sinhala_validation_failures = int(
-                isinstance(exc, BilingualAlertValidationError)
-            )
-            # Isolate permanent formatting/validation failures per alert so one
-            # invalid record never blocks valid alerts in the same batch.
-            delivered = 0
-            failed = 0
-            if len(selected) > 1:
-                delivered_alerts = []
-                failed_alerts = []
-                for alert in selected:
+                    if progress < 1:
+                        raise RuntimeError("Unable to initialize security delivery progress")
+                for index in range(resume_index, len(messages)):
                     self.cancellation.check()
-                    try:
-                        single_msgs = format_security_alerts([alert])
-                        single_ids = self.telegram.send_html_messages(
-                            single_msgs,
-                            max_attempts=1,
-                            cancellation_check=self.cancellation.check,
-                        )
-                        self.database.finish_security_alert(
-                            alert["alert_id"],
-                            succeeded=True,
-                            attempts=alert.get("delivery_attempts", 1),
-                            message_ids=single_ids,
-                            parts_sent=len(single_msgs),
-                            parts_total=len(single_msgs),
-                        )
-                        delivered_alerts.append(alert)
-                        message_ids.extend(single_ids)
-                    except (BilingualAlertValidationError, ValueError) as single_exc:
-                        sinhala_validation_failures += int(
-                            isinstance(single_exc, BilingualAlertValidationError)
-                        )
-                        self.database.finish_security_alert(
-                            alert["alert_id"],
-                            succeeded=False,
-                            attempts=999,
-                            max_attempts=5,
-                            error=type(single_exc).__name__,
-                        )
-                        failed_alerts.append(alert)
-                    except Exception as single_exc:
-                        self.database.finish_security_alert(
-                            alert["alert_id"],
-                            succeeded=False,
-                            attempts=alert.get("delivery_attempts", 1),
-                            error=type(single_exc).__name__,
-                        )
-                        failed_alerts.append(alert)
-                delivered = 1 if delivered_alerts else 0
-                failed = 1 if failed_alerts else 0
-                selected = delivered_alerts if delivered_alerts else selected
-            else:
-                for alert in selected:
-                    self.cancellation.check()
-                    self.database.finish_security_alert(
-                        alert["alert_id"],
-                        succeeded=False,
-                        attempts=999,
-                        max_attempts=5,
-                        error=type(exc).__name__,
+                    part_ids = self.telegram.send_html_messages(
+                        [messages[index]],
+                        max_attempts=1,
+                        cancellation_check=self.cancellation.check,
                     )
-                failed = 1
-                delivered = 0
-        except Exception as exc:
-            sinhala_validation_failures = int(
-                isinstance(exc, BilingualAlertValidationError)
-            )
-            for alert in selected:
+                    if len(part_ids) != 1:
+                        raise RuntimeError(
+                            "Telegram did not return exactly one message ID for a part"
+                        )
+                    alert_message_ids.extend(part_ids)
+                    self.cancellation.check()
+                    progress = self.database.record_security_alert_progress(
+                        [alert_id],
+                        batch_id=batch_id,
+                        next_part_index=index + 1,
+                        total_parts=len(messages),
+                        message_ids=alert_message_ids,
+                    )
+                    if progress < 1:
+                        raise RuntimeError("Unable to persist security delivery progress")
                 self.cancellation.check()
                 self.database.finish_security_alert(
-                    alert["alert_id"],
+                    alert_id,
+                    succeeded=True,
+                    attempts=alert.get("delivery_attempts", 1),
+                    message_ids=alert_message_ids,
+                    parts_sent=len(messages),
+                    parts_total=len(messages),
+                )
+                delivered_alerts.append(alert)
+                all_message_ids.extend(alert_message_ids)
+            except SecurityPipelineCancelled:
+                raise
+            except (BilingualAlertValidationError, ValueError) as exc:
+                sinhala_validation_failures += int(
+                    isinstance(exc, BilingualAlertValidationError)
+                )
+                self.database.finish_security_alert(
+                    alert_id,
+                    succeeded=False,
+                    attempts=999,
+                    max_attempts=5,
+                    error=type(exc).__name__,
+                )
+                failed_alerts.append(alert)
+            except Exception as exc:
+                all_message_ids.extend(alert_message_ids)
+                self.database.finish_security_alert(
+                    alert_id,
                     succeeded=False,
                     attempts=alert.get("delivery_attempts", 1),
                     error=type(exc).__name__,
                 )
-            LOG.error(
-                "Consolidated security alert delivery failed (error_type=%s)",
-                type(exc).__name__,
-            )
-            failed = 1
-            delivered = 0
-        else:
-            delivered = 1
-            failed = 0
-            for alert in selected:
-                self.cancellation.check()
-                self.database.finish_security_alert(
-                    alert["alert_id"],
-                    succeeded=True,
-                    attempts=alert.get("delivery_attempts", 1),
-                    message_ids=message_ids,
-                    parts_sent=len(messages),
-                    parts_total=len(messages),
+                LOG.error(
+                    "Security alert delivery failed alert_id=%s (error_type=%s)",
+                    alert_id,
+                    type(exc).__name__,
                 )
+                failed_alerts.append(alert)
 
+        message_ids = all_message_ids
+        delivered = 1 if delivered_alerts else 0
+        failed = 1 if failed_alerts and not delivered_alerts else (1 if failed_alerts else 0)
         status_metrics = self.database.get_security_alert_metrics()
-        incidents_sent = len(selected) if delivered else 0
-        incidents_failed = len(selected) if failed else 0
-        updates_sent = (
-            sum(bool(alert.get("delivery_update_kind")) for alert in selected)
-            if delivered
-            else 0
+        incidents_sent = len(delivered_alerts)
+        incidents_failed = len(failed_alerts)
+        updates_sent = sum(
+            bool(alert.get("delivery_update_kind")) for alert in delivered_alerts
         )
-        if delivered:
+        if delivered_alerts:
             LOG.info(
-                "Security briefing delivered incidents=%d parts=%d retried=%d",
+                "Security alert delivery completed incidents=%d parts=%d retried=%d",
                 incidents_sent,
                 len(message_ids),
                 sum(
                     int(alert.get("delivery_attempts") or 0) > 1
-                    for alert in selected
+                    for alert in delivered_alerts
                 ),
             )
         return {
             "sent": delivered,
             "failed": failed,
             "red": sum(
-                delivered
+                1
+                for alert in delivered_alerts
                 if str(alert.get("severity") or "").upper() == "RED"
-                else 0
-                for alert in selected
             ),
             "orange": sum(
-                delivered
+                1
+                for alert in delivered_alerts
                 if str(alert.get("severity") or "").upper() == "ORANGE"
-                else 0
-                for alert in selected
             ),
             "blue": sum(
-                delivered
+                1
+                for alert in delivered_alerts
                 if str(alert.get("severity") or "").upper() == "BLUE"
-                else 0
-                for alert in selected
             ),
             "green": sum(
-                delivered
+                1
+                for alert in delivered_alerts
                 if str(alert.get("severity") or "").upper() == "GREEN"
-                else 0
-                for alert in selected
             ),
             "selected": len(selected),
             "retained": len(unselected),

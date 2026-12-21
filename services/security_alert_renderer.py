@@ -12,28 +12,13 @@ from utils.telegram_utils import (
 )
 
 SEVERITY_HEADINGS = {
-    "RED": "🚨 CRITICAL CYBERSECURITY ALERT",
-    "ORANGE": "⚠️ HIGH PRIORITY SECURITY ALERT",
-    "BLUE": "ℹ️ CYBERSECURITY INFORMATION",
-    "GREEN": "✅ SECURITY INCIDENT UPDATE — RESOLVED",
+    "RED": "🔴 SEVERITY: CRITICAL",
+    "ORANGE": "🟠 SEVERITY: HIGH",
+    "BLUE": "🔵 SEVERITY: MEDIUM",
+    "GREEN": "🟢 SEVERITY: RESOLVED",
 }
-DISCLAIMER_EN = (
-    "This advisory is not evidence that your device or account is compromised. "
-    "Confirm exposure and remediation with the linked official source."
-)
-DISCLAIMER_SI = (
-    "මෙම දැනුම්දීමෙන් ඔබගේ උපාංගය හෝ ගිණුම හැක් වී ඇති බව තහවුරු නොවේ. "
-    "බලපෑම සහ නිවැරදි කිරීම සබැඳි නිල මූලාශ්‍රයෙන් තහවුරු කරන්න."
-)
-DEVELOPER_ACTION_EN = (
-    "Check whether your application uses the affected product, dependency, and "
-    "version. Apply only a maintainer-confirmed fixed version or mitigation."
-)
-DEVELOPER_ACTION_SI = (
-    "ඔබගේ යෙදුමේ බලපෑමට ලක්විය හැකි නිෂ්පාදනය, dependency එක සහ අනුවාදය "
-    "භාවිත කරනවාදැයි පරීක්ෂා කරන්න. නඩත්තුකරු තහවුරු කළ නිවැරදි අනුවාදය හෝ "
-    "mitigation පමණක් යොදන්න."
-)
+ALERT_BANNER = "🛡️ <b>NEXORA AI | CYBERSECURITY ALERT</b>"
+ALERT_FOOTER = "<i>NEXORA AI | See Beyond. Know More. Stay Ahead.</i>"
 UNKNOWN_EN = "Not confirmed in the available official source material."
 UNKNOWN_SI = "ලබාගත හැකි නිල මූලාශ්‍රවලින් මෙය තවමත් තහවුරු කර නැත."
 SINHALA_SCRIPT = re.compile(r"[\u0D80-\u0DFF]")
@@ -134,36 +119,18 @@ def _header(alert: dict, sources: list[dict]) -> tuple[str, str]:
         or alert.get("incident_fingerprint")
         or alert.get("alert_id")
     )[:16]
-    priority = {
-        "RED": "P0",
-        "ORANGE": "P1",
-        "BLUE": "P2",
-        "GREEN": "P3",
-    }[severity]
-    relevance = str(
-        alert.get("personal_relevance")
-        or alert.get("relevance")
-        or "GENERAL AWARENESS"
-    ).upper()
-    allowed_relevance = {
-        "DIRECTLY RELEVANT",
-        "POTENTIALLY RELEVANT",
-        "GENERAL AWARENESS",
-        "NOT APPLICABLE",
-    }
-    if relevance not in allowed_relevance:
-        relevance = "GENERAL AWARENESS"
-    header = (
-        f"<b>{heading}</b>\n"
-        f"<b>{escape_telegram_html(alert.get('threat') or identifier, 280)}</b>\n"
-        f"<b>Severity:</b> {severity} · <b>Priority:</b> {priority}\n"
-        f"<b>Relevance:</b> {relevance}\n"
-        f"<b>Alert ID:</b> {escape_telegram_html(identifier, 100)}"
-    )
+    id_parts = [f"<b>Alert ID:</b> {escape_telegram_html(identifier, 100)}"]
     if incident_id:
-        header += f"\n<b>Incident ID:</b> {escape_telegram_html(incident_id, 24)}"
+        id_parts.append(f"<b>Incident ID:</b> {escape_telegram_html(incident_id, 24)}")
     if alert.get("delivery_update_kind"):
-        header += "\n<i>Verified incident update</i>"
+        id_parts.append("<i>Verified update</i>")
+    headline = escape_telegram_html(alert.get("threat") or identifier, 240)
+    header = (
+        f"{ALERT_BANNER}\n\n"
+        f"<b>{heading}</b>\n"
+        + " · ".join(id_parts)
+        + f"\n\n📌 <b>HEADLINE</b>\n{headline}"
+    )
     return severity, header
 
 
@@ -266,7 +233,15 @@ def _unknowns(alert: dict, affected: list[str]) -> tuple[str, str]:
     return " ".join(english) or UNKNOWN_EN, " ".join(sinhala) or UNKNOWN_SI
 
 
-def _entries(alert: dict) -> list[tuple[str, str]]:
+def _clip(value: object, limit: int) -> str:
+    text = _text(value)
+    if len(text) <= limit:
+        return text
+    clipped = text[: max(1, limit - 1)].rsplit(" ", 1)[0].strip()
+    return (clipped or text[: max(1, limit - 1)]) + "…"
+
+
+def _entries(alert: dict, *, max_section_chars: int | None = None) -> list[tuple[str, str]]:
     severity, header = _header(alert, alert.get("sources") or [])
     sources = _sources(alert)
     sinhala_what = _text(
@@ -277,179 +252,75 @@ def _entries(alert: dict) -> list[tuple[str, str]]:
             "Security alert requires a Sinhala explanation"
         )
 
-    confidence, basis = _confidence(alert)
-    exploitation_en, exploitation_si = _exploitation(alert)
-    affected = _items(alert.get("affected_systems") or alert.get("affected_products"))
-    affected_en = (
-        "\n".join(f"• {item}" for item in affected)
-        if affected
-        else "Affected products and versions are not identified in this record."
-    )
-    affected_si = (
-        "බලපෑමට ලක්විය හැකි නිෂ්පාදන: " + ", ".join(affected)
-        if affected
-        else "බලපෑමට ලක්විය හැකි නිෂ්පාදන හෝ අනුවාද මෙම වාර්තාවේ සඳහන් නොවේ."
-    )
+    confidence, _basis = _confidence(alert)
+    exploitation_en, _exploitation_si = _exploitation(alert)
+    affected = _items(alert.get("affected_systems") or alert.get("affected_products"), 5)
+    affected_versions = _text(alert.get("affected_versions"))
+    if affected:
+        affected_en = ", ".join(affected)
+        if affected_versions:
+            affected_en = f"{affected_en} ({affected_versions})"
+    elif affected_versions:
+        affected_en = affected_versions
+    else:
+        affected_en = "Not specified in the official advisory."
+
     what_en = _text(alert.get("what_happened") or alert.get("summary_en")) or UNKNOWN_EN
-    why_en = _text(alert.get("impact_en") or alert.get("why_it_matters")) or UNKNOWN_EN
-    why_si = _text(
-        alert.get("impact_si")
-        or alert.get("sinhala_why_it_matters")
-    )
-    if not SINHALA_SCRIPT.search(why_si):
-        why_si = UNKNOWN_SI
-    user_actions_en = _items(
+    impact_en = _text(
+        alert.get("potential_impact_en")
+        or alert.get("impact_en")
+        or alert.get("why_it_matters")
+    ) or UNKNOWN_EN
+    if severity == "GREEN" and _text(alert.get("what_changed")):
+        what_en = f"{what_en} Update: {_text(alert.get('what_changed'))}"
+
+    actions_en = _items(
         alert.get("recommended_actions_users_en") or alert.get("protective_actions"),
-        5,
-    ) or ["Check the linked official advisory for product-specific instructions."]
-    user_actions_si = _text(
+        3,
+    )
+    mitigation = _text(
+        alert.get("mitigation") or alert.get("required_action") or alert.get("patch_status")
+    )
+    if mitigation and mitigation not in actions_en:
+        actions_en.append(mitigation)
+    if not actions_en:
+        actions_en = ["Review the linked official advisory and apply confirmed updates or mitigations."]
+
+    actions_si = _text(
         alert.get("recommended_actions_users_si") or alert.get("sinhala_actions")
     )
-    if not user_actions_si or not SINHALA_SCRIPT.search(user_actions_si):
-        user_actions_si = (
-            "සබැඳි නිල උපදේශනයෙන් අදාළ නිෂ්පාදනය සහ අනුවාදය පරීක්ෂා කර, "
-            "එහි තහවුරු කළ උපදෙස් අනුගමනය කරන්න."
+    if not actions_si or not SINHALA_SCRIPT.search(actions_si):
+        actions_si = (
+            "සබැඳි නිල උපදේශනය පරීක්ෂා කර තහවුරු කළ යාවත්කාලීන හෝ ආරක්ෂක පියවර යොදන්න."
         )
-    developer_en = _text(
-        alert.get("recommended_actions_developers_en") or alert.get("developer_actions")
-    ) or DEVELOPER_ACTION_EN
-    developer_si = _text(
-        alert.get("recommended_actions_developers_si") or alert.get("developer_actions_si")
-    ) or DEVELOPER_ACTION_SI
-    if not SINHALA_SCRIPT.search(developer_si):
-        developer_si = DEVELOPER_ACTION_SI
-    unknown_en, unknown_si = _unknowns(alert, affected)
+
+    if max_section_chars is not None:
+        what_en = _clip(what_en, max_section_chars)
+        affected_en = _clip(affected_en, max(120, max_section_chars // 2))
+        impact_en = _clip(impact_en, max_section_chars)
+        exploitation_en = _clip(exploitation_en, max(140, max_section_chars // 2))
+        actions_en = [_clip(item, max(120, max_section_chars // 2)) for item in actions_en[:2]]
+        sinhala_what = _clip(sinhala_what, max_section_chars)
+        actions_si = _clip(actions_si, max(140, max_section_chars // 2))
 
     entries: list[tuple[str, str]] = [(header, header)]
-    entries.append(
-        (
-            header,
-            f"<b>Verification:</b> {confidence} — {escape_telegram_html(basis, 450)}",
-        )
-    )
-    _add(entries, header, "What happened?", what_en)
-    _add(entries, header, "Who or what is affected?", affected_en)
-    _add(entries, header, "Why is it important?", why_en)
+    _add(entries, header, "⚠️ WHAT HAPPENED", what_en)
+    _add(entries, header, "🎯 WHO IS AFFECTED", affected_en)
+    _add(entries, header, "📊 IMPACT", impact_en)
     _add(
         entries,
         header,
-        "Potential impact",
-        alert.get("potential_impact_en") or UNKNOWN_EN,
+        "🚨 EXPLOITATION STATUS",
+        f"{confidence} — {exploitation_en}",
     )
-    _add(entries, header, "Exploitation status", exploitation_en)
-    _add(entries, header, "What remains unknown?", unknown_en)
-    _add(
-        entries,
-        header,
-        "How could the threat work?",
-        alert.get("attack_vector")
-        or alert.get("technical_details")
-        or "The available source does not describe the attack path.",
-    )
-    entries.append((header, "<b>🖥️ PROTECT YOUR PERSONAL DEVICES</b>"))
-    for index, action in enumerate(user_actions_en, 1):
-        _add(entries, header, f"Immediate action {index}", action)
-    entries.append((header, "<b>👨‍💻 PROTECT YOUR DEVELOPMENT ENVIRONMENT</b>"))
-    _add(entries, header, "Developer actions", developer_en)
-    admin_actions = _text(
-        alert.get("recommended_actions_admins_en") or alert.get("administrative_actions")
-    )
-    if admin_actions:
-        _add(entries, header, "Administrator actions", admin_actions)
+    actions_block = "\n".join(f"• {escape_telegram_html(item, 350)}" for item in actions_en)
+    entries.append((header, f"<b>🛠️ WHAT TO DO</b>\n{actions_block}"))
+    _add(entries, header, "🇱🇰 සිංහල සාරාංශය", sinhala_what)
+    _add(entries, header, "🔐 ආරක්ෂක උපදෙස්", actions_si)
 
-    technical = []
-    for label, value in (
-        ("CVSS", alert.get("cvss_score")),
-        ("Affected versions", alert.get("affected_versions")),
-        ("Technical details", alert.get("technical_details")),
-        (
-            "Resolution status",
-            alert.get("resolution_status") if severity == "GREEN" else None,
-        ),
-        ("What changed", alert.get("what_changed") if severity == "GREEN" else None),
-    ):
-        if value is not None and _text(value):
-            technical.append(
-                f"<b>{escape_telegram_html(label, 50)}:</b> "
-                f"{escape_telegram_html(value, 350)}"
-            )
-    patch_status = _text(
-        alert.get("mitigation") or alert.get("required_action") or alert.get("patch_status")
-    ) or "Patch or mitigation availability is not confirmed in this source record."
-    technical.append(
-        f"<b>Patch or mitigation:</b> {escape_telegram_html(patch_status, 350)}"
-    )
-    if technical:
-        entries.append((header, "<b>Technical details</b>\n" + "\n".join(technical)))
-    entries.append((header, "<b>Official sources</b>"))
-    for name, url in sources:
-        entries.append((header, f'• <a href="{url}">{name}</a>'))
-
-    dates = []
-    for label, value in (
-        ("Published", alert.get("published_at")),
-        ("Last updated", alert.get("source_updated_at")),
-        ("Detected", alert.get("detection_time")),
-    ):
-        rendered = _date(value)
-        if rendered:
-            dates.append(f"<b>{label}:</b> {escape_telegram_html(rendered, 100)}")
-    if dates:
-        entries.append((header, "\n".join(dates)))
-
-    if severity == "BLUE" and not alert.get("detailed_notification"):
-        entries.append((header, "<b>English explanation</b>"))
-        _add(
-            entries,
-            header,
-            "Source summary",
-            alert.get("english_explanation") or what_en,
-        )
-    else:
-        entries.append((header, "<b>English explanation</b>"))
-        for label, value in (
-            ("What happened?", what_en),
-            ("Who is affected?", affected_en),
-            ("Why is it important?", why_en),
-            (
-                "How could the threat work?",
-                alert.get("attack_vector")
-                or alert.get("technical_details")
-                or UNKNOWN_EN,
-            ),
-            ("What should users do?", " ".join(user_actions_en)),
-            ("What should developers do?", developer_en),
-            ("What is still unknown?", unknown_en),
-        ):
-            _add(entries, header, label, value)
-    entries.append((header, "<b>සිංහල පැහැදිලි කිරීම</b>"))
-    for label, value in (
-        ("සිදුවී තිබෙන්නේ කුමක්ද?", sinhala_what),
-        ("බලපෑමට ලක්විය හැක්කේ කාටද?", affected_si),
-        ("මෙය වැදගත් වන්නේ ඇයි?", why_si),
-        ("සක්‍රීය ප්‍රහාර තත්ත්වය", exploitation_si),
-        ("මෙම තර්ජනය ක්‍රියාත්මක විය හැක්කේ කෙසේද?", alert.get("attack_vector_si") or UNKNOWN_SI),
-        ("සාමාන්‍ය පරිශීලකයන් කළ යුත්තේ කුමක්ද?", user_actions_si),
-        ("Developers කළ යුත්තේ කුමක්ද?", developer_si),
-        ("තවමත් තහවුරු වී නොමැති කරුණු මොනවාද?", unknown_si),
-    ):
-        _add(entries, header, label, value)
-    if _text(alert.get("english_explanation")):
-        _add(
-            entries,
-            header,
-            "Additional source explanation",
-            alert.get("english_explanation"),
-        )
-    if _text(alert.get("sinhala_explanation")) != sinhala_what:
-        _add(
-            entries,
-            header,
-            "අමතර සිංහල මූලාශ්‍ර පැහැදිලි කිරීම",
-            alert.get("sinhala_explanation"),
-        )
-    _add(entries, header, "Safety notice", DISCLAIMER_EN)
-    _add(entries, header, "ආරක්ෂක සටහන", DISCLAIMER_SI)
+    source_lines = [f'• <a href="{url}">{name}</a>' for name, url in sources[:3]]
+    entries.append((header, "<b>🔗 SOURCE</b>\n" + "\n".join(source_lines)))
+    entries.append((header, ALERT_FOOTER))
     return entries
 
 
@@ -488,13 +359,17 @@ def _paginate(entries: list[tuple[str, str]]) -> list[str]:
 
 
 def format_security_alert(alert: dict) -> list[str]:
-    return _paginate(_entries(alert))
+    for budget in (None, 420, 280, 180):
+        chunks = _paginate(_entries(alert, max_section_chars=budget))
+        if len(chunks) == 1:
+            return chunks
+    return _paginate(_entries(alert, max_section_chars=None))
 
 
 def format_security_alerts(alerts: list[dict]) -> list[str]:
     if not isinstance(alerts, list) or not 1 <= len(alerts) <= 2:
         raise ValueError("A consolidated security notification requires 1 or 2 events")
-    entries = []
+    messages: list[str] = []
     for alert in alerts:
-        entries.extend(_entries(alert))
-    return _paginate(entries)
+        messages.extend(format_security_alert(alert))
+    return messages

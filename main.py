@@ -2493,12 +2493,24 @@ def run_general_news_pipeline(
                     ):
                         notification_persistence_failed += 1
                         category_counts["notification_persistence_failed"] += 1
-                    db.finish_queued_article(
+                    final_queue_status = db.finish_queued_article(
                         article_id_value,
                         succeeded=False,
                         attempts=queue_state["attempts"],
                         error=error,
                         max_attempts=settings.news_queue_max_retries,
+                    )
+                    LOG.warning(
+                        "[ARTICLE_FAILURE] execution_id=%s article_id=%s "
+                        "category=%s source=%s attempt=%d final_status=%s "
+                        "error_type=%s",
+                        execution_id or "unknown",
+                        article_id_value,
+                        category,
+                        str(processed_article.get("source") or "unknown"),
+                        queue_state["attempts"],
+                        final_queue_status,
+                        error,
                     )
                     continue
                 successful += int(processed)
