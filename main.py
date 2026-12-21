@@ -3876,15 +3876,21 @@ def run_digest(
             if item.get("notification_decision"):
                 if item.get("notification_decision") == "DIGEST":
                     category = normalize_category(item.get("category"))
+                    inferred = infer_primary_category(
+                        item.get("title"),
+                        item.get("description"),
+                        item.get("content"),
+                        item.get("category"),
+                    )
+                    gemini_reclassified = (
+                        item.get("analysis_status") == "analyzed"
+                        and bool(item.get("gemini_delivery_decision"))
+                        and inferred in CANONICAL_GENERAL_CATEGORIES
+                    )
                     if (
-                        category in CANONICAL_GENERAL_CATEGORIES
-                        and infer_primary_category(
-                            item.get("title"),
-                            item.get("description"),
-                            item.get("content"),
-                            item.get("category"),
-                        )
-                        != category
+                        not gemini_reclassified
+                        and category in CANONICAL_GENERAL_CATEGORIES
+                        and inferred != category
                     ):
                         item["_digest_exclusion_reason"] = (
                             "category_subject_mismatch"
@@ -3941,6 +3947,17 @@ def run_digest(
             elif (
                 normalize_category(item.get("category"))
                 in CANONICAL_GENERAL_CATEGORIES
+                and not (
+                    item.get("analysis_status") == "analyzed"
+                    and bool(item.get("gemini_delivery_decision"))
+                    and infer_primary_category(
+                        item.get("title"),
+                        item.get("description"),
+                        item.get("content"),
+                        item.get("category"),
+                    )
+                    in CANONICAL_GENERAL_CATEGORIES
+                )
                 and infer_primary_category(
                     item.get("title"),
                     item.get("description"),

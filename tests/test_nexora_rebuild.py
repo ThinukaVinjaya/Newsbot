@@ -1644,3 +1644,97 @@ def test_nemotron_asr_and_category_tie_are_not_dropped_as_uncategorized():
         "AI model controls humanoid robot arm",
         "Researchers demonstrated the approach in laboratory tests.",
     ) == "AI"
+
+
+def test_run_digest_preserves_gemini_reclassified_digest_articles(monkeypatch):
+    now = datetime(2026, 12, 21, 15, 30, tzinfo=timezone.utc)
+    reclassified_article = {
+        "article_id": "digest-reclass-1",
+        "title": "New open-source database and cloud software framework",
+        "description": "Engineers adopt the new software platform across teams.",
+        "content": "Detailed engineering benchmarks and developer tooling notes.",
+        "url": "https://example.com/digest-reclass-1",
+        "original_url": "https://example.com/digest-reclass-1",
+        "source": "Tech Feed",
+        "category": "AI",
+        "analysis_status": "analyzed",
+        "gemini_delivery_decision": "DIGEST",
+        "notification_decision": "DIGEST",
+        "english_summary": "A new AI-assisted software framework was released.",
+        "sinhala_summary": "නව මෘදුකාංග රාමුවක් නිකුත් කරන ලදී.",
+        "why_it_matters_en": "Improves developer workflows.",
+        "why_it_matters_si": "සංවර්ධක කටයුතු පහසු කරයි.",
+        "published_at": now - timedelta(hours=2),
+    }
+
+    digest_updates = []
+
+    class FakeDB:
+        def initialize(self):
+            return None
+
+        def close(self):
+            return None
+
+        def record_source_health(self, _record):
+            return None
+
+        def set_state(self, _key, _value):
+            return None
+
+        def get_digest(self, _digest_type, _period_key):
+            return None
+
+        def reserve_digest(self, _digest_type, _period_key):
+            return True
+
+        def get_articles_for_period(self, *_args, **_kwargs):
+            return [dict(reclassified_article)]
+
+        def get_digest_exclusion_counts_for_period(self, *_args, **_kwargs):
+            return {}
+
+        def get_security_alerts_for_period(self, *_args, **_kwargs):
+            return []
+
+        def record_digest_delivery_attempt(self, _digest_type, _period_key):
+            return None
+
+        def update_digest(self, *args, **kwargs):
+            digest_updates.append((args, kwargs))
+            return None
+
+        def mark_digest_articles(self, article_ids, **_kwargs):
+            return len(article_ids)
+
+    sent_chunks = []
+
+    class FakeTelegram:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def send_html_messages(self, chunks, **_kwargs):
+            sent_chunks.extend(chunks)
+            return [101]
+
+    monkeypatch.setattr(main, "utc_now", lambda: now)
+    monkeypatch.setattr(main, "MongoDBService", lambda *_a, **_kw: FakeDB())
+    monkeypatch.setattr(main, "TelegramService", FakeTelegram)
+
+    settings = SimpleNamespace(
+        mongodb_uri="mongodb://example",
+        mongodb_database="test_db",
+        article_retention_days=14,
+        dedup_retention_days=90,
+        telegram_bot_token="tok",
+        telegram_chat_id="123",
+        gemini_api_key="",
+        gemini_model="",
+        max_article_age_hours=48,
+    )
+    result = main.run_digest(settings, "daily")
+    assert result["status"] == "succeeded"
+    assert result["selected_article_count"] == 1
+    assert result["included_article_count"] == 1
+    assert len(sent_chunks) >= 1
+    assert "category_subject_mismatch" not in result.get("digest_articles_excluded_by_reason", {})
