@@ -3538,11 +3538,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 
         LOG.info(
             "Monitor completed execution_id=%s processed=%d candidates=%d "
-            "immediate_alerts=%d duration_seconds=%.2f",
+            "general_notifications_sent=%d security_alerts_delivered=%d duration_seconds=%.2f",
             execution_id,
             successful,
             len(collected),
             delivered,
+            security_metrics["security_alerts_delivered"],
             duration,
         )
 

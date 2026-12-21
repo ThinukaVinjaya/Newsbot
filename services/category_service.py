@@ -112,7 +112,9 @@ AI_PATTERN = re.compile(
     r"neural network|transformer model|model training|model release|"
     r"model evaluation|open[- ]weights?|fine[- ]tuning|benchmark|"
     r"reinforcement learning|computer vision|nlp|inference|"
-    r"claude|gemini|gpt(?:-[\w.]+)?|llama|deepseek|qwen|mistral)\b",
+    r"speech recognition|asr|nemotron|whisper|synthetic data|embeddings|"
+    r"retrieval-augmented|text-to-speech|tts|voice model|"
+    r"claude|gemini|gpt(?:-[\w.]+)?|llama|deepseek|qwen|mistral|grok)\b",
     re.I,
 )
 AI_ORGANIZATION_PATTERN = re.compile(
@@ -221,8 +223,9 @@ def infer_primary_category(
     ]
     if len(best) == 1:
         return best[0]
-    # Break genuine multi-category ties using the source category if it is among the tied winners.
+    # Break genuine multi-category ties using the source category if it is among the tied winners,
+    # otherwise fall back to canonical category order so valid articles are not dropped as Uncategorized.
     normalized_source = normalize_category(source_category)
     if normalized_source in best:
         return normalized_source
-    return None
+    return next((cat for cat in CANONICAL_GENERAL_CATEGORIES if cat in best), None)

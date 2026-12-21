@@ -1631,3 +1631,16 @@ def test_security_detection_outcomes_traceable_when_two_detected_zero_selected()
     outcomes = {item["identifier"]: item["outcome"] for item in metrics["security_detection_outcomes"]}
     assert outcomes["CVE-2026-0001"] == "suppressed_duplicate"
     assert outcomes["CVE-2026-0002"] == "below_threshold_skipped"
+
+
+def test_nemotron_asr_and_category_tie_are_not_dropped_as_uncategorized():
+    from services.category_service import infer_primary_category
+
+    assert infer_primary_category(
+        "Arabic ASR with NVIDIA Nemotron 3.5 Transcribe: Why the Prompt Language Matters",
+        "Improving automatic speech recognition prompts and model accuracy.",
+    ) == "AI"
+    assert infer_primary_category(
+        "AI model controls humanoid robot arm",
+        "Researchers demonstrated the approach in laboratory tests.",
+    ) == "AI"
