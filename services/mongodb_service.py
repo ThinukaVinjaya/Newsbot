@@ -880,12 +880,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("freshness_timestamp", ASCENDING),
+                        ("freshness_timestamp", DESCENDING),
                         ("queued_at", ASCENDING),
                         ("published_at", DESCENDING),
                         ("first_seen_at", DESCENDING),
-                        ("candidate_priority_rank", DESCENDING),
-                        ("candidate_priority_score", DESCENDING),
                     ],
                     return_document=ReturnDocument.AFTER,
                 )
@@ -920,12 +918,10 @@ class MongoDBService:
                     },
                     claim_update,
                     sort=[
-                        ("freshness_timestamp", ASCENDING),
+                        ("freshness_timestamp", DESCENDING),
                         ("queued_at", ASCENDING),
                         ("published_at", DESCENDING),
                         ("first_seen_at", DESCENDING),
-                        ("candidate_priority_rank", DESCENDING),
-                        ("candidate_priority_score", DESCENDING),
                     ],
                     return_document=ReturnDocument.AFTER,
                 )
@@ -1595,7 +1591,6 @@ class MongoDBService:
                 self._pending_notification_query(now=utc_now())
             )
             .sort([
-                ("priority_rank", DESCENDING),
                 ("created_at", ASCENDING),
             ])
             .limit(limit)
@@ -1635,14 +1630,21 @@ class MongoDBService:
                     "$or": [
                         {
                             "delivery_status": {
-                                "$in": ["pending", "retry_pending", "failed"]
+                                "$in": [
+                                    "pending",
+                                    "retry_pending",
+                                    "failed",
+                                ]
                             }
                         },
                         {
                             "$and": [
                                 {
                                     "delivery_status": {
-                                        "$in": ["processing", "sending"]
+                                        "$in": [
+                                            "processing",
+                                            "sending",
+                                        ]
                                     }
                                 },
                                 {

@@ -676,7 +676,7 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
         "publisher": "OpenAI",
         "source_type": "rss",
         "content_status": "full",
-        "published_at": "2026-12-19T07:00:00Z",
+        "published_at": "2026-12-21T07:00:00Z",
         "url": "https://example.com/frontier-model",
     }
     monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)

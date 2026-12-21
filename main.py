@@ -217,13 +217,9 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
 def _candidate_priority(article: dict) -> tuple:
     reference, _reference_type = freshness_reference(article)
     timestamp = reference.timestamp() if reference else 0
-
-    ranking = score_importance(article)
-
     return (
-        int(article.get("source_tier", 4)),
-        -ranking["importance_score"],
         -timestamp,
+        int(article.get("source_tier", 4)),
     )
 
 

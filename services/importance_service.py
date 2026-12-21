@@ -404,17 +404,31 @@ def classify_notification(article: dict) -> dict[str, object]:
             "classification_confidence": "HIGH",
         })
 
+    promotional_text = re.compile(
+        r"\b(best deal|buy now|sale|discount|coupon|shopping|"
+        r"price drop|black friday|affiliate|promo code)\b",
+        re.I,
+    )
+    if promotional_text.search(text):
+        return finish({
+            "decision": "SKIP",
+            "reason": "promotional_or_shopping_content",
+            "priority": "SKIP",
+            "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
+        })
+
     importance = str(article.get("importance") or "").upper()
     major_signal = bool(
         CATEGORY_MAJOR_PATTERNS[category].search(text)
         or article.get("major_development")
     )
     has_sufficient_evidence = (
-        source_tier <= 2
+        source_tier <= 3
         and content_status in {"full", "partial", "research_abstract"}
-        and len(evidence) >= SUBSTANTIAL_CONTENT_MIN_LENGTH
+        and len(evidence) >= 100
         and verification not in {"INSUFFICIENT_CONTENT", "UNVERIFIED"}
-        and article.get("source_type") != "arxiv"
     )
     if has_sufficient_evidence and (
         major_signal or importance in {"HIGH", "CRITICAL"}
