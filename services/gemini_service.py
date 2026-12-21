@@ -395,6 +395,7 @@ class GeminiService:
         circuit_breaker=None,
         max_concurrency: int = 3,
         max_retry_after_seconds: float = MAX_RETRY_AFTER_SECONDS,
+        retry_budget_seconds: float = 60.0,
     ):
         if not api_key and client is None:
             raise ValueError("Gemini API key is required")
@@ -441,6 +442,7 @@ class GeminiService:
         self.retry_max_delay_seconds = retry_max_delay_seconds
         self.request_timeout_ms = request_timeout_ms
         self.max_retry_after_seconds = max(1.0, float(max_retry_after_seconds))
+        self.retry_budget_seconds = max(1.0, float(retry_budget_seconds))
         self.circuit_breaker = circuit_breaker
         self._metrics_lock = threading.Lock()
         self._metrics = {
@@ -614,6 +616,7 @@ class GeminiService:
                 "Gemini circuit breaker is open; article processing is deferred"
             )
 
+        operation_started = time.monotonic()
         for attempt in range(1, self.max_attempts + 1):
             LOG.info(
                 "[Gemini] %s: starting attempt %d/%d",
@@ -700,6 +703,17 @@ class GeminiService:
                         delay,
                         min(retry_after, self.max_retry_after_seconds),
                     )
+                remaining_budget = self.retry_budget_seconds - (
+                    time.monotonic() - operation_started
+                )
+                if remaining_budget <= 0 or delay > remaining_budget:
+                    self._increment_metric("failures")
+                    self._increment_metric("retry_exhausted")
+                    if self.circuit_breaker:
+                        self.circuit_breaker.record_gemini_failure()
+                    raise RuntimeError(
+                        f"Gemini {operation} failed: {reason} (retry budget exhausted)"
+                    ) from None
 
                 LOG.warning(
                     "Gemini %s failed (%s); retrying attempt %d/%d "

@@ -832,3 +832,109 @@ def test_cybersecurity_priority_one_critical_and_high_alerts_route_immediately()
     assert filtered["alerts"][0]["severity_label"] == "CRITICAL"
     assert filtered["alerts"][1]["security_level"] == "S1"
     assert filtered["alerts"][1]["severity_label"] == "HIGH"
+
+
+def test_failed_gemini_503_does_not_fabricate_send_now_classification(monkeypatch):
+    finished = []
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def is_gemini_circuit_open(self):
+            return False
+
+        def claim_queued_articles(self, *_args, **_kwargs):
+            return [
+                {
+                    "article_id": "gemini-503-article",
+                    "url": "https://example.com/503-article",
+                    "title": "AI model announcement",
+                    "category": "AI",
+                    "notification_decision": "SEND_NOW",
+                    "processing_attempts": 1,
+                    "normalized_url": "https://example.com/503-article",
+                }
+            ]
+
+        def finish_queued_article(self, article_id_value, **kwargs):
+            finished.append((article_id_value, kwargs))
+            return "RETRY"
+
+        def get_pending_notification_count(self):
+            return 0
+
+    def fake_process_article(*_args, **_kwargs):
+        raise RuntimeError("Gemini general news analysis failed: temporary Gemini service failure (HTTP 503) after 3 attempts")
+
+    monkeypatch.setattr(main, "collect_news", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(main, "process_article", fake_process_article)
+
+    settings = SimpleNamespace(
+        gemini_api_key="k",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_max_attempts=3,
+        gemini_retry_base_delay_seconds=1.0,
+        gemini_retry_max_delay_seconds=8.0,
+        gemini_max_concurrency=2,
+        gemini_request_timeout_ms=20000,
+        max_articles_per_run=8,
+        max_article_age_hours=48,
+        news_queue_lease_seconds=900,
+        news_queue_max_retries=5,
+    )
+
+    result = main.run_general_news_pipeline({}, settings, FakeDB(), None, "exec-503")
+    assert result["status"] == "partial_failure"
+    assert result["articles_processing_failed"] == 1
+    assert result["classification_counts"] == {"SEND_NOW": 0, "DIGEST": 0, "SKIP": 0}
+    assert result["notification_documents_created"] == 0
+    assert result["notification_documents_persisted"] == 0
+    assert finished[0][0] == "gemini-503-article"
+    assert finished[0][1]["succeeded"] is False
+
+
+def test_gemini_retry_budget_stops_retries_when_exhausted(monkeypatch):
+    class OverloadError(Exception):
+        code = 503
+        status = "UNAVAILABLE"
+        message = "temporarily unavailable"
+
+    calls = 0
+
+    class Models:
+        def generate_content(self, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise OverloadError()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", lambda _s: None)
+    clock = [0.0]
+
+    def fake_monotonic():
+        clock[0] += 3.0
+        return clock[0]
+
+    monkeypatch.setattr("services.gemini_service.time.monotonic", fake_monotonic)
+    service = GeminiService(
+        "",
+        model="gemini-3.5-flash-lite",
+        max_attempts=5,
+        retry_base_delay_seconds=2.0,
+        retry_max_delay_seconds=4.0,
+        retry_budget_seconds=1.5,
+        client=type("Client", (), {"models": Models()})(),
+    )
+    with pytest.raises(RuntimeError, match="retry budget exhausted"):
+        service.analyze_general_news({"title": "Test", "content": "Details"}, "SINGLE_SOURCE")
+
+    assert calls == 1
+    metrics = service.get_metrics()
+    assert metrics["retry_exhausted"] == 1
+    assert metrics["failures"] == 1

@@ -2482,12 +2482,8 @@ def run_general_news_pipeline(
                     articles_persisted += int(
                         bool(processed_article.get("article_persisted"))
                     )
-                    decision = normalize_general_decision(
-                        processed_article.get("notification_decision")
-                    )
-                    if decision in classification_counts:
-                        classification_counts[decision] += 1
-                        category_counts[decision] += 1
+                    # Do NOT count pre-screening notification_decision as a completed
+                    # classification when processing failed (e.g., Gemini 503 error).
                     if persistence_attempted and not processed_article.get(
                         "notification_persisted"
                     ):
@@ -3195,6 +3191,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "last_collection_candidates_selected_by_category",
             {},
         )
+        decision_qualification_counts = db.get_state(
+            "last_collection_decision_counts",
+            {},
+        )
+        collection_stale_rejected = (
+            int(decision_qualification_counts.get("stale", 0))
+            if isinstance(decision_qualification_counts, dict)
+            else 0
+        )
         collection_stages = db.get_state(
             "last_collection_candidate_stages_by_category",
             {},
@@ -3321,10 +3326,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "articles_processing_attempted": articles_processing_attempted,
             "articles_processing_succeeded": articles_processing_succeeded,
             "articles_processing_failed": articles_processing_failed,
-            "decision_qualification_counts": db.get_state(
-                "last_collection_decision_counts",
-                {},
-            ),
+            "decision_qualification_counts": decision_qualification_counts,
+            "collection_stale_rejected": collection_stale_rejected,
             "qualified_by_category": db.get_state(
                 "last_collection_qualified_by_category",
                 {},
@@ -3341,7 +3344,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "last_collection_duplicates_rejected",
                 0,
             ),
-            "articles_rejected_stale": stale_rejected,
+            "articles_rejected_stale": collection_stale_rejected + stale_rejected,
+            "queue_stale_rejected": stale_rejected,
             "articles_awaiting_processing": (
                 queue_metrics.get("pending", 0)
                 + queue_metrics.get("processing", 0)
@@ -3354,7 +3358,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             },
             "articles_processed": successful,
             "articles_failed": queue_metrics.get("failed", 0),
+            "queue_permanently_failed": queue_metrics.get("failed", 0),
             "articles_scheduled_for_retry": queue_metrics.get("retry", 0),
+            "queue_retry_scheduled": queue_metrics.get("retry", 0),
             "article_telegram_notifications_sent": delivered,
             "article_notification_classified_send_now": classification_counts[
                 "SEND_NOW"
