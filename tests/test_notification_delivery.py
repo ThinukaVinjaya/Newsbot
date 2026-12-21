@@ -738,7 +738,8 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
     assert main.process_article(article, database, Gemini()) is True
     assert database.saved["notification_decision"] == "IMMEDIATE"
     assert database.saved["immediate_notification_status"] == "pending"
-    assert database.saved["daily_digest_status"] == "eligible"
+    assert database.saved["daily_digest_status"] == "excluded"
+    assert database.saved["weekly_digest_status"] == "excluded"
 
 
 def test_undated_recently_collected_article_is_excluded_without_inventing_published_at(

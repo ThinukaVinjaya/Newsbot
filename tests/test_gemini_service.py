@@ -257,12 +257,21 @@ def test_gemini_invalid_api_key_is_clear_and_not_retried(monkeypatch):
         models = Models()
 
     monkeypatch.setattr("services.gemini_service.time.sleep", lambda _: None)
+    service = GeminiService(
+        "",
+        model="supported-test-model",
+        client=Client(),
+    )
     with pytest.raises(RuntimeError, match="API key is invalid") as error:
-        GeminiService("", model="supported-test-model", client=Client()).analyze(
+        service.analyze(
             {"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW"
         )
     assert "secret-value" not in str(error.value)
     assert calls == 1
+    metrics = service.get_metrics()
+    assert metrics["request_attempts"] == 1
+    assert metrics["permanent_failures"] == 1
+    assert metrics["retries"] == 0
 
 
 def test_gemini_exhausted_quota_reports_clear_failure_after_configured_attempts(monkeypatch):
@@ -280,15 +289,25 @@ def test_gemini_exhausted_quota_reports_clear_failure_after_configured_attempts(
 
     monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
     monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
+    service = GeminiService(
+        "",
+        model="supported-test-model",
+        max_attempts=3,
+        client=Client(),
+    )
     with pytest.raises(RuntimeError, match="rate limit or quota exhausted after 3 attempts"):
-        GeminiService(
-            "",
-            model="supported-test-model",
-            max_attempts=3,
-            client=Client(),
-        ).analyze({"title": "Title", "content": "Source material"}, "SINGLE_SOURCE", "LOW")
+        service.analyze(
+            {"title": "Title", "content": "Source material"},
+            "SINGLE_SOURCE",
+            "LOW",
+        )
     assert calls == 3
     assert delays == [1.0, 2.0]
+    metrics = service.get_metrics()
+    assert metrics["request_attempts"] == 3
+    assert metrics["retries"] == 2
+    assert metrics["retry_exhausted"] == 1
+    assert metrics["failures"] == 1
 
 
 def test_gemini_model_validation_rejects_unavailable_model_without_retry():
@@ -393,11 +412,19 @@ def test_gemini_circuit_breaker_skips_requests_when_open():
     class Client:
         models = Models()
 
+    service = GeminiService(
+        "",
+        model="supported-test-model",
+        client=Client(),
+        circuit_breaker=Circuit(),
+    )
     with pytest.raises(RuntimeError, match="circuit breaker is open"):
-        GeminiService(
-            "",
-            model="supported-test-model",
-            client=Client(),
-            circuit_breaker=Circuit(),
-        ).analyze({"title": "Title", "content": "Source"}, "SINGLE_SOURCE", "LOW")
+        service.analyze(
+            {"title": "Title", "content": "Source"},
+            "SINGLE_SOURCE",
+            "LOW",
+        )
+    metrics = service.get_metrics()
+    assert metrics["deferred_by_circuit"] == 1
+    assert metrics["circuit_breaker_state"] == "OPEN"
 

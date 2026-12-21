@@ -5,6 +5,7 @@ import pytest
 
 from services.security_monitor_service import (
     CISA_KEV_URL,
+    SRI_LANKA_CERT_URL,
     SECURITY_SOURCES,
     SecurityCancellation,
     SecurityPipelineCancelled,
@@ -103,6 +104,41 @@ def test_security_http_connection_and_read_timeouts_are_explicit(
     assert session.kwargs["timeout"] == (5, 20)
     assert session.kwargs["stream"] is True
     assert service.request_metrics["source_timeout_count"] == 1
+    assert service.request_metrics["source_request_attempt_count"] == 1
+
+
+def test_slcert_connection_failure_records_timeout_and_sanitized_attempt_metrics(
+    monkeypatch,
+):
+    class Session:
+        headers = {}
+
+        def __init__(self):
+            self.kwargs = []
+
+        def get(self, _url, **kwargs):
+            self.kwargs.append(kwargs)
+            raise requests.ConnectionError("do not persist raw exception text")
+
+    monkeypatch.setattr(
+        "services.security_monitor_service.SECURITY_REQUEST_MAX_ATTEMPTS",
+        2,
+    )
+    session = Session()
+    service = SecurityMonitorService(FakeDatabase(), object(), session=session)
+    service.cancellation.wait = lambda _delay: None
+
+    with pytest.raises(requests.ConnectionError):
+        service._get_text(SRI_LANKA_CERT_URL)
+
+    assert len(session.kwargs) == 2
+    assert all(call["timeout"] == (4, 12) for call in session.kwargs)
+    assert service.request_metrics["source_request_attempts_by_source"][
+        "slcert"
+    ] == 2
+    reason = service.request_metrics["source_failure_reasons_by_source"]["slcert"]
+    assert "ConnectionError" in reason
+    assert "do not persist raw exception text" not in reason
 
 
 def test_security_retry_budget_ends_before_attempt_limit(monkeypatch):

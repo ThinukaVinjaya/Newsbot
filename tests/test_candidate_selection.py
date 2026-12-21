@@ -56,6 +56,97 @@ def test_candidate_importance_is_scored_after_subject_category_inference():
     assert qualified[0]["priority"] == "P1"
 
 
+def test_current_technology_story_can_qualify_for_the_candidate_queue():
+    article = {
+        "title": "Enterprise technology team updates its private cloud platform",
+        "url": "https://example.com/enterprise-cloud-update",
+        "publisher": "Example Enterprise",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 1,
+        "published_at": utc_now() - timedelta(minutes=10),
+        "description": (
+            "The routine platform update adds deployment controls, audit logs, "
+            "and compatibility for enterprise workloads."
+        ),
+        "content": (
+            "The software engineering team documented the new controls and "
+            "migration guidance. Existing customers can update through the "
+            "supported release channel without changing their infrastructure."
+        ),
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+
+    qualified, _counts, by_category = main._priority_first_candidates(
+        [article],
+        digest_max_count=10,
+    )
+
+    assert len(qualified) == 1
+    assert qualified[0]["category"] == "Technology"
+    assert by_category["Technology"] == 1
+
+
+def test_siri_ai_agent_story_is_qualified_as_ai_without_brand_based_inference():
+    article = {
+        "title": "Apple is building Siri AI agents to run on your device",
+        "url": "https://example.com/siri-agents",
+        "publisher": "Example Technology News",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 2,
+        "published_at": utc_now() - timedelta(minutes=10),
+        "description": (
+            "The on-device artificial intelligence agents are designed to "
+            "complete tasks using context from applications."
+        ),
+        "content": (
+            "The report describes a technical change to the Siri assistant, "
+            "including local model execution and agent coordination. "
+        ) * 3,
+        "content_status": "full",
+        "verification_status": "CONFIGURED_SOURCE",
+    }
+
+    qualified, _counts, by_category = main._priority_first_candidates(
+        [article],
+        digest_max_count=10,
+    )
+
+    assert len(qualified) == 1
+    assert qualified[0]["category"] == "AI"
+    assert by_category["AI"] == 1
+
+
+def test_promotional_technology_rejection_records_its_reason():
+    article = {
+        "title": "Software platform offers a limited-time discount",
+        "url": "https://example.com/software-discount",
+        "publisher": "Example Software",
+        "category": "Technology",
+        "source_type": "rss",
+        "source_tier": 2,
+        "published_at": utc_now() - timedelta(minutes=10),
+        "description": "A software platform is available at a discounted price.",
+        "content": "The offer includes a coupon and a limited-time discount.",
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+    }
+
+    qualified, _counts, _by_category = main._priority_first_candidates(
+        [article],
+        digest_max_count=10,
+    )
+
+    assert qualified == []
+    assert article["category"] == "Technology"
+    assert article["notification_decision"] == "SKIP"
+    assert article["notification_decision_reason"] == (
+        "promotional_or_shopping_content"
+    )
+
+
 def test_candidate_merge_keeps_best_original_source_and_all_references():
     candidates = [
         {

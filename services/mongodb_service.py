@@ -608,10 +608,14 @@ class MongoDBService:
                 else "skipped"
             ),
         )
-        document.setdefault(
-            "daily_digest_status",
-            "eligible",
+        digest_eligibility = (
+            "eligible"
+            if str(document.get("notification_decision") or "").upper()
+            == "DIGEST"
+            else "excluded"
         )
+        document.setdefault("daily_digest_status", digest_eligibility)
+        document.setdefault("weekly_digest_status", digest_eligibility)
 
         try:
             insert_result = self.articles.insert_one(document)
@@ -1951,12 +1955,103 @@ class MongoDBService:
         )
         return status
 
-    def get_security_alert_metrics(self) -> dict[str, int]:
-        return {
+    def get_security_alert_metrics(
+        self,
+        *,
+        max_attempts: int = 5,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        if max_attempts < 1:
+            raise ValueError("Security alert retry limit must be positive")
+        now = now or utc_now()
+        metrics = {
             status.lower(): self.security_alerts.count_documents(
                 {"delivery_status": status}
             )
             for status in ("PENDING", "SENDING", "RETRY", "SENT", "FAILED")
+        }
+        due_retry = {
+            "$and": [
+                {"delivery_status": {"$in": ["PENDING", "RETRY"]}},
+                {
+                    "$or": [
+                        {"next_retry_at": {"$lte": now}},
+                        {"next_retry_at": {"$exists": False}},
+                        {"next_retry_at": None},
+                    ]
+                },
+                {
+                    "$or": [
+                        {"delivery_attempts": {"$lt": max_attempts}},
+                        {"delivery_attempts": {"$exists": False}},
+                    ]
+                },
+            ]
+        }
+        expired_lease = {
+            "$and": [
+                {"delivery_status": "SENDING"},
+                {
+                    "$or": [
+                        {"delivery_lease_until": {"$type": "date", "$lte": now}},
+                        {"delivery_lease_until": {"$exists": False}},
+                        {"delivery_lease_until": None},
+                        {"delivery_lease_until": {"$not": {"$type": "date"}}},
+                    ]
+                },
+            ]
+        }
+        metrics["exhausted_pending"] = self.security_alerts.count_documents(
+            {
+                "delivery_status": {"$in": ["PENDING", "RETRY"]},
+                "delivery_attempts": {"$gte": max_attempts},
+            }
+        )
+        metrics["retry_eligible"] = self.security_alerts.count_documents(
+            due_retry
+        )
+        metrics["expired_processing_leases"] = (
+            self.security_alerts.count_documents(expired_lease)
+        )
+        return metrics
+
+    @staticmethod
+    def _freshness_period_query(
+        period_start: datetime,
+        period_end: datetime,
+    ) -> dict:
+        period_range = {"$gte": period_start, "$lt": period_end}
+        no_reference_timestamp = {
+            "$or": [
+                {"freshness_reference_at": {"$exists": False}},
+                {"freshness_reference_at": None},
+            ]
+        }
+        return {
+            "$or": [
+                {"freshness_reference_at": period_range},
+                {
+                    "$and": [
+                        no_reference_timestamp,
+                        {"published_at": period_range},
+                    ]
+                },
+                {
+                    "$and": [
+                        no_reference_timestamp,
+                        {"published_at": {"$not": {"$type": "date"}}},
+                        {"source_updated_at": period_range},
+                    ]
+                },
+                {
+                    "$and": [
+                        no_reference_timestamp,
+                        {"published_at": {"$not": {"$type": "date"}}},
+                        {"source_updated_at": {"$not": {"$type": "date"}}},
+                        {"updated_at": period_range},
+                    ]
+                },
+            ]
         }
 
     def get_articles_for_period(
@@ -1975,26 +2070,7 @@ class MongoDBService:
 
         query = {
             "notification_decision": "DIGEST",
-            "$or": [
-                {"published_at": {"$gte": period_start, "$lt": period_end}},
-                {"source_updated_at": {"$gte": period_start, "$lt": period_end}},
-                {"updated_at": {"$gte": period_start, "$lt": period_end}},
-                {
-                    "$and": [
-                        {
-                            "freshness_reference_type": {
-                                "$in": ["publication", "source_update"]
-                            }
-                        },
-                        {
-                            "freshness_reference_at": {
-                                "$gte": period_start,
-                                "$lt": period_end,
-                            }
-                        },
-                    ]
-                },
-            ],
+            **self._freshness_period_query(period_start, period_end),
         }
         if digest_type is not None:
             if digest_type not in {"daily", "weekly"}:
@@ -2008,6 +2084,54 @@ class MongoDBService:
             .sort("freshness_reference_at", DESCENDING)
             .limit(limit)
         )
+
+    def get_digest_exclusion_counts_for_period(
+        self,
+        period_start: datetime,
+        period_end: datetime,
+        *,
+        digest_type: str,
+    ) -> dict[str, int]:
+        if digest_type not in {"daily", "weekly"}:
+            raise ValueError("digest_type must be 'daily' or 'weekly'")
+        period_start = normalize_datetime(period_start)
+        period_end = normalize_datetime(period_end)
+        if period_start >= period_end:
+            raise ValueError("period_start must be earlier than period_end")
+
+        query = {
+            "$and": [
+                self._freshness_period_query(period_start, period_end),
+                {
+                    f"{digest_type}_digest_status": {
+                        "$nin": ["sent", "SENT"]
+                    }
+                },
+            ]
+        }
+        projection = {
+            "_id": 0,
+            "notification_decision": 1,
+            "notification_decision_reason": 1,
+        }
+        counts: dict[str, int] = {}
+        for article in self.articles.find(query, projection):
+            decision = str(
+                article.get("notification_decision") or ""
+            ).upper()
+            if decision == "DIGEST":
+                continue
+            if decision == "IMMEDIATE":
+                reason = "immediate_classification"
+            elif decision == "SKIP":
+                reason = str(
+                    article.get("notification_decision_reason")
+                    or "skip_without_reason"
+                )
+            else:
+                reason = "classification_missing"
+            counts[reason] = counts.get(reason, 0) + 1
+        return counts
 
     def update_article_analysis(
         self,
@@ -3103,6 +3227,7 @@ class MongoDBService:
         eligible_article_count: int | None = None,
         selected_article_count: int | None = None,
         included_article_count: int | None = None,
+        digest_metrics: dict | None = None,
     ) -> None:
 
         digest_update = {
@@ -3121,6 +3246,8 @@ class MongoDBService:
             digest_update["selected_article_count"] = selected_article_count
         if included_article_count is not None:
             digest_update["included_article_count"] = included_article_count
+        if digest_metrics:
+            digest_update.update(digest_metrics)
 
         self.digests.update_one(
             {
@@ -3133,6 +3260,18 @@ class MongoDBService:
                     "lease_until": "",
                 },
             },
+        )
+
+    def get_digest(
+        self,
+        digest_type: str,
+        period_key: datetime,
+    ) -> dict | None:
+        return self.digests.find_one(
+            {
+                "digest_type": digest_type,
+                "period_key": period_key,
+            }
         )
 
     def latest_digest(
@@ -3161,21 +3300,27 @@ class MongoDBService:
         self,
         article_ids: list[str],
         digest_type: str = "daily",
-    ) -> None:
+    ) -> int:
 
-        if article_ids:
-            self.articles.update_many(
-                {
-                    "article_id": {
-                        "$in": article_ids,
-                    }
-                },
-                {
-                    "$set": {
-                        f"{digest_type}_digest_status": "sent",
-                    }
-                },
-            )
+        if digest_type not in {"daily", "weekly"}:
+            raise ValueError("digest_type must be 'daily' or 'weekly'")
+        if not article_ids:
+            return 0
+        result = self.articles.update_many(
+            {
+                "article_id": {
+                    "$in": article_ids,
+                }
+            },
+            {
+                "$set": {
+                    f"{digest_type}_digest_status": "sent",
+                }
+            },
+        )
+        if not getattr(result, "acknowledged", True):
+            raise RuntimeError("MongoDB did not acknowledge digest inclusion")
+        return int(getattr(result, "matched_count", 0))
 
     # --------------------------------------------------
     # SOURCE HEALTH

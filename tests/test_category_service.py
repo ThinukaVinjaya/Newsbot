@@ -107,3 +107,38 @@ def test_specific_scientific_and_robotics_subjects_are_classified():
         "A community event mentions AI art",
         "The event describes a local creative gathering without technical details.",
     ) is None
+
+
+def test_ai_agent_coverage_uses_subject_evidence_not_apple_brand():
+    assert infer_primary_category(
+        "Apple is building Siri AI agents to run on your device",
+        "The agents use on-device artificial intelligence to complete tasks.",
+        source_category="Technology",
+    ) == "AI"
+    assert infer_primary_category(
+        "Apple announces quarterly earnings",
+        "The company reported revenue and executive changes.",
+        source_category="AI",
+    ) is None
+
+
+def test_enterprise_technology_and_software_engineering_are_classified():
+    assert infer_primary_category(
+        "Enterprise technology team deploys a private cloud platform",
+        "The service runs internal workloads on a managed cloud platform.",
+    ) == "Technology"
+    assert infer_primary_category(
+        "Software engineering release improves dependency management",
+        "The programming tool adds package resolution and build diagnostics.",
+    ) == "Technology"
+
+
+def test_robotics_framework_automation_and_space_mission_subjects_are_classified():
+    assert infer_primary_category(
+        "Robotics framework adds motion planning for factory arms",
+        "The robot software framework targets industrial automation.",
+    ) == "Automation & Robotics"
+    assert infer_primary_category(
+        "Space mission discovers a new exoplanet",
+        "Astronomers confirmed the planet with telescope observations.",
+    ) == "Astronomy & Space"

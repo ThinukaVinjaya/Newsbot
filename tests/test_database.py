@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 from threading import Barrier, Lock, Thread
 from types import SimpleNamespace
 
+import pytest
+
 from services.deduplication_service import url_fingerprint
 from services.mongodb_service import MongoDBService
 from utils.date_utils import utc_now
@@ -1141,13 +1143,138 @@ def test_digest_article_query_uses_inclusive_start_and_exclusive_end():
     end = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
     service.get_articles_for_period(start, end)
     assert service.articles.query["notification_decision"] == "DIGEST"
-    assert {"published_at": {"$gte": start, "$lt": end}} in service.articles.query["$or"]
     assert {
-        "$and": [
-            {"freshness_reference_type": {"$in": ["publication", "source_update"]}},
-            {"freshness_reference_at": {"$gte": start, "$lt": end}},
-        ]
+        "freshness_reference_at": {"$gte": start, "$lt": end}
     } in service.articles.query["$or"]
+    service.get_articles_for_period(start, end, digest_type="weekly")
+    assert service.articles.query["weekly_digest_status"] == {
+        "$nin": ["sent", "SENT"]
+    }
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected_status"),
+    [("DIGEST", "eligible"), ("SKIP", "excluded"), ("IMMEDIATE", "excluded")],
+)
+def test_saved_articles_have_explicit_daily_and_weekly_digest_eligibility(
+    decision,
+    expected_status,
+):
+    class Articles:
+        def insert_one(self, document):
+            self.document = document
+            return SimpleNamespace(acknowledged=True)
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+    service.dedup_fingerprints = SimpleNamespace(
+        update_one=lambda *_args, **_kwargs: None
+    )
+
+    service.save_article(
+        {
+            "url": "https://example.com/story",
+            "title": "Article",
+            "notification_decision": decision,
+        }
+    )
+
+    assert service.articles.document["daily_digest_status"] == expected_status
+    assert service.articles.document["weekly_digest_status"] == expected_status
+
+
+def test_mark_digest_articles_returns_acknowledged_article_count():
+    class Articles:
+        def update_many(self, query, update):
+            self.query = query
+            self.update = update
+            return SimpleNamespace(acknowledged=True, matched_count=2)
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+
+    assert service.mark_digest_articles(["one", "two"], "weekly") == 2
+    assert service.articles.update["$set"] == {"weekly_digest_status": "sent"}
+
+
+def test_digest_exclusion_metrics_count_decisions_without_reading_notifications():
+    class Articles:
+        def find(self, query, projection):
+            self.query = query
+            self.projection = projection
+            return [
+                {
+                    "notification_decision": "SKIP",
+                    "notification_decision_reason": "promotional_or_shopping_content",
+                },
+                {"notification_decision": "IMMEDIATE"},
+                {"notification_decision": "DIGEST"},
+            ]
+
+    service = MongoDBService("", "test", client=Client())
+    service.articles = Articles()
+    start = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+
+    counts = service.get_digest_exclusion_counts_for_period(
+        start,
+        end,
+        digest_type="daily",
+    )
+
+    assert counts == {
+        "promotional_or_shopping_content": 1,
+        "immediate_classification": 1,
+    }
+    assert service.articles.projection["notification_decision"] == 1
+    assert service.articles.query["$and"][1] == {
+        "daily_digest_status": {"$nin": ["sent", "SENT"]}
+    }
+
+
+def test_security_queue_metrics_report_exhausted_pending_without_mutating_records():
+    class Alerts:
+        def __init__(self):
+            self.queries = []
+
+        def count_documents(self, query):
+            self.queries.append(query)
+            status = query.get("delivery_status")
+            if status == "PENDING":
+                return 20
+            if status == "SENDING":
+                return 0
+            if status == "RETRY":
+                return 0
+            if status == "SENT":
+                return 13
+            if status == "FAILED":
+                return 0
+            if (
+                status == {"$in": ["PENDING", "RETRY"]}
+                and query.get("delivery_attempts") == {"$gte": 5}
+            ):
+                return 20
+            if isinstance(query.get("$and"), list):
+                return 0
+            raise AssertionError(f"Unexpected security metrics query: {query}")
+
+        def update_many(self, *_args, **_kwargs):
+            raise AssertionError("Queue metrics must be read-only")
+
+    service = MongoDBService("", "test", client=Client())
+    service.security_alerts = Alerts()
+
+    metrics = service.get_security_alert_metrics(
+        now=datetime(2026, 12, 21, tzinfo=timezone.utc),
+        max_attempts=5,
+    )
+
+    assert metrics["pending"] == 20
+    assert metrics["sent"] == 13
+    assert metrics["exhausted_pending"] == 20
+    assert metrics["retry_eligible"] == 0
+    assert metrics["expired_processing_leases"] == 0
 
 
 def test_digest_update_persists_formatted_message_chunks():

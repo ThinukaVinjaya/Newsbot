@@ -455,12 +455,15 @@ class SecurityMonitorService:
         self.session = session or requests.Session()
         self.request_metrics = {
             "source_request_count": 0,
+            "source_request_attempt_count": 0,
+            "source_request_attempts_by_source": {},
             "source_timeout_count": 0,
             "source_error_count": 0,
             "source_request_duration_seconds": {},
             "source_request_counts_by_source": {},
             "source_timeout_counts_by_source": {},
             "source_errors_by_source": {},
+            "source_failure_reasons_by_source": {},
         }
         self.source_metrics: dict[str, dict] = {}
         self.session.headers.update(
@@ -477,6 +480,24 @@ class SecurityMonitorService:
             if url.startswith(source["source_url"]):
                 return source["source_id"]
         return "unknown"
+
+    @staticmethod
+    def _sanitized_failure_reason(exc: Exception) -> str:
+        exception_types = []
+        current: BaseException | None = exc
+        errno = None
+        while current is not None and len(exception_types) < 4:
+            name = type(current).__name__
+            if name not in exception_types:
+                exception_types.append(name)
+            current_errno = getattr(current, "errno", None)
+            if isinstance(current_errno, int):
+                errno = current_errno
+            current = current.__cause__ or current.__context__
+        reason = " caused_by ".join(exception_types)
+        if errno is not None:
+            reason += f" errno={errno}"
+        return reason
 
     @staticmethod
     def _retry_delay(attempt: int, response=None) -> float:
@@ -548,6 +569,13 @@ class SecurityMonitorService:
                 }
                 if request_headers:
                     request_kwargs["headers"] = request_headers
+                self.request_metrics["source_request_attempt_count"] += 1
+                attempts_by_source = self.request_metrics[
+                    "source_request_attempts_by_source"
+                ]
+                attempts_by_source[source_id] = (
+                    attempts_by_source.get(source_id, 0) + 1
+                )
                 try:
                     if self._uses_default_session:
                         headers = dict(self.session.headers)
@@ -654,15 +682,22 @@ class SecurityMonitorService:
             )
         except SecurityPipelineCancelled:
             raise
-        except (requests.Timeout, TimeoutError):
+        except (requests.Timeout, TimeoutError) as exc:
             self.request_metrics["source_timeout_count"] += 1
             timeouts = self.request_metrics["source_timeout_counts_by_source"]
             timeouts[source_id] = timeouts.get(source_id, 0) + 1
+            self.request_metrics["source_failure_reasons_by_source"][
+                source_id
+            ] = self._sanitized_failure_reason(exc)
             raise
-        except Exception:
+        except Exception as exc:
             self.request_metrics["source_error_count"] += 1
             errors = self.request_metrics["source_errors_by_source"]
             errors[source_id] = errors.get(source_id, 0) + 1
+            reasons = self.request_metrics[
+                "source_failure_reasons_by_source"
+            ]
+            reasons[source_id] = self._sanitized_failure_reason(exc)
             raise
         finally:
             elapsed = time.monotonic() - request_started
@@ -1333,9 +1368,14 @@ class SecurityMonitorService:
             raise
         except Exception as exc:
             self.cancellation.check()
+            failure_reason = self._sanitized_failure_reason(exc)
+            self.request_metrics["source_failure_reasons_by_source"][
+                source_id
+            ] = failure_reason
             self.source_metrics[source_id] = {
                 "duration_seconds": round(time.monotonic() - started, 3),
                 "error": type(exc).__name__,
+                "failure_reason": failure_reason,
                 "http_status": getattr(
                     getattr(exc, "response", None),
                     "status_code",
@@ -1344,17 +1384,18 @@ class SecurityMonitorService:
                 "ok": False,
             }
             LOG.warning(
-                "Security source %s failed after %.2fs (%s, HTTP %s)",
+                "Security source %s failed after %.2fs (%s; %s, HTTP %s)",
                 source_id,
                 time.monotonic() - started,
                 type(exc).__name__,
+                failure_reason,
                 self.source_metrics[source_id]["http_status"] or "n/a",
             )
             self.database.record_source_health(
                 _source_record(
                     source,
                     ok=False,
-                    error=type(exc).__name__,
+                    error=failure_reason,
                 )
             )
             return [], False
@@ -1480,6 +1521,18 @@ class SecurityMonitorService:
             "security_alert_retries": delivery["retries"],
             "security_alerts_pending": delivery["pending"],
             "security_alerts_failed": delivery["failed_records"],
+            "security_alerts_exhausted_pending": delivery.get(
+                "exhausted_pending",
+                0,
+            ),
+            "security_alerts_retry_eligible": delivery.get(
+                "retry_eligible",
+                0,
+            ),
+            "security_expired_processing_leases": delivery.get(
+                "expired_processing_leases",
+                0,
+            ),
             "red_alerts_delivered": delivery["red"],
             "orange_alerts_delivered": delivery["orange"],
             "blue_alerts_delivered": delivery["blue"],
@@ -1516,6 +1569,15 @@ class SecurityMonitorService:
                     + status_metrics.get("sending", 0)
                 ),
                 "failed_records": status_metrics.get("failed", 0),
+                "exhausted_pending": status_metrics.get(
+                    "exhausted_pending",
+                    0,
+                ),
+                "retry_eligible": status_metrics.get("retry_eligible", 0),
+                "expired_processing_leases": status_metrics.get(
+                    "expired_processing_leases",
+                    0,
+                ),
                 "sinhala_validation_failures": 0,
                 "incomplete_bilingual_alerts": 0,
             }
@@ -1704,6 +1766,12 @@ class SecurityMonitorService:
                 + status_metrics.get("sending", 0)
             ),
             "failed_records": status_metrics.get("failed", 0),
+            "exhausted_pending": status_metrics.get("exhausted_pending", 0),
+            "retry_eligible": status_metrics.get("retry_eligible", 0),
+            "expired_processing_leases": status_metrics.get(
+                "expired_processing_leases",
+                0,
+            ),
             "sinhala_validation_failures": sinhala_validation_failures,
             "incomplete_bilingual_alerts": sinhala_validation_failures,
         }

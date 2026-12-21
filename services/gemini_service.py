@@ -262,13 +262,45 @@ class GeminiService:
         self.retry_max_delay_seconds = retry_max_delay_seconds
         self.request_timeout_ms = request_timeout_ms
         self.circuit_breaker = circuit_breaker
+        self._metrics_lock = threading.Lock()
+        self._metrics = {
+            "operations": 0,
+            "request_attempts": 0,
+            "retries": 0,
+            "successes": 0,
+            "failures": 0,
+            "permanent_failures": 0,
+            "retry_exhausted": 0,
+            "deferred_by_circuit": 0,
+        }
         if not 1 <= max_concurrency <= 10:
             raise ValueError("Gemini concurrency limit must be between 1 and 10")
+        self.max_concurrency = max_concurrency
         with self._semaphore_lock:
             self._request_semaphore = self._semaphores.setdefault(
                 max_concurrency,
                 threading.BoundedSemaphore(max_concurrency),
             )
+
+    def _increment_metric(self, metric: str) -> None:
+        with self._metrics_lock:
+            self._metrics[metric] += 1
+
+    def get_metrics(self) -> dict[str, int | str | bool]:
+        with self._metrics_lock:
+            metrics = dict(self._metrics)
+        circuit_checker = getattr(
+            self.circuit_breaker,
+            "is_gemini_circuit_open",
+            None,
+        )
+        metrics["circuit_breaker_state"] = (
+            ("OPEN" if circuit_checker() else "CLOSED")
+            if callable(circuit_checker)
+            else "UNAVAILABLE"
+        )
+        metrics["max_concurrency"] = self.max_concurrency
+        return metrics
 
     @classmethod
     def _status_code(cls, error: Exception) -> int | None:
@@ -380,10 +412,13 @@ class GeminiService:
         return None
 
     def _request(self, operation: str, call):
+        self._increment_metric("operations")
         if (
             self.circuit_breaker
             and self.circuit_breaker.is_gemini_circuit_open()
         ):
+            self._increment_metric("deferred_by_circuit")
+            self._increment_metric("failures")
             raise RuntimeError(
                 "Gemini circuit breaker is open; article processing is deferred"
             )
@@ -397,8 +432,10 @@ class GeminiService:
 
             try:
                 with self._request_semaphore:
+                    self._increment_metric("request_attempts")
                     result = call()
 
+                self._increment_metric("successes")
                 print(
                     f"[Gemini] {operation}: attempt {attempt} succeeded",
                     flush=True,
@@ -418,8 +455,13 @@ class GeminiService:
                 )
 
                 if not retryable or attempt == self.max_attempts:
+                    self._increment_metric("failures")
+                    if not retryable:
+                        self._increment_metric("permanent_failures")
                     if retryable and self.circuit_breaker:
                         self.circuit_breaker.record_gemini_failure()
+                    if retryable and attempt == self.max_attempts:
+                        self._increment_metric("retry_exhausted")
                     suffix = (
                         f" after {attempt} attempts"
                         if retryable and attempt == self.max_attempts
@@ -430,6 +472,7 @@ class GeminiService:
                         f"Gemini {operation} failed: {reason}{suffix}"
                     ) from None
 
+                self._increment_metric("retries")
                 delay = min(
                     self.retry_max_delay_seconds,
                     self.retry_base_delay_seconds

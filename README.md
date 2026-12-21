@@ -66,6 +66,24 @@ Execution metrics use different units intentionally:
   `selected_article_count` is what the formatter chose; and
   `included_article_count` is nonzero only after successful delivery and
   persistence. Failed sends remain recoverable and do not mark articles sent.
+- Digest history also records `digest_articles_eligible`, the applicable
+  `daily_digest_articles_*` or `weekly_digest_articles_*` selected/sent/included
+  counts, and `digest_articles_excluded_by_reason`. Digest article counts are
+  not Telegram message or message-part counts. Exclusions cover in-period,
+  not-yet-included records; previously included articles are not counted as
+  excluded. A confirmed sent digest whose article inclusion update was
+  incomplete is reconciled on a rerun without resending the digest.
+- Digest period selection uses the persisted freshness reference (publication
+  date first, then source-update date), with legacy date-field fallbacks. Both
+  daily and weekly eligibility are persisted on article records; digest
+  generation reads those article records, not immediate-notification documents.
+- `security_alerts_exhausted_pending`, `security_alerts_retry_eligible`, and
+  `security_expired_processing_leases` describe queue state, not delivered
+  alerts. Gemini request metrics distinguish operations, actual attempts,
+  retries, successes, permanent failures, retry exhaustion, and circuit state.
+  Security source request counts are logical requests; attempt metrics are
+  separately exposed by source. Sanitized failure reasons include exception
+  types and numeric error codes only, not raw exception messages.
 
 ## Sources
 

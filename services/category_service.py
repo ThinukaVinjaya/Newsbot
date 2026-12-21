@@ -64,6 +64,7 @@ ASTRO_PATTERN = re.compile(
 )
 ROBOTICS_PATTERN = re.compile(
     r"\b(robotics|robotic|humanoid|industrial robot|robot arm|"
+    r"robotics framework|robot software framework|robot operating system|"
     r"autonomous manufacturing|sim-to-real|robot control|robot perception|"
     r"robot manipulation|physical ai|autonomous robotic)\b",
     re.I,
@@ -78,7 +79,8 @@ AUTOMATION_PATTERN = re.compile(
 AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
     r"frontier model|foundation model|language model|large language model|"
-    r"llm|ai model|ai research|ai agent|ai safety|reasoning model|"
+    r"llm|ai model|ai research|ai[- ]agents?|agentic ai|"
+    r"ai[- ]powered agents?|ai safety|reasoning model|"
     r"neural network|model training|model release|model evaluation|"
     r"claude|gemini|gpt(?:-[\w.]+)?)\b",
     re.I,
@@ -89,7 +91,7 @@ AI_ORGANIZATION_PATTERN = re.compile(
 )
 AI_SUBJECT_CONTEXT_PATTERN = re.compile(
     r"\b(ai|artificial intelligence|model|language|llm|research|safety|"
-    r"agent|training|reasoning|inference|neural network|generative)\b",
+        r"agents?|training|reasoning|inference|neural network|generative)\b",
     re.I,
 )
 FESTO_PATTERN = re.compile(r"\bfesto\b", re.I)
@@ -99,9 +101,13 @@ FESTO_AUTOMATION_CONTEXT_PATTERN = re.compile(
     re.I,
 )
 TECHNOLOGY_PATTERN = re.compile(
-    r"\b(software|software package|package release|packages?|operating system|hardware|semiconductor|processor|chip|"
-    r"cloud computing|internet infrastructure|developer tool|platform|"
-    r"cybersecurity|technology product|data center)\b",
+    r"\b(software|software package|package release|packages?|operating system|"
+        r"hardware|semiconductor|processor|chip|cloud computing|cloud platform|"
+        r"cloud service|internet infrastructure|developer tools?|developer "
+        r"platform|software engineering|software development|enterprise "
+        r"technology|enterprise software|business software|programming language|"
+        r"database system|software framework|application framework|"
+        r"cybersecurity|technology product|data center|it infrastructure)\b",
     re.I,
 )
 CONSUMER_APP_PATTERN = re.compile(

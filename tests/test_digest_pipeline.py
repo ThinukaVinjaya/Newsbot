@@ -29,6 +29,7 @@ class DigestDatabase:
         self.digest_requests = []
         self.digest_updates = []
         self.marked = []
+        self.operations = []
 
     def initialize(self):
         pass
@@ -51,10 +52,13 @@ class DigestDatabase:
         return []
 
     def update_digest(self, *args, **kwargs):
+        self.operations.append(("update", args[5]))
         self.digest_updates.append((args, kwargs))
 
     def mark_digest_articles(self, article_ids, *, digest_type):
         self.marked.append((list(article_ids), digest_type))
+        self.operations.append(("mark", digest_type))
+        return len(article_ids)
 
     def set_state(self, *_args):
         pass
@@ -94,6 +98,9 @@ def test_digest_pipeline_delivers_persisted_digest_articles_by_period(
     digest_type,
 ):
     database = DigestDatabase()
+    database.get_digest_exclusion_counts_for_period = (
+        lambda *_args, **_kwargs: {"promotional_or_shopping_content": 2}
+    )
     telegram = RecordingTelegram()
     monkeypatch.setattr(main, "utc_now", lambda: NOW)
     monkeypatch.setattr(
@@ -119,6 +126,17 @@ def test_digest_pipeline_delivers_persisted_digest_articles_by_period(
     assert database.digest_updates[-1][0][5] == "sent"
     assert database.digest_updates[-1][1]["eligible_article_count"] == 1
     assert database.digest_updates[-1][1]["included_article_count"] == 1
+    metrics = database.digest_updates[-1][1]["digest_metrics"]
+    assert metrics["digest_articles_eligible"] == 1
+    assert metrics[f"{digest_type}_digest_articles_selected"] == 1
+    assert metrics[f"{digest_type}_digest_articles_sent"] == 1
+    assert metrics[f"{digest_type}_digest_articles_included"] == 1
+    assert metrics["digest_articles_excluded_by_reason"] == {
+        "promotional_or_shopping_content": 2
+    }
+    assert database.operations.index(("update", "sent")) < database.operations.index(
+        ("mark", digest_type)
+    )
 
 
 def test_failed_digest_delivery_remains_retryable_without_marking_articles(
@@ -146,3 +164,59 @@ def test_failed_digest_delivery_remains_retryable_without_marking_articles(
     assert database.digest_updates[-1][1]["eligible_article_count"] == 1
     assert database.digest_updates[-1][1]["selected_article_count"] == 1
     assert database.digest_updates[-1][1]["included_article_count"] == 0
+    metrics = database.digest_updates[-1][1]["digest_metrics"]
+    assert metrics["daily_digest_articles_sent"] == 0
+    assert metrics["daily_digest_articles_included"] == 0
+
+
+def test_digest_inclusion_failure_does_not_relabel_delivered_digest_failed(
+    monkeypatch,
+):
+    database = DigestDatabase()
+    telegram = RecordingTelegram()
+
+    def fail_marking(*_args, **_kwargs):
+        raise RuntimeError("MongoDB inclusion update failed")
+
+    database.mark_digest_articles = fail_marking
+    monkeypatch.setattr(main, "utc_now", lambda: NOW)
+    monkeypatch.setattr(main, "MongoDBService", lambda *_args, **_kwargs: database)
+    monkeypatch.setattr(main, "TelegramService", lambda *_args, **_kwargs: telegram)
+
+    with pytest.raises(RuntimeError, match="inclusion update failed"):
+        main.run_digest(settings(), "daily")
+
+    assert telegram.messages
+    assert database.digest_updates[-1][0][5] == "sent"
+    assert database.digest_updates[-1][1]["included_article_count"] == 0
+
+
+def test_sent_digest_reconciles_article_inclusion_without_resending(
+    monkeypatch,
+):
+    database = DigestDatabase()
+    database.get_digest = lambda *_args: {
+        "delivery_status": "sent",
+        "article_ids": ["digest-article-1"],
+        "period_start": NOW - timedelta(days=1),
+        "period_end": NOW,
+        "text": "Previously delivered digest",
+        "selected_article_count": 1,
+        "eligible_article_count": 1,
+        "digest_articles_eligible": 1,
+        "daily_digest_articles_selected": 1,
+        "daily_digest_articles_sent": 1,
+        "daily_digest_articles_included": 0,
+    }
+    telegram = RecordingTelegram()
+    monkeypatch.setattr(main, "utc_now", lambda: NOW)
+    monkeypatch.setattr(main, "MongoDBService", lambda *_args, **_kwargs: database)
+    monkeypatch.setattr(main, "TelegramService", lambda *_args, **_kwargs: telegram)
+
+    result = main.run_digest(settings(), "daily")
+
+    assert result["status"] == "already_processed"
+    assert result["included_article_count"] == 1
+    assert telegram.messages == []
+    assert database.marked == [(["digest-article-1"], "daily")]
+    assert database.digest_updates[-1][0][5] == "sent"

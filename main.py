@@ -716,6 +716,12 @@ def _priority_first_candidates(
     immediate_candidates: list[dict] = []
     digest_candidates: list[dict] = []
 
+    def mark_rejected(article: dict, reason: str) -> None:
+        article["category"] = _article_subject_category(article)
+        article["notification_decision"] = "SKIP"
+        article["notification_decision_reason"] = reason
+        article["priority"] = "SKIP"
+
     for article in articles:
         _normalize_freshness_timestamps(article)
         try:
@@ -724,6 +730,7 @@ def _priority_first_candidates(
             )
         except ValueError:
             counts["SKIP"] += 1
+            mark_rejected(article, "invalid_source_url")
             continue
 
         title_key = re.sub(
@@ -735,8 +742,18 @@ def _priority_first_candidates(
         if fingerprint in seen:
             counts["SKIP"] += 1
             counts["duplicates"] += 1
+            mark_rejected(article, "duplicate_candidate")
             continue
         seen.add(fingerprint)
+
+        inferred_category = infer_primary_category(
+            article.get("title"),
+            article.get("description"),
+            article.get("content"),
+            article.get("category"),
+        )
+        category = inferred_category or "unknown"
+        article["category"] = category
 
         eligibility = dict(article)
         eligibility["freshness_status"] = freshness_status(
@@ -755,21 +772,18 @@ def _priority_first_candidates(
             if freshness_key in counts:
                 counts[freshness_key] += 1
             counts["SKIP"] += 1
+            mark_rejected(article, f"article_{freshness_key}")
             continue
-        inferred_category = infer_primary_category(
-            eligibility.get("title"),
-            eligibility.get("description"),
-            eligibility.get("content"),
-            eligibility.get("category"),
-        )
-        category = inferred_category or "unknown"
         eligibility["category"] = category
-        article["category"] = category
         ranking = score_importance(eligibility)
         eligibility.update(ranking)
         article["category"] = category
         decision = classify_notification(eligibility)
         priority = str(decision.get("priority") or "P3").upper()
+        article["category"] = category
+        article["notification_decision"] = decision["decision"]
+        article["notification_decision_reason"] = decision["reason"]
+        article["priority"] = priority
         if decision["decision"] == "SKIP":
             counts["SKIP"] += 1
             continue
@@ -1200,20 +1214,29 @@ def collect_news(
             selected_by_category.get(category, 0) + 1
         )
 
-    collection_stages = {
-        category: {
-            "discovered": 0,
-            "normalized": 0,
-            "new": 0,
-            "fresh": 0,
-            "qualified": 0,
-            "rejected": 0,
-            "selected": 0,
-            "digest_selected": 0,
-            "persisted": 0,
-            "queue_duplicates": 0,
-            "queue_rejected": 0,
+    stage_template = {
+        "discovered": 0,
+        "normalized": 0,
+        "new": 0,
+        "fresh": 0,
+        "qualified": 0,
+        "rejected": 0,
+        "rejected_by_reason": {},
+        "selected": 0,
+        "digest_selected": 0,
+        "persisted": 0,
+        "queue_duplicates": 0,
+        "queue_rejected": 0,
+    }
+
+    def empty_collection_stages() -> dict:
+        return {
+            key: {} if isinstance(value, dict) else 0
+            for key, value in stage_template.items()
         }
+
+    collection_stages = {
+        category: empty_collection_stages()
         for category in (
             set(CANONICAL_GENERAL_CATEGORIES) | {"Uncategorized"}
         )
@@ -1223,7 +1246,7 @@ def collect_news(
         category = _article_subject_category(article)
         category_stages = collection_stages.setdefault(
             category,
-            {key: 0 for key in next(iter(collection_stages.values()))},
+            empty_collection_stages(),
         )
         category_stages[stage] += 1
 
@@ -1235,11 +1258,22 @@ def collect_news(
             increment_stage(article, "fresh")
     for article in unseen:
         increment_stage(article, "new")
+        if article.get("notification_decision") == "SKIP":
+            category = _article_subject_category(article)
+            category_stages = collection_stages.setdefault(
+                category,
+                empty_collection_stages(),
+            )
+            reasons = category_stages["rejected_by_reason"]
+            reason = str(
+                article.get("notification_decision_reason") or "unspecified"
+            )
+            reasons[reason] = reasons.get(reason, 0) + 1
     for category, count in priority_by_category.items():
         category = normalize_category(category) or "Uncategorized"
         category_stages = collection_stages.setdefault(
             category,
-            {key: 0 for key in next(iter(collection_stages.values()))},
+            empty_collection_stages(),
         )
         category_stages["qualified"] += count
     for article in selected:
@@ -1249,7 +1283,7 @@ def collect_news(
     for category, stages in collection_stages.items():
         stages["rejected"] = max(
             0,
-            stages["discovered"] - stages["qualified"],
+            stages["new"] - stages["qualified"],
         )
     for category, queue_stages in (
         queue_result.get("by_category", {}).items()
@@ -1259,7 +1293,7 @@ def collect_news(
         category = normalize_category(category) or "Uncategorized"
         category_stages = collection_stages.setdefault(
             category,
-            {key: 0 for key in next(iter(collection_stages.values()))},
+            empty_collection_stages(),
         )
         category_stages["persisted"] = (
             queue_stages.get("enqueued", 0)
@@ -1273,6 +1307,13 @@ def collect_news(
     db.set_state(
         "last_collection_candidate_stages_by_category",
         collection_stages,
+    )
+    db.set_state(
+        "last_collection_rejection_reasons_by_category",
+        {
+            category: stages["rejected_by_reason"]
+            for category, stages in collection_stages.items()
+        },
     )
     db.set_state(
         "last_collection_articles_new_by_category",
@@ -1383,6 +1424,7 @@ def process_article(
         article["analysis_status"] = "excluded"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
+        article["weekly_digest_status"] = "excluded"
         article["notification_decision"] = "SKIP"
         article["notification_decision_reason"] = (
             "article_date_unknown_conservative_skip"
@@ -1509,6 +1551,7 @@ def process_article(
         article["analysis_status"] = "failed"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
+        article["weekly_digest_status"] = "excluded"
         article["notification_decision"] = "SKIP"
         article["notification_decision_reason"] = "insufficient_content"
 
@@ -1542,6 +1585,7 @@ def process_article(
         article["analysis_status"] = "excluded"
         article["immediate_notification_status"] = "skipped"
         article["daily_digest_status"] = "excluded"
+        article["weekly_digest_status"] = "excluded"
         article["notification_decision"] = "SKIP"
         article["notification_decision_reason"] = (
             f"article_{article['freshness_status']}"
@@ -1688,9 +1732,9 @@ def process_article(
     article["immediate_notification_status"] = (
         "pending" if immediate else "skipped"
     )
-    article["daily_digest_status"] = (
-        "eligible" if decision in {"IMMEDIATE", "DIGEST"} else "excluded"
-    )
+    digest_status = "eligible" if decision == "DIGEST" else "excluded"
+    article["daily_digest_status"] = digest_status
+    article["weekly_digest_status"] = digest_status
     article["notification_decision"] = decision
     article["notification_decision_reason"] = classification["reason"]
     article["priority"] = classification["priority"]
@@ -2191,6 +2235,7 @@ def run_general_news_pipeline(
             "articles_processing_succeeded": 0,
             "articles_processing_failed": 0,
             "delivered": 0,
+            "gemini_metrics": gemini.get_metrics(),
         }
     circuit_checker = getattr(db, "is_gemini_circuit_open", None)
     circuit_open = bool(circuit_checker and circuit_checker())
@@ -2443,6 +2488,11 @@ def run_general_news_pipeline(
         "last_notification_classification_by_category",
         classification_by_category,
     )
+    gemini_metrics = gemini.get_metrics()
+    LOG.info(
+        "Gemini request metrics: %s",
+        json.dumps(gemini_metrics, sort_keys=True),
+    )
     pending_reader = getattr(db, "get_pending_notification_count", None)
     pending_notifications = pending_reader() if pending_reader else 0
     LOG.info(
@@ -2535,6 +2585,7 @@ def run_general_news_pipeline(
             values.get("processing_failed", 0)
             for values in classification_by_category.values()
         ),
+        "gemini_metrics": gemini_metrics,
     }
 
 
@@ -3126,6 +3177,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "source_request_count",
                 0,
             ),
+            "security_source_request_attempt_count": security_metrics.get(
+                "source_request_attempt_count",
+                0,
+            ),
+            "security_source_request_attempts_by_source": security_metrics.get(
+                "source_request_attempts_by_source",
+                {},
+            ),
             "security_source_request_duration_seconds": security_metrics.get(
                 "source_request_duration_seconds",
                 {},
@@ -3138,10 +3197,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "source_error_count",
                 0,
             ),
+            "security_source_failure_reasons_by_source": security_metrics.get(
+                "source_failure_reasons_by_source",
+                {},
+            ),
             "security_source_metrics": security_metrics.get(
                 "source_metrics",
                 {},
             ),
+            "gemini_metrics": general_result.get("gemini_metrics", {}),
             "candidates_selected": len(new_candidates),
             "candidates_persisted_to_queue": candidates_persisted_to_queue,
             "articles_claimed": articles_claimed,
@@ -3422,7 +3486,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
 def run_digest(
     settings: Settings,
     digest_type: str,
-) -> dict[str, str | int]:
+) -> dict[str, object]:
 
     db = MongoDBService(
         settings.mongodb_uri,
@@ -3457,6 +3521,71 @@ def run_digest(
 
         period_key = window_end
 
+        prior_digest = (
+            db.get_digest(digest_type, period_key)
+            if hasattr(db, "get_digest")
+            else None
+        )
+        if (
+            prior_digest
+            and prior_digest.get("delivery_status") == "sent"
+            and prior_digest.get("article_ids")
+        ):
+            article_ids = prior_digest["article_ids"]
+            included_count = db.mark_digest_articles(
+                article_ids,
+                digest_type=digest_type,
+            )
+            metric_prefix = f"{digest_type}_digest_articles"
+            selected_count = prior_digest.get(
+                f"{metric_prefix}_selected",
+                prior_digest.get("selected_article_count", len(article_ids)),
+            )
+            sent_count = prior_digest.get(
+                f"{metric_prefix}_sent",
+                len(article_ids),
+            )
+            digest_metrics = {
+                f"{metric_prefix}_included": included_count,
+            }
+            if "digest_articles_eligible" in prior_digest:
+                digest_metrics["digest_articles_eligible"] = prior_digest[
+                    "digest_articles_eligible"
+                ]
+            if "digest_articles_excluded_by_reason" in prior_digest:
+                digest_metrics["digest_articles_excluded_by_reason"] = (
+                    prior_digest["digest_articles_excluded_by_reason"]
+                )
+            db.update_digest(
+                digest_type,
+                period_key,
+                prior_digest.get("period_start", window_start),
+                prior_digest.get("period_end", window_end),
+                article_ids,
+                "sent",
+                text=prior_digest.get("text", ""),
+                messages=prior_digest.get("messages"),
+                eligible_article_count=prior_digest.get(
+                    "eligible_article_count"
+                ),
+                selected_article_count=selected_count,
+                included_article_count=included_count,
+                digest_metrics=digest_metrics,
+            )
+            return {
+                "status": "already_processed",
+                "article_count": 0,
+                "eligible_article_count": prior_digest.get(
+                    "digest_articles_eligible"
+                ),
+                "selected_article_count": selected_count,
+                "sent_article_count": sent_count,
+                "included_article_count": included_count,
+                "digest_articles_excluded_by_reason": prior_digest.get(
+                    "digest_articles_excluded_by_reason"
+                ),
+            }
+
         if not db.reserve_digest(
             digest_type,
             period_key,
@@ -3471,6 +3600,39 @@ def run_digest(
             return {
                 "status": "already_processed",
                 "article_count": 0,
+                "eligible_article_count": (
+                    prior_digest.get("digest_articles_eligible")
+                    if prior_digest
+                    else None
+                ),
+                "selected_article_count": (
+                    prior_digest.get(
+                        f"{digest_type}_digest_articles_selected",
+                        prior_digest.get("selected_article_count"),
+                    )
+                    if prior_digest
+                    else None
+                ),
+                "sent_article_count": (
+                    prior_digest.get(
+                        f"{digest_type}_digest_articles_sent",
+                    )
+                    if prior_digest
+                    else None
+                ),
+                "included_article_count": (
+                    prior_digest.get(
+                        f"{digest_type}_digest_articles_included",
+                        prior_digest.get("included_article_count"),
+                    )
+                    if prior_digest
+                    else None
+                ),
+                "digest_articles_excluded_by_reason": (
+                    prior_digest.get("digest_articles_excluded_by_reason")
+                    if prior_digest
+                    else None
+                ),
             }
 
         articles = db.get_articles_for_period(
@@ -3480,8 +3642,8 @@ def run_digest(
             digest_type=digest_type,
         )
 
+        gemini = None
         if digest_type == "daily":
-            gemini = None
             if settings.gemini_api_key and settings.gemini_model:
                 gemini = GeminiService(
                     settings.gemini_api_key,
@@ -3512,6 +3674,7 @@ def run_digest(
                             {
                                 "analysis_status": "failed",
                                 "daily_digest_status": "retry",
+                                "weekly_digest_status": "retry",
                                 "analysis_error": type(exc).__name__,
                             },
                         )
@@ -3546,18 +3709,44 @@ def run_digest(
                 },
             )
 
-        eligible = [
-            item
-            for item in articles
-            if item.get("notification_decision") == "DIGEST"
-            and item.get("english_summary")
-            and item.get("sinhala_summary")
-            and item.get("content_status") != "insufficient_content"
-            and item.get("analysis_status") != "failed"
-            and is_usable_source_url(
-                item.get("original_url") or item.get("url")
+        gemini_metrics = gemini.get_metrics() if gemini else None
+        if gemini_metrics is not None:
+            LOG.info(
+                "Digest Gemini request metrics: %s",
+                json.dumps(gemini_metrics, sort_keys=True),
             )
-        ]
+
+        eligible = []
+        excluded_by_reason: dict[str, int] = (
+            db.get_digest_exclusion_counts_for_period(
+                window_start,
+                window_end,
+                digest_type=digest_type,
+            )
+            if hasattr(db, "get_digest_exclusion_counts_for_period")
+            else {}
+        )
+        for item in articles:
+            if item.get("notification_decision") != "DIGEST":
+                reason = "not_digest_classification"
+            elif item.get("analysis_status") == "failed":
+                reason = "analysis_failed"
+            elif item.get("content_status") == "insufficient_content":
+                reason = "insufficient_content"
+            elif not str(item.get("english_summary") or "").strip():
+                reason = "missing_english_summary"
+            elif not str(item.get("sinhala_summary") or "").strip():
+                reason = "missing_sinhala_summary"
+            elif not is_usable_source_url(
+                item.get("original_url") or item.get("url")
+            ):
+                reason = "invalid_source_url"
+            elif not item.get("article_id"):
+                reason = "missing_article_id"
+            else:
+                eligible.append(item)
+                continue
+            excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
 
         try:
             if digest_type == "daily":
@@ -3614,69 +3803,130 @@ def run_digest(
                 eligible_article_count=len(eligible),
                 selected_article_count=0,
                 included_article_count=0,
+                digest_metrics={
+                    "digest_articles_eligible": len(eligible),
+                    f"{digest_type}_digest_articles_selected": 0,
+                    f"{digest_type}_digest_articles_sent": 0,
+                    f"{digest_type}_digest_articles_included": 0,
+                    "digest_articles_excluded_by_reason": excluded_by_reason,
+                },
             )
             raise
 
+        selected_ids = {
+            item.get("article_id")
+            for item in digest_articles
+            if item.get("article_id")
+        }
+        selected_urls = {
+            normalize_url(str(item.get("original_url") or item.get("url") or ""))
+            for item in digest_articles
+        }
+        for item in eligible:
+            if item.get("article_id") in selected_ids:
+                continue
+            normalized_url = normalize_url(
+                str(item.get("original_url") or item.get("url") or "")
+            )
+            reason = (
+                "duplicate_source_url"
+                if normalized_url in selected_urls
+                else "not_selected_by_digest_formatter"
+            )
+            excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+
         try:
-
             telegram.send_html_messages(message_chunks)
-
-            _record_health(
-                db,
-                "telegram",
-                "Telegram",
-                True,
-                1,
-                processed=True,
-            )
-
-            db.set_state(
-                "last_telegram_success",
-                utc_now(),
-            )
-
+        except Exception as exc:
             db.update_digest(
                 digest_type,
                 period_key,
                 window_start,
                 end,
-                [item["article_id"] for item in digest_articles],
-                "sent",
-                text=text,
-                messages=message_chunks,
-                eligible_article_count=len(eligible),
-                selected_article_count=len(digest_articles),
-                included_article_count=len(digest_articles),
-            )
-
-            db.mark_digest_articles([
-                item["article_id"]
-                for item in digest_articles
-            ], digest_type=digest_type)
-
-        except Exception:
-
-            _record_health(
-                db,
-                "telegram",
-                "Telegram",
-                False,
-                error="delivery failed",
-            )
-
-            db.update_digest(
-                digest_type,
-                period_key,
-                window_start,
-                now,
                 [],
                 "failed",
                 eligible_article_count=len(eligible),
                 selected_article_count=len(digest_articles),
                 included_article_count=0,
+                digest_metrics={
+                    "digest_articles_eligible": len(eligible),
+                    f"{digest_type}_digest_articles_selected": len(
+                        digest_articles
+                    ),
+                    f"{digest_type}_digest_articles_sent": 0,
+                    f"{digest_type}_digest_articles_included": 0,
+                    "digest_articles_excluded_by_reason": excluded_by_reason,
+                },
+            )
+            _record_health(
+                db,
+                "telegram",
+                "Telegram",
+                False,
+                error=type(exc).__name__,
+            )
+            raise
+
+        article_ids = [item["article_id"] for item in digest_articles]
+        digest_metrics = {
+            "digest_articles_eligible": len(eligible),
+            f"{digest_type}_digest_articles_selected": len(digest_articles),
+            f"{digest_type}_digest_articles_sent": len(digest_articles),
+            f"{digest_type}_digest_articles_included": 0,
+            "digest_articles_excluded_by_reason": excluded_by_reason,
+        }
+        db.update_digest(
+            digest_type,
+            period_key,
+            window_start,
+            end,
+            article_ids,
+            "sent",
+            text=text,
+            messages=message_chunks,
+            eligible_article_count=len(eligible),
+            selected_article_count=len(digest_articles),
+            included_article_count=0,
+            digest_metrics=digest_metrics,
+        )
+
+        included_count = db.mark_digest_articles(
+            article_ids,
+            digest_type=digest_type,
+        )
+        if included_count != len(article_ids):
+            raise RuntimeError(
+                "Digest was delivered, but MongoDB acknowledged inclusion for "
+                f"{included_count} of {len(article_ids)} articles"
             )
 
-            raise
+        digest_metrics[f"{digest_type}_digest_articles_included"] = (
+            included_count
+        )
+        db.update_digest(
+            digest_type,
+            period_key,
+            window_start,
+            end,
+            article_ids,
+            "sent",
+            text=text,
+            messages=message_chunks,
+            eligible_article_count=len(eligible),
+            selected_article_count=len(digest_articles),
+            included_article_count=included_count,
+            digest_metrics=digest_metrics,
+        )
+
+        _record_health(
+            db,
+            "telegram",
+            "Telegram",
+            True,
+            1,
+            processed=True,
+        )
+        db.set_state("last_telegram_success", utc_now())
 
         LOG.info(
             "Sent %s digest eligible_articles=%d selected_articles=%d "
@@ -3684,15 +3934,38 @@ def run_digest(
             digest_type,
             len(eligible),
             len(digest_articles),
-            len(digest_articles),
+            included_count,
         )
-
+        LOG.info(
+            "Digest metrics: %s",
+            json.dumps(
+                {
+                    "digest_articles_eligible": len(eligible),
+                    f"{digest_type}_digest_articles_selected": len(
+                        digest_articles
+                    ),
+                    f"{digest_type}_digest_articles_sent": len(
+                        digest_articles
+                    ),
+                    f"{digest_type}_digest_articles_included": included_count,
+                    "digest_articles_excluded_by_reason": excluded_by_reason,
+                },
+                sort_keys=True,
+            ),
+        )
         return {
             "status": "succeeded" if digest_articles else "no_new_articles",
             "article_count": len(digest_articles),
             "eligible_article_count": len(eligible),
+            "digest_articles_eligible": len(eligible),
             "selected_article_count": len(digest_articles),
-            "included_article_count": len(digest_articles),
+            "sent_article_count": len(digest_articles),
+            "included_article_count": included_count,
+            f"{digest_type}_digest_articles_selected": len(digest_articles),
+            f"{digest_type}_digest_articles_sent": len(digest_articles),
+            f"{digest_type}_digest_articles_included": included_count,
+            "digest_articles_excluded_by_reason": excluded_by_reason,
+            "gemini_metrics": gemini_metrics,
             "period_start": window_start.isoformat(),
             "period_end": end.isoformat(),
         }
