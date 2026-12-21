@@ -1,3 +1,5 @@
+import pytest
+
 from services.importance_service import (
     classify_notification,
     priority_for_importance,
@@ -136,6 +138,59 @@ def test_promotional_automation_services_are_skipped():
 
     assert decision["decision"] == "SKIP"
     assert decision["reason"] == "promotional_or_shopping_content"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Free online AI security course opens for enrollment",
+        "AI security team is hiring: join our team",
+    ],
+)
+def test_promotional_courses_and_recruitment_are_skipped(title):
+    article = {
+        "title": title,
+        "category": "AI",
+        "source_tier": 2,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "freshness_status": "fresh",
+        "description": (
+            "The organization invites people to enroll in its new program."
+        ),
+        "content": (
+            "The announcement describes an opportunity to participate. "
+            "This is not a research result or substantial technical release."
+        ),
+    }
+
+    decision = classify_notification(article)
+
+    assert decision["decision"] == "SKIP"
+    assert decision["reason"] == "promotional_or_shopping_content"
+
+
+def test_routine_solstice_calendar_story_is_not_digest_news():
+    article = {
+        "title": "Winter solstice 2026 marks the shortest day of the year",
+        "category": "Astronomy & Space",
+        "source_tier": 2,
+        "content_status": "full",
+        "verification_status": "PRIMARY_SOURCE",
+        "freshness_status": "fresh",
+        "description": (
+            "The annual solstice marks the shortest day and longest night."
+        ),
+        "content": (
+            "The seasonal event occurs each year as Earth's axial tilt "
+            "changes the amount of daylight."
+        ),
+    }
+
+    decision = classify_notification(article)
+
+    assert decision["decision"] == "SKIP"
+    assert decision["reason"] == "low_value_routine_content"
 
 
 def test_genuine_automation_product_announcement_is_digest_not_advertisement():

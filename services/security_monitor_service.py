@@ -660,7 +660,11 @@ class SecurityMonitorService:
                         max(0.0, request_deadline - time.monotonic()),
                     )
                     self.cancellation.wait(delay)
-                except (requests.Timeout, requests.ConnectionError) as exc:
+                except (
+                    requests.Timeout,
+                    requests.ConnectionError,
+                    TimeoutError,
+                ) as exc:
                     if attempt == SECURITY_REQUEST_MAX_ATTEMPTS:
                         raise
                     delay = min(

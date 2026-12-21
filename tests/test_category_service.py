@@ -142,3 +142,35 @@ def test_robotics_framework_automation_and_space_mission_subjects_are_classified
         "Space mission discovers a new exoplanet",
         "Astronomers confirmed the planet with telescope observations.",
     ) == "Astronomy & Space"
+
+
+def test_aurora_and_ai_human_development_subjects_are_classified():
+    assert infer_primary_category(
+        "Northern lights forecast signals a strong aurora",
+        "Geomagnetic activity is expected to produce aurorae.",
+    ) == "Astronomy & Space"
+    assert infer_primary_category(
+        "UNGA 81 closes the UN AI and Human Development series",
+        "The series examined AI applications in public services.",
+    ) == "AI"
+    assert infer_primary_category(
+        "AI applications in social life raise new questions",
+        "Researchers examined the impact of artificial intelligence.",
+    ) == "AI"
+
+
+def test_incidental_body_keyword_does_not_determine_primary_category():
+    assert infer_primary_category(
+        "The US is supercharging car dependency",
+        "A transportation policy analysis examines highway investment.",
+        "The article briefly mentions an AI navigation feature.",
+    ) is None
+
+
+def test_ai_category_requires_article_subject_evidence_not_body_only_match():
+    assert infer_primary_category(
+        "A city expands its public transport service",
+        "The transit plan adds routes and lowers fares.",
+        "The report briefly mentions machine learning in unrelated research.",
+        source_category="AI",
+    ) is None

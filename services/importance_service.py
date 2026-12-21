@@ -106,6 +106,14 @@ HIGH_IMPACT_TERMS = (
     "production availability",
 )
 
+LOW_VALUE_ROUTINE_PATTERN = re.compile(
+    r"\b(on this day(?: in history)?|this day in history|"
+    r"from the archives|historical retrospective|throwback|"
+    r"winter solstice.{0,80}(?:shortest day|longest night)|"
+    r"shortest day of the year)\b",
+    re.I,
+)
+
 SUBSTANTIAL_CONTENT_MIN_LENGTH = 150
 IMMEDIATE_SCORE_THRESHOLD = 6
 
@@ -425,7 +433,9 @@ def classify_notification(article: dict) -> dict[str, object]:
         r"offer|free trial|request (?:a )?demo|book (?:a )?demo|"
         r"contact (?:our|the) sales team|request (?:a )?quote|"
         r"we(?:'|’)re hiring|job opening|career opportunity|"
-        r"apply now|join our team)\b",
+        r"apply now|join our team|free (?:online )?(?:course|training|"
+        r"class|webinar|masterclass|certification)|"
+        r"(?:enrol|enroll|register) (?:now|for|in)\b)",
         re.I,
     )
     if promotional_text.search(text):
@@ -443,6 +453,16 @@ def classify_notification(article: dict) -> dict[str, object]:
         CATEGORY_MAJOR_PATTERNS[category].search(text)
         or article.get("major_development")
     )
+    if LOW_VALUE_ROUTINE_PATTERN.search(text) and not major_signal:
+        return finish({
+            "decision": "SKIP",
+            "reason": "low_value_routine_content",
+            "priority": "SKIP",
+            "priority_rank": 0,
+            "intelligence_classification": "LOW_VALUE",
+            "classification_confidence": "HIGH",
+        })
+
     has_sufficient_evidence = (
         source_tier <= 3
         and content_status in {"full", "partial", "research_abstract"}

@@ -457,6 +457,79 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}
 
 
+def test_queue_freshness_query_does_not_let_recent_source_updates_override_publication():
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    freshness_query = MongoDBService._trusted_queue_freshness_query(
+        now - timedelta(hours=48),
+        now + timedelta(hours=6),
+    )
+
+    def matches(document, query):
+        for field, condition in query.items():
+            if field == "$and":
+                if not all(matches(document, clause) for clause in condition):
+                    return False
+                continue
+            if field == "$or":
+                if not any(matches(document, clause) for clause in condition):
+                    return False
+                continue
+            value = document.get(field)
+            if isinstance(condition, dict):
+                for operator, expected in condition.items():
+                    if operator == "$exists" and (field in document) != expected:
+                        return False
+                    if operator == "$type":
+                        is_date = isinstance(value, datetime)
+                        if (expected == "date") != is_date:
+                            return False
+                    if operator == "$not":
+                        if "$type" in expected and isinstance(value, datetime):
+                            return False
+                    if operator == "$gte" and (
+                        not isinstance(value, datetime) or value < expected
+                    ):
+                        return False
+                    if operator == "$lte" and (
+                        not isinstance(value, datetime) or value > expected
+                    ):
+                        return False
+            elif value != condition:
+                return False
+        return True
+
+    assert not matches(
+        {
+            "freshness_timestamp": now - timedelta(days=3),
+            "published_at": now - timedelta(days=3),
+            "source_updated_at": now,
+        },
+        freshness_query,
+    )
+    assert not matches(
+        {
+            "freshness_timestamp": now - timedelta(days=3),
+            "published_at": now,
+            "source_updated_at": now,
+        },
+        freshness_query,
+    )
+    assert matches(
+        {
+            "published_at": now - timedelta(hours=2),
+            "source_updated_at": now - timedelta(days=3),
+        },
+        freshness_query,
+    )
+    assert matches(
+        {
+            "published_at": None,
+            "source_updated_at": now - timedelta(hours=2),
+        },
+        freshness_query,
+    )
+
+
 def test_queue_claims_round_robin_categories_with_rotating_start():
     class Queue:
         def __init__(self):
@@ -1144,8 +1217,13 @@ def test_digest_article_query_uses_inclusive_start_and_exclusive_end():
     service.get_articles_for_period(start, end)
     assert service.articles.query["notification_decision"] == "DIGEST"
     assert {
-        "freshness_reference_at": {"$gte": start, "$lt": end}
+        "digest_eligible_at": {"$gte": start, "$lt": end}
     } in service.articles.query["$or"]
+    assert any(
+        "$and" in clause
+        and {"created_at": {"$gte": start, "$lt": end}} in clause["$and"]
+        for clause in service.articles.query["$or"]
+    )
     service.get_articles_for_period(start, end, digest_type="weekly")
     assert service.articles.query["weekly_digest_status"] == {
         "$nin": ["sent", "SENT"]
@@ -1181,6 +1259,43 @@ def test_saved_articles_have_explicit_daily_and_weekly_digest_eligibility(
 
     assert service.articles.document["daily_digest_status"] == expected_status
     assert service.articles.document["weekly_digest_status"] == expected_status
+    assert (
+        isinstance(service.articles.document["digest_eligible_at"], datetime)
+        if decision == "DIGEST"
+        else service.articles.document["digest_eligible_at"] is None
+    )
+
+
+def test_record_digest_delivery_attempt_is_persisted_before_send():
+    class Digests:
+        update = None
+
+        def update_one(self, query, update):
+            self.query = query
+            self.update = update
+            return SimpleNamespace(
+                acknowledged=True,
+                matched_count=1,
+                modified_count=1,
+            )
+
+    service = MongoDBService("", "test", client=Client())
+    service.digests = Digests()
+    period = datetime(2026, 12, 21, tzinfo=timezone.utc)
+
+    assert service.record_digest_delivery_attempt("daily", period) == 1
+    assert service.digests.query == {
+        "digest_type": "daily",
+        "period_key": period,
+        "delivery_status": "sending",
+    }
+    assert service.digests.update["$inc"] == {
+        "daily_digest_delivery_attempted": 1
+    }
+    assert isinstance(
+        service.digests.update["$set"]["last_delivery_attempt_at"],
+        datetime,
+    )
 
 
 def test_mark_digest_articles_returns_acknowledged_article_count():

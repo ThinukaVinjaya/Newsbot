@@ -1217,6 +1217,7 @@ def collect_news(
     stage_template = {
         "discovered": 0,
         "normalized": 0,
+        "normalized_fresh": 0,
         "new": 0,
         "fresh": 0,
         "qualified": 0,
@@ -1255,9 +1256,11 @@ def collect_news(
     for article in unique.values():
         increment_stage(article, "normalized")
         if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
-            increment_stage(article, "fresh")
+            increment_stage(article, "normalized_fresh")
     for article in unseen:
         increment_stage(article, "new")
+        if freshness_status(dict(article), settings.max_article_age_hours) == "fresh":
+            increment_stage(article, "fresh")
         if article.get("notification_decision") == "SKIP":
             category = _article_subject_category(article)
             category_stages = collection_stages.setdefault(
@@ -1737,6 +1740,12 @@ def process_article(
     article["weekly_digest_status"] = digest_status
     article["notification_decision"] = decision
     article["notification_decision_reason"] = classification["reason"]
+    if decision == "DIGEST":
+        article["digest_eligible_at"] = (
+            normalize_datetime(article.get("digest_eligible_at")) or utc_now()
+        )
+    else:
+        article["digest_eligible_at"] = None
     article["priority"] = classification["priority"]
     article["priority_rank"] = classification["priority_rank"]
     article["intelligence_classification"] = classification.get(
@@ -3547,7 +3556,20 @@ def run_digest(
             )
             digest_metrics = {
                 f"{metric_prefix}_included": included_count,
+                "digest_articles_selected": selected_count,
+                "digest_articles_included": included_count,
             }
+            delivery_attempted_metric = (
+                f"{digest_type}_digest_delivery_attempted"
+            )
+            delivery_succeeded_metric = (
+                f"{digest_type}_digest_delivery_succeeded"
+            )
+            if delivery_attempted_metric in prior_digest:
+                digest_metrics[delivery_attempted_metric] = prior_digest[
+                    delivery_attempted_metric
+                ]
+            digest_metrics[delivery_succeeded_metric] = 1
             if "digest_articles_eligible" in prior_digest:
                 digest_metrics["digest_articles_eligible"] = prior_digest[
                     "digest_articles_eligible"
@@ -3581,6 +3603,16 @@ def run_digest(
                 "selected_article_count": selected_count,
                 "sent_article_count": sent_count,
                 "included_article_count": included_count,
+                "digest_articles_selected": selected_count,
+                "digest_articles_included": included_count,
+                "digest_delivery_attempted": prior_digest.get(
+                    delivery_attempted_metric
+                ),
+                "digest_delivery_succeeded": 1,
+                delivery_attempted_metric: prior_digest.get(
+                    delivery_attempted_metric
+                ),
+                delivery_succeeded_metric: 1,
                 "digest_articles_excluded_by_reason": prior_digest.get(
                     "digest_articles_excluded_by_reason"
                 ),
@@ -3632,6 +3664,44 @@ def run_digest(
                     prior_digest.get("digest_articles_excluded_by_reason")
                     if prior_digest
                     else None
+                ),
+                "digest_delivery_attempted": (
+                    prior_digest.get(
+                        f"{digest_type}_digest_delivery_attempted"
+                    )
+                    if prior_digest
+                    else None
+                ),
+                "digest_delivery_succeeded": (
+                    1
+                    if prior_digest
+                    and prior_digest.get("delivery_status") == "sent"
+                    else (
+                        prior_digest.get(
+                            f"{digest_type}_digest_delivery_succeeded"
+                        )
+                        if prior_digest
+                        else None
+                    )
+                ),
+                f"{digest_type}_digest_delivery_attempted": (
+                    prior_digest.get(
+                        f"{digest_type}_digest_delivery_attempted"
+                    )
+                    if prior_digest
+                    else None
+                ),
+                f"{digest_type}_digest_delivery_succeeded": (
+                    1
+                    if prior_digest
+                    and prior_digest.get("delivery_status") == "sent"
+                    else (
+                        prior_digest.get(
+                            f"{digest_type}_digest_delivery_succeeded"
+                        )
+                        if prior_digest
+                        else None
+                    )
                 ),
             }
 
@@ -3691,23 +3761,48 @@ def run_digest(
 
         for item in articles:
             if item.get("notification_decision"):
+                if item.get("notification_decision") == "DIGEST":
+                    category = normalize_category(item.get("category"))
+                    if (
+                        category in CANONICAL_GENERAL_CATEGORIES
+                        and infer_primary_category(
+                            item.get("title"),
+                            item.get("description"),
+                            item.get("content"),
+                            item.get("category"),
+                        )
+                        != category
+                    ):
+                        item["_digest_exclusion_reason"] = (
+                            "category_subject_mismatch"
+                        )
+                    else:
+                        current_classification = classify_notification(item)
+                        if current_classification["decision"] != "DIGEST":
+                            item["_digest_exclusion_reason"] = (
+                                current_classification["reason"]
+                            )
                 continue
             classification = classify_notification(item)
             item["notification_decision"] = classification["decision"]
             item["notification_decision_reason"] = classification["reason"]
             item["priority"] = classification["priority"]
             item["priority_rank"] = classification["priority_rank"]
-            db.update_article_analysis(
-                item["article_id"],
-                {
-                    "notification_decision": item["notification_decision"],
-                    "notification_decision_reason": item[
-                        "notification_decision_reason"
-                    ],
-                    "priority": item["priority"],
-                    "priority_rank": item["priority_rank"],
-                },
-            )
+            updates = {
+                "notification_decision": item["notification_decision"],
+                "notification_decision_reason": item[
+                    "notification_decision_reason"
+                ],
+                "priority": item["priority"],
+                "priority_rank": item["priority_rank"],
+            }
+            if item["notification_decision"] == "DIGEST":
+                item["digest_eligible_at"] = (
+                    normalize_datetime(item.get("digest_eligible_at"))
+                    or utc_now()
+                )
+                updates["digest_eligible_at"] = item["digest_eligible_at"]
+            db.update_article_analysis(item["article_id"], updates)
 
         gemini_metrics = gemini.get_metrics() if gemini else None
         if gemini_metrics is not None:
@@ -3727,8 +3822,22 @@ def run_digest(
             else {}
         )
         for item in articles:
-            if item.get("notification_decision") != "DIGEST":
+            if item.get("_digest_exclusion_reason"):
+                reason = item["_digest_exclusion_reason"]
+            elif item.get("notification_decision") != "DIGEST":
                 reason = "not_digest_classification"
+            elif (
+                normalize_category(item.get("category"))
+                in CANONICAL_GENERAL_CATEGORIES
+                and infer_primary_category(
+                    item.get("title"),
+                    item.get("description"),
+                    item.get("content"),
+                    item.get("category"),
+                )
+                != normalize_category(item.get("category"))
+            ):
+                reason = "category_subject_mismatch"
             elif item.get("analysis_status") == "failed":
                 reason = "analysis_failed"
             elif item.get("content_status") == "insufficient_content":
@@ -3808,6 +3917,8 @@ def run_digest(
                     f"{digest_type}_digest_articles_selected": 0,
                     f"{digest_type}_digest_articles_sent": 0,
                     f"{digest_type}_digest_articles_included": 0,
+                    "digest_articles_selected": 0,
+                    "digest_articles_included": 0,
                     "digest_articles_excluded_by_reason": excluded_by_reason,
                 },
             )
@@ -3835,6 +3946,22 @@ def run_digest(
             )
             excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
 
+        prior_delivery_attempts = (
+            int(prior_digest.get(
+                f"{digest_type}_digest_delivery_attempted",
+                0,
+            ) or 0)
+            if prior_digest
+            else 0
+        )
+        attempt_recorder = getattr(db, "record_digest_delivery_attempt", None)
+        if attempt_recorder is None:
+            raise RuntimeError(
+                "Digest repository does not support delivery attempt tracking"
+            )
+        attempt_recorder(digest_type, period_key)
+        delivery_attempts = prior_delivery_attempts + 1
+
         try:
             telegram.send_html_messages(message_chunks)
         except Exception as exc:
@@ -3855,6 +3982,14 @@ def run_digest(
                     ),
                     f"{digest_type}_digest_articles_sent": 0,
                     f"{digest_type}_digest_articles_included": 0,
+                    "digest_articles_selected": len(digest_articles),
+                    "digest_articles_included": 0,
+                    f"{digest_type}_digest_delivery_attempted": (
+                        delivery_attempts
+                    ),
+                    f"{digest_type}_digest_delivery_succeeded": 0,
+                    "digest_delivery_attempted": delivery_attempts,
+                    "digest_delivery_succeeded": 0,
                     "digest_articles_excluded_by_reason": excluded_by_reason,
                 },
             )
@@ -3870,9 +4005,15 @@ def run_digest(
         article_ids = [item["article_id"] for item in digest_articles]
         digest_metrics = {
             "digest_articles_eligible": len(eligible),
+            "digest_articles_selected": len(digest_articles),
+            "digest_articles_included": 0,
             f"{digest_type}_digest_articles_selected": len(digest_articles),
             f"{digest_type}_digest_articles_sent": len(digest_articles),
             f"{digest_type}_digest_articles_included": 0,
+            f"{digest_type}_digest_delivery_attempted": delivery_attempts,
+            f"{digest_type}_digest_delivery_succeeded": 1,
+            "digest_delivery_attempted": delivery_attempts,
+            "digest_delivery_succeeded": 1,
             "digest_articles_excluded_by_reason": excluded_by_reason,
         }
         db.update_digest(
@@ -3903,6 +4044,7 @@ def run_digest(
         digest_metrics[f"{digest_type}_digest_articles_included"] = (
             included_count
         )
+        digest_metrics["digest_articles_included"] = included_count
         db.update_digest(
             digest_type,
             period_key,
@@ -3941,6 +4083,8 @@ def run_digest(
             json.dumps(
                 {
                     "digest_articles_eligible": len(eligible),
+                    "digest_articles_selected": len(digest_articles),
+                    "digest_articles_included": included_count,
                     f"{digest_type}_digest_articles_selected": len(
                         digest_articles
                     ),
@@ -3948,6 +4092,12 @@ def run_digest(
                         digest_articles
                     ),
                     f"{digest_type}_digest_articles_included": included_count,
+                    f"{digest_type}_digest_delivery_attempted": (
+                        delivery_attempts
+                    ),
+                    f"{digest_type}_digest_delivery_succeeded": 1,
+                    "digest_delivery_attempted": delivery_attempts,
+                    "digest_delivery_succeeded": 1,
                     "digest_articles_excluded_by_reason": excluded_by_reason,
                 },
                 sort_keys=True,
@@ -3964,6 +4114,12 @@ def run_digest(
             f"{digest_type}_digest_articles_selected": len(digest_articles),
             f"{digest_type}_digest_articles_sent": len(digest_articles),
             f"{digest_type}_digest_articles_included": included_count,
+            f"{digest_type}_digest_delivery_attempted": delivery_attempts,
+            f"{digest_type}_digest_delivery_succeeded": 1,
+            "digest_articles_selected": len(digest_articles),
+            "digest_articles_included": included_count,
+            "digest_delivery_attempted": delivery_attempts,
+            "digest_delivery_succeeded": 1,
             "digest_articles_excluded_by_reason": excluded_by_reason,
             "gemini_metrics": gemini_metrics,
             "period_start": window_start.isoformat(),

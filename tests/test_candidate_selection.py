@@ -329,6 +329,7 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
         def __init__(self):
             self.state = {}
             self.persisted = []
+            self.known = set()
 
         def sync_source_registry(self, _sources):
             pass
@@ -337,7 +338,7 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
             return {}
 
         def known_article_urls(self, _urls):
-            return set()
+            return self.known
 
         def enqueue_articles(self, articles):
             self.persisted = list(articles)
@@ -395,10 +396,15 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
         "content": "Details about local attendance and event scheduling.",
         "content_status": "partial",
     }
+    known_article = {
+        **valid_article,
+        "title": "Previously known software engineering report",
+        "url": "https://example.com/known",
+    }
     monkeypatch.setattr(
         main,
         "collect_all",
-        lambda _sources: ([valid_article, skip_article], []),
+        lambda _sources: ([valid_article, skip_article, known_article], []),
     )
     monkeypatch.setattr(main, "collect_releases", lambda *_args: [])
     settings = SimpleNamespace(
@@ -413,6 +419,7 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
         "arxiv": {"enabled": False},
     }
     db = Database()
+    db.known = {"https://example.com/known"}
 
     selected, _health = main.collect_news(config, settings, db)
 
@@ -421,7 +428,10 @@ def test_collect_news_never_persists_skip_candidates(monkeypatch):
     assert [item["url"] for item in db.persisted] == [valid_article["url"]]
     assert db.state["last_collection_candidates_qualified"] == 1
     category_stages = db.state["last_collection_candidate_stages_by_category"]
-    assert sum(stage["discovered"] for stage in category_stages.values()) == 2
+    assert sum(stage["discovered"] for stage in category_stages.values()) == 3
+    assert sum(stage["normalized_fresh"] for stage in category_stages.values()) == 3
+    assert sum(stage["new"] for stage in category_stages.values()) == 2
+    assert sum(stage["fresh"] for stage in category_stages.values()) == 2
     assert sum(stage["qualified"] for stage in category_stages.values()) == 1
     assert sum(stage["rejected"] for stage in category_stages.values()) == 1
     assert sum(stage["persisted"] for stage in category_stages.values()) == 1

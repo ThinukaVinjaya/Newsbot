@@ -59,7 +59,8 @@ ASTRO_PATTERN = re.compile(
     r"\b(space\s*(agency|mission)|moon|mars|lunar|orbit|"
     r"spacecraft|rocket|satellite|astronomy|astronomical|exoplanet|"
     r"telescope|galaxy|black hole|planetary science|solar storm|space weather|"
-    r"jwst|asteroid|space exploration)\b",
+    r"jwst|asteroid|space exploration|solstice|northern lights|aurora(?:e)?|"
+    r"geomagnetic storm)\b",
     re.I,
 )
 ROBOTICS_PATTERN = re.compile(
@@ -79,7 +80,9 @@ AUTOMATION_PATTERN = re.compile(
 AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
     r"frontier model|foundation model|language model|large language model|"
-    r"llm|ai model|ai research|ai[- ]agents?|agentic ai|"
+    r"llm|ai model|ai research|ai security|ai applications?|"
+    r"ai policy|ai governance|"
+    r"ai and human development|ai in social life|ai[- ]agents?|agentic ai|"
     r"ai[- ]powered agents?|ai safety|reasoning model|"
     r"neural network|model training|model release|model evaluation|"
     r"claude|gemini|gpt(?:-[\w.]+)?)\b",
@@ -171,15 +174,19 @@ def infer_primary_category(
             "Astronomy & Space",
         )
     }
+    subject_sections = (str(title or ""), str(description or ""))
     for category in (
         "AI",
         "Automation & Robotics",
         "Astronomy & Space",
     ):
-        if scores[category]:
+        if scores[category] and any(
+            category_subject_match(category, section)
+            for section in subject_sections
+        ):
             scores[category] += 1
     best_score = max(scores.values(), default=0)
-    if best_score == 0:
+    if best_score < 2:
         return None
     best = [
         category

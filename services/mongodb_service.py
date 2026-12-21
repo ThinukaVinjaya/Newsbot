@@ -616,6 +616,13 @@ class MongoDBService:
         )
         document.setdefault("daily_digest_status", digest_eligibility)
         document.setdefault("weekly_digest_status", digest_eligibility)
+        if str(document.get("notification_decision") or "").upper() == "DIGEST":
+            document["digest_eligible_at"] = (
+                normalize_datetime(document.get("digest_eligible_at"))
+                or utc_now()
+            )
+        else:
+            document.setdefault("digest_eligible_at", None)
 
         try:
             insert_result = self.articles.insert_one(document)
@@ -931,47 +938,10 @@ class MongoDBService:
         now = now or utc_now()
         stale_cutoff = now - timedelta(hours=max_article_age_hours)
         future_cutoff = now + timedelta(hours=6)
-        trusted_freshness = {
-            "$or": [
-                {
-                    "$and": [
-                        {
-                            "freshness_reference_type": {
-                                "$in": ["publication", "source_update"]
-                            }
-                        },
-                        {
-                            "freshness_timestamp": {
-                                "$type": "date",
-                                "$gte": stale_cutoff,
-                                "$lte": future_cutoff,
-                            }
-                        },
-                    ]
-                },
-                {
-                    "published_at": {
-                        "$type": "date",
-                        "$gte": stale_cutoff,
-                        "$lte": future_cutoff,
-                    }
-                },
-                {
-                    "source_updated_at": {
-                        "$type": "date",
-                        "$gte": stale_cutoff,
-                        "$lte": future_cutoff,
-                    }
-                },
-                {
-                    "updated_at": {
-                        "$type": "date",
-                        "$gte": stale_cutoff,
-                        "$lte": future_cutoff,
-                    }
-                },
-            ]
-        }
+        trusted_freshness = self._trusted_queue_freshness_query(
+            stale_cutoff,
+            future_cutoff,
+        )
         pending_retry_states = ["PENDING", "RETRY", "RETRY_PENDING"]
         self.article_queue.update_many(
             {
@@ -1194,6 +1164,73 @@ class MongoDBService:
             )
             claimed.append(article)
         return claimed
+
+    @staticmethod
+    def _trusted_queue_freshness_query(
+        stale_cutoff: datetime,
+        future_cutoff: datetime,
+    ) -> dict:
+        canonical_missing = {
+            "$or": [
+                {"freshness_timestamp": {"$exists": False}},
+                {"freshness_timestamp": None},
+                {"freshness_timestamp": {"$not": {"$type": "date"}}},
+            ]
+        }
+        publication_missing = {
+            "$or": [
+                {"published_at": {"$exists": False}},
+                {"published_at": None},
+                {"published_at": {"$not": {"$type": "date"}}},
+            ]
+        }
+        source_update_missing = {
+            "$or": [
+                {"source_updated_at": {"$exists": False}},
+                {"source_updated_at": None},
+                {"source_updated_at": {"$not": {"$type": "date"}}},
+            ]
+        }
+        accepted_range = {
+            "$gte": stale_cutoff,
+            "$lte": future_cutoff,
+        }
+        return {
+            "$or": [
+                {
+                    "freshness_timestamp": {
+                        "$type": "date",
+                        **accepted_range,
+                    }
+                },
+                {
+                    "$and": [
+                        canonical_missing,
+                        {"published_at": {"$type": "date", **accepted_range}},
+                    ]
+                },
+                {
+                    "$and": [
+                        canonical_missing,
+                        publication_missing,
+                        {
+                            "source_updated_at": {
+                                "$type": "date",
+                                **accepted_range,
+                            }
+                        },
+                    ]
+                },
+                {
+                    "$and": [
+                        canonical_missing,
+                        publication_missing,
+                        source_update_missing,
+                        {"updated_at": {"$type": "date", **accepted_range}},
+                    ]
+                },
+            ]
+        }
 
     def finish_queued_article(
         self,
@@ -2021,23 +2058,39 @@ class MongoDBService:
         period_end: datetime,
     ) -> dict:
         period_range = {"$gte": period_start, "$lt": period_end}
+        no_eligibility_timestamp = {
+            "$or": [
+                {"digest_eligible_at": {"$exists": False}},
+                {"digest_eligible_at": None},
+                {"digest_eligible_at": {"$not": {"$type": "date"}}},
+            ]
+        }
         no_reference_timestamp = {
             "$or": [
                 {"freshness_reference_at": {"$exists": False}},
                 {"freshness_reference_at": None},
+                {"freshness_reference_at": {"$not": {"$type": "date"}}},
             ]
         }
         return {
             "$or": [
-                {"freshness_reference_at": period_range},
+                {"digest_eligible_at": period_range},
                 {
                     "$and": [
+                        no_eligibility_timestamp,
+                        {"freshness_reference_at": period_range},
+                    ]
+                },
+                {
+                    "$and": [
+                        no_eligibility_timestamp,
                         no_reference_timestamp,
                         {"published_at": period_range},
                     ]
                 },
                 {
                     "$and": [
+                        no_eligibility_timestamp,
                         no_reference_timestamp,
                         {"published_at": {"$not": {"$type": "date"}}},
                         {"source_updated_at": period_range},
@@ -2045,10 +2098,18 @@ class MongoDBService:
                 },
                 {
                     "$and": [
+                        no_eligibility_timestamp,
                         no_reference_timestamp,
                         {"published_at": {"$not": {"$type": "date"}}},
                         {"source_updated_at": {"$not": {"$type": "date"}}},
                         {"updated_at": period_range},
+                    ]
+                },
+                {
+                    "$and": [
+                        no_eligibility_timestamp,
+                        # Legacy DIGEST records were persisted when analyzed.
+                        {"created_at": period_range},
                     ]
                 },
             ]
@@ -2081,7 +2142,12 @@ class MongoDBService:
 
         return list(
             self.articles.find(query)
-            .sort("freshness_reference_at", DESCENDING)
+            .sort(
+                [
+                    ("digest_eligible_at", DESCENDING),
+                    ("freshness_reference_at", DESCENDING),
+                ]
+            )
             .limit(limit)
         )
 
@@ -3261,6 +3327,35 @@ class MongoDBService:
                 },
             },
         )
+
+    def record_digest_delivery_attempt(
+        self,
+        digest_type: str,
+        period_key: datetime,
+    ) -> int:
+        if digest_type not in {"daily", "weekly"}:
+            raise ValueError("digest_type must be 'daily' or 'weekly'")
+        field = f"{digest_type}_digest_delivery_attempted"
+        result = self.digests.update_one(
+            {
+                "digest_type": digest_type,
+                "period_key": period_key,
+                "delivery_status": "sending",
+            },
+            {
+                "$inc": {field: 1},
+                "$set": {"last_delivery_attempt_at": utc_now()},
+            },
+        )
+        if not getattr(result, "acknowledged", True):
+            raise RuntimeError(
+                "MongoDB did not acknowledge the digest delivery attempt"
+            )
+        if int(getattr(result, "matched_count", 0)) != 1:
+            raise RuntimeError(
+                "Digest delivery attempt was not recorded for the reserved period"
+            )
+        return int(getattr(result, "modified_count", 0))
 
     def get_digest(
         self,

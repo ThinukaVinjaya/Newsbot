@@ -141,6 +141,37 @@ def test_slcert_connection_failure_records_timeout_and_sanitized_attempt_metrics
     assert "do not persist raw exception text" not in reason
 
 
+def test_slcert_dns_timeout_is_retried_without_disabling_tls(monkeypatch):
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"alerts": []}
+
+    service = SecurityMonitorService(FakeDatabase(), object())
+    calls = []
+
+    def pinned_response(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("DNS resolution timed out")
+        return Response()
+
+    monkeypatch.setattr(service, "_get_pinned_response", pinned_response)
+    service.cancellation.wait = lambda _delay: None
+
+    assert service._get_json(SRI_LANKA_CERT_URL) == {"alerts": []}
+    assert len(calls) == 2
+    assert service.request_metrics["source_request_attempts_by_source"][
+        "slcert"
+    ] == 2
+    assert service.request_metrics["source_timeout_count"] == 0
+
+
 def test_security_retry_budget_ends_before_attempt_limit(monkeypatch):
     class Session:
         headers = {}

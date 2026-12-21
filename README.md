@@ -73,10 +73,18 @@ Execution metrics use different units intentionally:
   not-yet-included records; previously included articles are not counted as
   excluded. A confirmed sent digest whose article inclusion update was
   incomplete is reconciled on a rerun without resending the digest.
-- Digest period selection uses the persisted freshness reference (publication
-  date first, then source-update date), with legacy date-field fallbacks. Both
-  daily and weekly eligibility are persisted on article records; digest
-  generation reads those article records, not immediate-notification documents.
+- Digest history records `daily_digest_delivery_attempted` or
+  `weekly_digest_delivery_attempted` as cumulative Telegram delivery attempts,
+  and the corresponding `*_delivery_succeeded` value only after Telegram
+  accepts the digest. Digest articles are revalidated for category and routine
+  or promotional content before selection.
+- New digest eligibility uses `digest_eligible_at`, distinct from article
+  freshness. Legacy records fall back to their persisted freshness reference
+  (publication date first, then source-update date), legacy date fields, and
+  finally their persistence date. The persistence-date fallback only assigns
+  legacy DIGEST records to a digest period; it never makes an article fresh.
+  Both daily and weekly eligibility are persisted on article records, and
+  digest generation reads those records, not immediate-notification documents.
 - `security_alerts_exhausted_pending`, `security_alerts_retry_eligible`, and
   `security_expired_processing_leases` describe queue state, not delivered
   alerts. Gemini request metrics distinguish operations, actual attempts,
