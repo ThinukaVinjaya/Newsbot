@@ -43,7 +43,11 @@ def collect_releases(token: str = "", repositories: tuple[str, ...] = REPOSITORI
                         "title": release.get("name") or release.get("tag_name", ""),
                         "url": release.get("html_url", ""),
                         "publisher": repository,
-                        "category": "Automation" if "ros" in repository else "Technology",
+                        "category": (
+                            "Automation & Robotics"
+                            if "ros" in repository
+                            else "Technology"
+                        ),
                         "source_tier": 1,
                         "source_type": "github_release",
                         "description": release.get("body", "")[:4000],

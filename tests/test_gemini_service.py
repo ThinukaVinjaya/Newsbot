@@ -1,4 +1,7 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from time import sleep
 
 import pytest
 
@@ -136,6 +139,75 @@ def test_gemini_retries_each_temporary_http_status(monkeypatch, status_code):
     assert result["importance"] == "HIGH"
     assert calls == 2
     assert delays == [1.0]
+
+
+def test_gemini_honors_retry_after_header(monkeypatch):
+    calls = 0
+    delays = []
+
+    class Models:
+        def generate_content(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                error = ApiFailure(503, "temporary backend failure")
+                error.headers = {"Retry-After": "3"}
+                raise error
+            return type("Response", (), {"text": json.dumps(valid_analysis())})()
+
+    class Client:
+        models = Models()
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", delays.append)
+    monkeypatch.setattr("services.gemini_service.random.uniform", lambda *_: 1.0)
+    GeminiService("", model="retry-after-test", client=Client()).analyze(
+        {"title": "Title", "content": "Source material"},
+        "SINGLE_SOURCE",
+        "LOW",
+    )
+    assert delays == [3.0]
+
+
+def test_gemini_concurrency_limit_is_shared_between_instances():
+    active = 0
+    maximum_active = 0
+    lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+    first = GeminiService(
+        "",
+        model="shared-concurrency-test",
+        client=object(),
+        max_concurrency=1,
+    )
+    second = GeminiService(
+        "",
+        model="shared-concurrency-test",
+        client=object(),
+        max_concurrency=1,
+    )
+
+    def request(service):
+        def operation():
+            nonlocal active, maximum_active
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+                entered.set()
+            release.wait(timeout=2)
+            with lock:
+                active -= 1
+            return True
+
+        return service._request("concurrency test", operation)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(request, service) for service in (first, second)]
+        assert entered.wait(timeout=1)
+        sleep(0.05)
+        assert maximum_active == 1
+        release.set()
+        assert all(future.result(timeout=2) for future in futures)
 
 
 def test_gemini_exponential_backoff_is_capped(monkeypatch):

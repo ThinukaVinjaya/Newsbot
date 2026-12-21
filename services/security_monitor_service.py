@@ -1449,7 +1449,7 @@ class SecurityMonitorService:
             "security_sources_failed": failed_sources,
             "security_alerts_detected": detected,
             "security_events_collected": detected,
-            "security_alerts_delivered": delivery["sent"],
+            "security_alerts_delivered": delivery["incidents_sent"],
             "security_notification_batches_sent": delivery["sent"],
             "security_alert_delivery_failures": delivery["failed"],
             "security_sinhala_validation_failures": delivery[

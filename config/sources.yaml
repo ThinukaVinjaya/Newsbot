@@ -1,6 +1,6 @@
 sources:
   - name: NASA News Releases
-    category: Astronomy and Space
+    category: Astronomy & Space
     source_url: https://www.nasa.gov/news-release/feed/
     source_type: rss
     source_tier: 1
@@ -10,7 +10,7 @@ sources:
     language: en
     description: Official NASA news releases. Endpoint verified 2026-12-10.
   - name: European Space Agency
-    category: Astronomy and Space
+    category: Astronomy & Space
     source_url: https://www.esa.int/rss/latest-news-homepage.en.rss
     source_type: rss
     source_tier: 1
@@ -50,7 +50,7 @@ sources:
     language: en
     description: Official Hugging Face engineering and research blog. Endpoint verified 2026-12-10.
   - name: NVIDIA Blog
-    category: Artificial Intelligence
+    category: AI
     source_url: https://blogs.nvidia.com/feed/
     source_type: rss
     source_tier: 1
@@ -110,7 +110,7 @@ sources:
     language: en
     description: Technology industry and product reporting. Endpoint verified 2026-12-10.
   - name: Space.com
-    category: Astronomy and Space
+    category: Astronomy & Space
     source_url: https://www.space.com/feeds.xml
     source_type: rss
     source_tier: 2
@@ -120,7 +120,7 @@ sources:
     language: en
     description: Space and astronomy reporting. Endpoint verified 2026-12-10.
   - name: SpaceNews
-    category: Astronomy and Space
+    category: Astronomy & Space
     source_url: https://spacenews.com/feed/
     source_type: rss
     source_tier: 2
@@ -130,7 +130,7 @@ sources:
     language: en
     description: Specialist space industry reporting. Endpoint verified 2026-12-10.
   - name: Universe Today
-    category: Astronomy and Space
+    category: Astronomy & Space
     source_url: https://www.universetoday.com/rss.xml
     source_type: rss
     source_tier: 2
@@ -140,7 +140,7 @@ sources:
     language: en
     description: Astronomy and space news coverage. Endpoint verified 2026-12-10.
   - name: Open Robotics Discourse
-    category: Automation
+    category: Automation & Robotics
     source_url: https://discourse.openrobotics.org/latest.rss
     source_type: rss
     source_tier: 3
@@ -150,7 +150,7 @@ sources:
     language: en
     description: Community and project updates from the ROS ecosystem. Endpoint verified 2026-12-10.
   - name: Open Robotics Robotics Tag
-    category: Automation
+    category: Automation & Robotics
     source_url: https://discourse.openrobotics.org/tag/robotics.rss
     source_type: rss
     source_tier: 3
@@ -160,7 +160,7 @@ sources:
     language: en
     description: Robotics-tagged discussions from the ROS community. Endpoint verified 2026-12-10.
   - name: Open Robotics ROS 2 Tag
-    category: Automation
+    category: Automation & Robotics
     source_url: https://discourse.openrobotics.org/tag/ros2.rss
     source_type: rss
     source_tier: 3
@@ -170,7 +170,7 @@ sources:
     language: en
     description: ROS 2 ecosystem discussions from the Open Robotics community. Endpoint verified 2026-12-10.
   - name: The Robot Report
-    category: Automation
+    category: Automation & Robotics
     source_url: https://www.therobotreport.com/feed/
     source_type: rss
     source_tier: 2
@@ -180,7 +180,7 @@ sources:
     language: en
     description: Independent robotics and automation industry reporting. The configured endpoint returned HTTP 403 during the reliability audit; it remains configured for recovery retries, and no replacement was substituted.
   - name: Robohub
-    category: Automation
+    category: Automation & Robotics
     source_url: https://robohub.org/feed/
     source_type: rss
     source_tier: 2

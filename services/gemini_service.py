@@ -8,6 +8,9 @@ import random
 import re
 import time
 import threading
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -193,6 +196,8 @@ def validate_analysis(data: Any) -> dict:
 
 class GeminiService:
     TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+    _semaphore_lock = threading.Lock()
+    _semaphores: dict[int, threading.BoundedSemaphore] = {}
 
     STATUS_CODES = {
         "RESOURCE_EXHAUSTED": 429,
@@ -259,7 +264,11 @@ class GeminiService:
         self.circuit_breaker = circuit_breaker
         if not 1 <= max_concurrency <= 10:
             raise ValueError("Gemini concurrency limit must be between 1 and 10")
-        self._request_semaphore = threading.BoundedSemaphore(max_concurrency)
+        with self._semaphore_lock:
+            self._request_semaphore = self._semaphores.setdefault(
+                max_concurrency,
+                threading.BoundedSemaphore(max_concurrency),
+            )
 
     @classmethod
     def _status_code(cls, error: Exception) -> int | None:
@@ -347,13 +356,26 @@ class GeminiService:
             getattr(error, "headers", None),
             getattr(error, "response", None),
         ):
-            headers = getattr(source, "headers", None) if source is not None else source
-            if isinstance(headers, dict):
+            headers = (
+                getattr(source, "headers", source)
+                if source is not None
+                else None
+            )
+            if isinstance(headers, Mapping):
                 value = headers.get("Retry-After") or headers.get("retry-after")
                 try:
                     return max(0.0, float(value))
                 except (TypeError, ValueError):
-                    pass
+                    try:
+                        retry_at = parsedate_to_datetime(str(value))
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        return max(
+                            0.0,
+                            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        continue
         return None
 
     def _request(self, operation: str, call):

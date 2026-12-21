@@ -28,12 +28,16 @@ def test_settings_load_maximum_article_age_and_reject_non_positive_value(monkeyp
 
 def test_settings_validate_gemini_model_and_retry_configuration(monkeypatch):
     set_required_environment(monkeypatch)
+    monkeypatch.setenv("GEMINI_MAX_CONCURRENCY", "2")
+    monkeypatch.setenv("GEMINI_REQUEST_TIMEOUT_MS", "25000")
     monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "4")
     monkeypatch.setenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "2")
     monkeypatch.setenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "6")
     settings = Settings.from_env()
     assert settings.gemini_model == "test-model"
     assert settings.gemini_max_attempts == 4
+    assert settings.gemini_max_concurrency == 2
+    assert settings.gemini_request_timeout_ms == 25000
     assert settings.gemini_retry_max_delay_seconds == 6
 
     monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "0")
@@ -41,6 +45,16 @@ def test_settings_validate_gemini_model_and_retry_configuration(monkeypatch):
         Settings.from_env()
 
     monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("GEMINI_MAX_CONCURRENCY", "0")
+    with pytest.raises(RuntimeError, match="GEMINI_MAX_CONCURRENCY"):
+        Settings.from_env()
+
+    monkeypatch.setenv("GEMINI_MAX_CONCURRENCY", "2")
+    monkeypatch.setenv("GEMINI_REQUEST_TIMEOUT_MS", "1000")
+    with pytest.raises(RuntimeError, match="GEMINI_REQUEST_TIMEOUT_MS"):
+        Settings.from_env()
+
+    monkeypatch.setenv("GEMINI_REQUEST_TIMEOUT_MS", "20000")
     monkeypatch.setenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "1")
     with pytest.raises(RuntimeError, match="retry delays"):
         Settings.from_env()

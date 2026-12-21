@@ -24,6 +24,7 @@ EXECUTION_LOCK_LEASE_SECONDS = 20 * 60
 QUEUE_CATEGORY_ORDER = (
     *CANONICAL_GENERAL_CATEGORIES,
 )
+QUEUE_AGING_PROTECTION_HOURS = 12
 
 
 def _category_for_notification(category: object) -> str:
@@ -831,9 +832,26 @@ class MongoDBService:
         eligible = {
             "$or": [
                 {
-                    "processing_status": {"$in": ["PENDING", "RETRY", "RETRY_PENDING"]},
-                    "next_retry_at": {"$lte": now},
-                    "processing_attempts": {"$lt": max_attempts},
+                    "$and": [
+                        {
+                            "processing_status": {
+                                "$in": ["PENDING", "RETRY", "RETRY_PENDING"]
+                            }
+                        },
+                        {
+                            "$or": [
+                                {"next_retry_at": {"$lte": now}},
+                                {"next_retry_at": {"$exists": False}},
+                                {"next_retry_at": None},
+                            ]
+                        },
+                        {
+                            "$or": [
+                                {"processing_attempts": {"$lt": max_attempts}},
+                                {"processing_attempts": {"$exists": False}},
+                            ]
+                        },
+                    ]
                 },
                 {
                     "$and": [
@@ -863,6 +881,7 @@ class MongoDBService:
             },
             "$inc": {"processing_attempts": 1},
         }
+        aged_cutoff = now - timedelta(hours=QUEUE_AGING_PROTECTION_HOURS)
         category_cursor = 0
         for _ in range(limit):
             article = None
@@ -871,6 +890,27 @@ class MongoDBService:
                     (category_cursor + offset) % len(category_order)
                 ]
                 category_variants = category_aliases(category)
+                article = self.article_queue.find_one_and_update(
+                    {
+                        "$and": [
+                            eligible,
+                            {"category": {"$in": category_variants}},
+                            {"queued_at": {"$lte": aged_cutoff}},
+                        ]
+                    },
+                    claim_update,
+                    sort=[
+                        ("queued_at", ASCENDING),
+                        ("freshness_timestamp", DESCENDING),
+                    ],
+                    return_document=ReturnDocument.AFTER,
+                )
+                if article is not None:
+                    category_cursor = (
+                        (category_cursor + offset + 1)
+                        % len(category_order)
+                    )
+                    break
                 article = self.article_queue.find_one_and_update(
                     {
                         "$and": [
@@ -984,18 +1024,55 @@ class MongoDBService:
             {"article_id": article_id_value},
             {
                 "$set": fields,
-                "$unset": {"processing_lease_until": ""},
+                "$unset": {
+                    "processing_lease_until": "",
+                    **(
+                        {
+                            "gemini_analysis_cache": "",
+                            "gemini_analysis_content_hash": "",
+                        }
+                        if succeeded
+                        else {}
+                    ),
+                },
             },
         )
         return status
 
+    def persist_queue_gemini_analysis(
+        self,
+        article_id_value: str,
+        analysis: dict,
+        analysis_content_hash: str,
+    ) -> None:
+        result = self.article_queue.update_one(
+            {"article_id": article_id_value, "processing_status": "PROCESSING"},
+            {
+                "$set": {
+                    "gemini_analysis_cache": analysis,
+                    "gemini_analysis_content_hash": analysis_content_hash,
+                }
+            },
+        )
+        if (
+            not getattr(result, "acknowledged", True)
+            or getattr(result, "matched_count", 1) != 1
+        ):
+            raise RuntimeError(
+                f"MongoDB did not acknowledge Gemini analysis cache: {article_id_value}"
+            )
+
     def get_article_queue_metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             status.lower(): self.article_queue.count_documents(
                 {"processing_status": status}
             )
-            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED", "RETRY")
-        } | {
+            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED")
+        }
+        metrics["retry"] = self.article_queue.count_documents(
+            {"processing_status": {"$in": ["RETRY", "RETRY_PENDING"]}}
+        )
+        return metrics | {
             "stale": self.article_queue.count_documents(
                 {"processing_result": "stale"}
             ),
@@ -1009,21 +1086,119 @@ class MongoDBService:
         for category in CANONICAL_GENERAL_CATEGORIES:
             variants = category_aliases(category)
             result[category] = {
-                status.lower(): self.article_queue.count_documents(
+                **{
+                    status.lower(): self.article_queue.count_documents(
+                        {
+                            "category": {"$in": variants},
+                            "processing_status": status,
+                        }
+                    )
+                    for status in (
+                        "PENDING",
+                        "PROCESSING",
+                        "PROCESSED",
+                        "FAILED",
+                    )
+                },
+                "retry": self.article_queue.count_documents(
                     {
                         "category": {"$in": variants},
-                        "processing_status": status,
+                        "processing_status": {
+                            "$in": ["RETRY", "RETRY_PENDING"]
+                        },
                     }
-                )
-                for status in (
-                    "PENDING",
-                    "PROCESSING",
-                    "PROCESSED",
-                    "FAILED",
-                    "RETRY",
-                )
+                ),
             }
+        known_aliases = [
+            alias
+            for category in QUEUE_CATEGORY_ORDER
+            for alias in category_aliases(category)
+        ]
+        result["Uncategorized"] = {
+            status.lower(): self.article_queue.count_documents(
+                {
+                    "category": {"$nin": known_aliases},
+                    "processing_status": status,
+                }
+            )
+            for status in ("PENDING", "PROCESSING", "PROCESSED", "FAILED")
+        }
+        result["Uncategorized"]["retry"] = self.article_queue.count_documents(
+            {
+                "category": {"$nin": known_aliases},
+                "processing_status": {"$in": ["RETRY", "RETRY_PENDING"]},
+            }
+        )
         return result
+
+    def get_article_queue_audit(
+        self,
+        now: datetime | None = None,
+        max_attempts: int = 5,
+    ) -> dict:
+        now = now or utc_now()
+        by_category = self.get_article_queue_metrics_by_category()
+        totals = self.get_article_queue_metrics()
+        oldest = self.article_queue.find(
+            {"processing_status": "PENDING"}
+        ).sort("queued_at", ASCENDING).limit(1)
+        oldest_item = next(iter(oldest), None)
+        oldest_queued_at = (oldest_item or {}).get("queued_at")
+        oldest_age_seconds = (
+            max(0, int((now - oldest_queued_at).total_seconds()))
+            if isinstance(oldest_queued_at, datetime)
+            else None
+        )
+        expired_leases = self.article_queue.count_documents(
+            {
+                "processing_status": "PROCESSING",
+                "$or": [
+                    {"processing_lease_until": {"$lte": now}},
+                    {"processing_lease_until": {"$exists": False}},
+                    {"processing_lease_until": None},
+                    {"processing_lease_until": {"$not": {"$type": "date"}}},
+                ],
+            }
+        )
+        eligible_retries = self.article_queue.count_documents(
+            {
+                "$and": [
+                    {
+                        "processing_status": {
+                            "$in": ["RETRY", "RETRY_PENDING"]
+                        }
+                    },
+                    {
+                        "$or": [
+                            {"next_retry_at": {"$lte": now}},
+                            {"next_retry_at": {"$exists": False}},
+                            {"next_retry_at": None},
+                        ]
+                    },
+                    {
+                        "$or": [
+                            {"processing_attempts": {"$lt": max_attempts}},
+                            {"processing_attempts": {"$exists": False}},
+                        ]
+                    },
+                ]
+            }
+        )
+        return {
+            "as_of": now.isoformat(),
+            "totals": totals,
+            "by_category": by_category,
+            "category_total": {
+                status: sum(
+                    category_metrics.get(status, 0)
+                    for category_metrics in by_category.values()
+                )
+                for status in ("pending", "processing", "retry", "failed")
+            },
+            "oldest_pending_age_seconds": oldest_age_seconds,
+            "expired_processing_leases": expired_leases,
+            "eligible_for_retry": eligible_retries,
+        }
 
     def enqueue_security_alerts(self, alerts: list[dict]) -> dict[str, int]:
         enqueued = duplicates = suppressed = updated = escalations = 0

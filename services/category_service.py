@@ -58,8 +58,8 @@ def category_aliases(value: object) -> list[str]:
 ASTRO_PATTERN = re.compile(
     r"\b(nasa|esa|isro|space\s*(agency|mission)|moon|mars|lunar|orbit|"
     r"spacecraft|rocket|satellite|astronomy|astronomical|exoplanet|"
-    r"telescope|galaxy|black hole|planetary|solar storm|space weather|"
-    r"jwst|asteroid|space exploration|launch)\b",
+    r"telescope|galaxy|black hole|planetary science|solar storm|space weather|"
+    r"jwst|asteroid|space exploration)\b",
     re.I,
 )
 ROBOTICS_PATTERN = re.compile(
@@ -75,23 +75,30 @@ AUTOMATION_PATTERN = re.compile(
 )
 AI_PATTERN = re.compile(
     r"\b(artificial intelligence|generative ai|machine learning|deep learning|"
-    r"frontier model|language model|llm|ai model|ai research|ai agent|"
-    r"ai safety|openai|anthropic|deepmind|gemini|claude|gpt)\b",
+    r"frontier model|foundation model|language model|large language model|"
+    r"llm|ai model|ai research|ai agent|ai safety|reasoning model|"
+    r"ai agents?|model training|model release|openai|anthropic|deepmind|"
+    r"claude|gemini|gpt)\b",
     re.I,
 )
 TECHNOLOGY_PATTERN = re.compile(
-    r"\b(software|operating system|hardware|semiconductor|processor|chip|"
+    r"\b(software|software package|package release|packages?|operating system|hardware|semiconductor|processor|chip|"
     r"cloud computing|internet infrastructure|developer tool|platform|"
     r"cybersecurity|technology product|data center)\b",
     re.I,
 )
 CONSUMER_APP_PATTERN = re.compile(
-    r"\b(astrology|dating app|astrology app|consumer app|mobile app)\b",
+    r"\b(astrology|dating app|astrology app)\b",
     re.I,
 )
 
 
-def infer_primary_category(title: object = "", description: object = "", content: object = "", source_category: object = None) -> str | None:
+def infer_primary_category(
+    title: object = "",
+    description: object = "",
+    content: object = "",
+    source_category: object = None,
+) -> str | None:
     """Infer a primary category from strong subject signals, not source names or a single AI mention."""
     text = " ".join(str(value or "") for value in (title, description, content))
 
@@ -106,4 +113,4 @@ def infer_primary_category(title: object = "", description: object = "", content
     if TECHNOLOGY_PATTERN.search(text):
         return "Technology"
 
-    return normalize_category(source_category)
+    return None

@@ -47,3 +47,11 @@ def test_astrology_ai_app_is_not_automation():
         "The consumer apps use AI-powered recommendations",
         source_category="Automation",
     ) is None
+
+
+def test_ambiguous_package_title_does_not_inherit_astronomy_category():
+    assert infer_primary_category(
+        "New Packages for Lyrical 2026-12-17",
+        "A routine software package release.",
+        source_category="Astronomy & Space",
+    ) == "Technology"

@@ -60,6 +60,25 @@ class FakeTelegram:
         return [101]
 
 
+def test_telegram_metrics_separate_notification_units_from_message_parts():
+    totals = main._telegram_delivery_totals(
+        general_notifications_sent=1,
+        general_message_parts_sent=2,
+        general_notifications_failed=3,
+        security_incidents_sent=2,
+        security_incidents_failed=1,
+        security_batches_sent=1,
+        security_message_parts_sent=4,
+    )
+
+    assert totals["telegram_notifications_sent"] == 3
+    assert totals["telegram_messages_sent"] == 6
+    assert totals["telegram_notifications_failed"] == 4
+    assert totals["general_article_notifications_sent"] == 1
+    assert totals["security_incidents_delivered"] == 2
+    assert totals["security_notification_batches_sent"] == 1
+
+
 def test_notification_failures_are_recorded_and_retried_without_stopping_batch():
     db = FakeDB()
     delivered = deliver_pending_notifications(db, FakeTelegram())

@@ -373,12 +373,16 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert service.article_queue.update_many_call[1]["$set"]["processing_status"] == "FAILED"
     query, update, kwargs = service.article_queue.claim_call
     eligible_query = query["$and"][0]
-    pending_query = eligible_query["$or"][0]
-    assert pending_query["processing_status"]["$in"] == [
+    pending_query = eligible_query["$or"][0]["$and"]
+    assert pending_query[0]["processing_status"]["$in"] == [
         "PENDING",
         "RETRY",
         "RETRY_PENDING",
     ]
+    assert pending_query[1]["$or"][-1] == {"next_retry_at": None}
+    assert query["$and"][2] == {
+        "queued_at": {"$lte": now - timedelta(hours=12)}
+    }
     processing_query = eligible_query["$or"][1]["$and"]
     assert processing_query[0] == {"processing_status": "PROCESSING"}
     assert processing_query[1]["$or"][0] == {
@@ -387,10 +391,8 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
-        ("freshness_timestamp", -1),
         ("queued_at", 1),
-        ("published_at", -1),
-        ("first_seen_at", -1),
+        ("freshness_timestamp", -1),
     ]
     recovery_query = service.article_queue.update_many_call[0]
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}
@@ -456,6 +458,126 @@ def test_queue_claims_round_robin_categories_with_rotating_start():
     ]
 
 
+def test_read_only_queue_audit_reconciles_categories_and_reports_recovery_state():
+    class Cursor(list):
+        def sort(self, field, direction):
+            return Cursor(sorted(
+                self,
+                key=lambda item: item.get(field) or datetime.max.replace(
+                    tzinfo=timezone.utc
+                ),
+                reverse=direction < 0,
+            ))
+
+        def limit(self, limit):
+            return Cursor(self[:limit])
+
+    def matches(document, query):
+        for field, condition in query.items():
+            if field == "$and":
+                if not all(matches(document, item) for item in condition):
+                    return False
+            elif field == "$or":
+                if not any(matches(document, item) for item in condition):
+                    return False
+            else:
+                value = document.get(field)
+                if isinstance(condition, dict):
+                    for operator, operand in condition.items():
+                        if operator == "$in" and value not in operand:
+                            return False
+                        if operator == "$nin" and value in operand:
+                            return False
+                        if operator == "$lte" and (
+                            value is None
+                            or not isinstance(value, type(operand))
+                            or value > operand
+                        ):
+                            return False
+                        if operator == "$lt" and (
+                            value is None
+                            or not isinstance(value, type(operand))
+                            or value >= operand
+                        ):
+                            return False
+                        if operator == "$exists" and (
+                            (field in document) is not operand
+                        ):
+                            return False
+                        if operator == "$type" and (
+                            operand == "date"
+                            and not isinstance(value, datetime)
+                        ):
+                            return False
+                        if operator == "$not" and matches(
+                            document, {field: operand}
+                        ):
+                            return False
+                elif value != condition:
+                    return False
+        return True
+
+    class Queue:
+        def __init__(self):
+            self.documents = [
+                {
+                    "category": "AI",
+                    "processing_status": "PENDING",
+                    "queued_at": datetime(2026, 12, 21, 12, tzinfo=timezone.utc),
+                },
+                {
+                    "category": "misc",
+                    "processing_status": "PENDING",
+                    "queued_at": datetime(2026, 12, 21, 9, tzinfo=timezone.utc),
+                },
+                {
+                    "category": "Technology",
+                    "processing_status": "PROCESSING",
+                    "processing_lease_until": datetime(2026, 12, 21, 14, tzinfo=timezone.utc),
+                },
+                {
+                    "category": "Technology",
+                    "processing_status": "PROCESSING",
+                    "processing_lease_until": "invalid",
+                },
+                {
+                    "category": "Astronomy & Space",
+                    "processing_status": "RETRY",
+                    "processing_attempts": 1,
+                    "next_retry_at": datetime(2026, 12, 21, 14, tzinfo=timezone.utc),
+                },
+                {
+                    "category": "Automation & Robotics",
+                    "processing_status": "FAILED",
+                },
+            ]
+
+        def count_documents(self, query):
+            return sum(matches(document, query) for document in self.documents)
+
+        def find(self, query):
+            return Cursor(
+                document
+                for document in self.documents
+                if matches(document, query)
+            )
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    now = datetime(2026, 12, 21, 15, tzinfo=timezone.utc)
+
+    report = service.get_article_queue_audit(now=now)
+
+    assert report["totals"]["pending"] == 2
+    assert report["category_total"]["pending"] == 2
+    assert report["category_total"]["processing"] == 2
+    assert report["category_total"]["retry"] == 1
+    assert report["category_total"]["failed"] == 1
+    assert report["oldest_pending_age_seconds"] == 6 * 60 * 60
+    assert report["expired_processing_leases"] == 2
+    assert report["eligible_for_retry"] == 1
+
+
 def test_queue_failures_transition_to_retry_then_terminal_failed():
     class Queue:
         def __init__(self):
@@ -490,6 +612,30 @@ def test_queue_failures_transition_to_retry_then_terminal_failed():
     )
     assert failed_status == "FAILED"
     assert service.article_queue.updates[1][1]["$set"]["failed_at"] == now
+
+
+def test_gemini_analysis_cache_is_persisted_only_for_claimed_queue_article():
+    class Queue:
+        def __init__(self):
+            self.update = None
+
+        def update_one(self, query, update):
+            self.update = (query, update)
+            return SimpleNamespace(acknowledged=True, matched_count=1)
+
+    service = MongoDBService("", "test", client=Client())
+    service.article_queue = Queue()
+    analysis = {"english_summary": "Summary", "sinhala_summary": "සාරාංශය"}
+
+    service.persist_queue_gemini_analysis("article-1", analysis, "source-hash")
+
+    query, update = service.article_queue.update
+    assert query == {
+        "article_id": "article-1",
+        "processing_status": "PROCESSING",
+    }
+    assert update["$set"]["gemini_analysis_cache"] == analysis
+    assert update["$set"]["gemini_analysis_content_hash"] == "source-hash"
 
 
 def test_security_alert_enqueue_is_idempotent_and_tracks_severity():

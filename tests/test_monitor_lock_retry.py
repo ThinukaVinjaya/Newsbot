@@ -6,6 +6,12 @@ import main
 from services.security_monitor_service import SecurityCancellation
 
 
+def test_pipeline_terminal_state_separates_partial_and_fatal_failures():
+    assert main._terminal_state(False, False) == "SUCCESS"
+    assert main._terminal_state(False, True) == "PARTIAL_FAILURE"
+    assert main._terminal_state(True, True) == "FAILED"
+
+
 def _settings(max_wait):
     return SimpleNamespace(
         monitor_lock_max_wait_seconds=max_wait,

@@ -42,6 +42,8 @@ class Settings:
     source_health_retention_days: int
     system_log_retention_days: int
     mongodb_storage_limit_mb: int
+    gemini_max_concurrency: int = 2
+    gemini_request_timeout_ms: int = 20_000
     monitor_lock_max_wait_seconds: int = 180
     monitor_lock_retry_initial_delay_seconds: float = 5
     monitor_lock_retry_max_delay_seconds: float = 20
@@ -96,6 +98,10 @@ class Settings:
             gemini_max_attempts = int(os.getenv("GEMINI_MAX_ATTEMPTS", "3"))
             gemini_retry_base_delay = float(os.getenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "1"))
             gemini_retry_max_delay = float(os.getenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "8"))
+            gemini_max_concurrency = int(os.getenv("GEMINI_MAX_CONCURRENCY", "2"))
+            gemini_request_timeout_ms = int(
+                os.getenv("GEMINI_REQUEST_TIMEOUT_MS", "20000")
+            )
             article_retention_days = int(os.getenv("ARTICLE_RETENTION_DAYS", "7"))
             dedup_retention_days = int(os.getenv("DEDUP_RETENTION_DAYS", "90"))
             resolved_incident_retention_days = int(
@@ -203,6 +209,12 @@ class Settings:
             raise RuntimeError("MAX_ARTICLE_AGE_HOURS must be greater than zero")
         if not 1 <= gemini_max_attempts <= 10:
             raise RuntimeError("GEMINI_MAX_ATTEMPTS must be between one and ten")
+        if not 1 <= gemini_max_concurrency <= 10:
+            raise RuntimeError("GEMINI_MAX_CONCURRENCY must be between one and ten")
+        if not 5_000 <= gemini_request_timeout_ms <= 120_000:
+            raise RuntimeError(
+                "GEMINI_REQUEST_TIMEOUT_MS must be between 5000 and 120000"
+            )
         if (
             not math.isfinite(gemini_retry_base_delay)
             or not math.isfinite(gemini_retry_max_delay)
@@ -259,6 +271,8 @@ class Settings:
             gemini_max_attempts=gemini_max_attempts,
             gemini_retry_base_delay_seconds=gemini_retry_base_delay,
             gemini_retry_max_delay_seconds=gemini_retry_max_delay,
+            gemini_max_concurrency=gemini_max_concurrency,
+            gemini_request_timeout_ms=gemini_request_timeout_ms,
             mongodb_uri=os.getenv("MONGODB_URI", ""),
             mongodb_database=os.getenv("MONGODB_DATABASE") or "personal_ai_news",
             telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),

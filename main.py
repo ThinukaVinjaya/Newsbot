@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import logging
@@ -95,6 +96,42 @@ def _record_health(
 
 def _metric_category(category: object) -> str:
     return normalize_category(category) or str(category or "unknown")
+
+
+def _terminal_state(fatal_failure: bool, partial_failure: bool) -> str:
+    if fatal_failure:
+        return "FAILED"
+    if partial_failure:
+        return "PARTIAL_FAILURE"
+    return "SUCCESS"
+
+
+def _telegram_delivery_totals(
+    *,
+    general_notifications_sent: int,
+    general_message_parts_sent: int,
+    general_notifications_failed: int,
+    security_incidents_sent: int,
+    security_incidents_failed: int,
+    security_batches_sent: int,
+    security_message_parts_sent: int,
+) -> dict[str, int]:
+    return {
+        "telegram_notifications_sent": (
+            general_notifications_sent + security_incidents_sent
+        ),
+        "telegram_messages_sent": (
+            general_message_parts_sent + security_message_parts_sent
+        ),
+        "telegram_notifications_failed": (
+            general_notifications_failed + security_incidents_failed
+        ),
+        "general_article_notifications_sent": general_notifications_sent,
+        "security_incidents_delivered": security_incidents_sent,
+        "security_notification_batches_sent": security_batches_sent,
+        "general_article_notifications_failed": general_notifications_failed,
+        "security_incidents_failed": security_incidents_failed,
+    }
 
 
 def _acquire_monitor_lock(
@@ -1129,6 +1166,13 @@ def process_article(
         if existing_reader and article.get("article_id")
         else None
     )
+    initial_category = infer_primary_category(
+        article.get("title"),
+        article.get("description"),
+        article.get("content"),
+        article.get("category"),
+    )
+    article["category"] = initial_category or "unknown"
     similar = db.find_similar_articles(article)
     duplicate = find_duplicate(article, similar)
     if duplicate:
@@ -1385,12 +1429,60 @@ def process_article(
     try:
 
         analysis_started = time.perf_counter()
-
-        analysis = gemini.analyze(
-            article,
-            status,
-            ranking["importance"],
+        cache_key = hashlib.sha256(
+            "\n".join(
+                str(article.get(field) or "")
+                for field in (
+                    "title",
+                    "description",
+                    "content",
+                    "category",
+                    "publisher",
+                    "published_at",
+                    "content_status",
+                    "verification_status",
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+        cached_analysis = article.pop("_gemini_analysis_cache", None)
+        cached_analysis_key = article.pop(
+            "_gemini_analysis_content_hash",
+            None,
         )
+        if (
+            isinstance(cached_analysis, dict)
+            and cached_analysis_key == cache_key
+        ):
+            analysis = cached_analysis
+            LOG.info(
+                "[GEMINI] Reusing persisted analysis execution_id=%s article_id=%s",
+                execution_id or "unknown",
+                article.get("article_id"),
+            )
+        else:
+            analysis = gemini.analyze(
+                article,
+                status,
+                ranking["importance"],
+            )
+            cache_writer = getattr(
+                db,
+                "persist_queue_gemini_analysis",
+                None,
+            )
+            if cache_writer and article.get("article_id"):
+                try:
+                    cache_writer(
+                        str(article["article_id"]),
+                        analysis,
+                        cache_key,
+                    )
+                except Exception:
+                    LOG.exception(
+                        "[GEMINI] Could not persist analysis cache; "
+                        "continuing with the completed response article_id=%s",
+                        article.get("article_id"),
+                    )
 
         LOG.info(
             "[TIMING] Gemini summarized '%s' in %.2fs",
@@ -1819,7 +1911,11 @@ def run_cybersecurity_pipeline(
         return {
             "status": (
                 "partial_failure"
-                if metrics.get("security_sources_failed", 0)
+                if (
+                    metrics.get("security_sources_failed", 0)
+                    or metrics.get("security_alert_delivery_failures", 0)
+                    or metrics.get("security_incidents_failed", 0)
+                )
                 else "success"
             ),
             "duration_seconds": round(time.perf_counter() - started, 3),
@@ -1897,6 +1993,8 @@ def run_general_news_pipeline(
         settings.gemini_retry_base_delay_seconds,
         settings.gemini_retry_max_delay_seconds,
         circuit_breaker=db,
+        max_concurrency=settings.gemini_max_concurrency,
+        request_timeout_ms=settings.gemini_request_timeout_ms,
     )
 
     try:
@@ -2006,6 +2104,15 @@ def run_general_news_pipeline(
         {key: value for key, value in item.items() if key not in queue_metadata}
         for item in queue_items
     ]
+    for item in collected:
+        if isinstance(item.get("gemini_analysis_cache"), dict):
+            item["_gemini_analysis_cache"] = item.pop(
+                "gemini_analysis_cache"
+            )
+            item["_gemini_analysis_content_hash"] = item.pop(
+                "gemini_analysis_content_hash",
+                None,
+            )
 
     successful = 0
     stale_rejected = 0
@@ -2447,6 +2554,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
 
         security_error = None
+        security_result = {"status": "disabled", "metrics": {}}
         raise_after_general_dispatch = False
         try:
             if security_future is not None:
@@ -2473,8 +2581,13 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                     "security_alerts_delivered": 0,
                     "security_alert_delivery_failures": 0,
                 }
+                security_result = {
+                    "status": "disabled",
+                    "metrics": security_metrics,
+                }
         except Exception as exc:
             security_error = exc
+            security_result = {"status": "failed", "metrics": {}}
             LOG.error(
                 "Cybersecurity pipeline failed independently error_type=%s",
                 type(exc).__name__,
@@ -2702,6 +2815,50 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             if queue_by_category_reader
             else {}
         )
+        partial_failure = bool(
+            general_result.get("status") == "partial_failure"
+            or security_result.get("status") == "partial_failure"
+            or notification_persistence_failed
+            or articles_processing_failed
+            or db.get_state("last_notification_delivery_failed", 0)
+            or security_metrics.get("security_alert_delivery_failures", 0)
+        )
+        general_message_parts_sent = db.get_state(
+            "last_notification_delivery_messages_sent",
+            0,
+        )
+        security_incidents_sent = security_metrics.get(
+            "security_incidents_delivered",
+            0,
+        )
+        delivery_totals = _telegram_delivery_totals(
+            general_notifications_sent=delivered,
+            general_message_parts_sent=general_message_parts_sent,
+            general_notifications_failed=db.get_state(
+                "last_notification_delivery_failed",
+                0,
+            ),
+            security_incidents_sent=security_incidents_sent,
+            security_incidents_failed=security_metrics.get(
+                "security_incidents_failed",
+                0,
+            ),
+            security_batches_sent=security_metrics.get(
+                "security_notification_batches_sent",
+                security_metrics.get("security_alerts_delivered", 0),
+            ),
+            security_message_parts_sent=security_metrics.get(
+                "security_telegram_message_parts_sent",
+                0,
+            ),
+        )
+        queue_category_totals = {
+            status: sum(
+                category_metrics.get(status, 0)
+                for category_metrics in queue_by_category.values()
+            )
+            for status in ("pending", "processing", "retry", "failed")
+        }
         registered_sources_reader = getattr(
             db,
             "get_registered_sources",
@@ -2766,19 +2923,26 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         }
         metrics = {
             **source_metrics,
+            **delivery_totals,
             "pipeline_started_at": run_started_at.isoformat(),
             "pipeline_ended_at": utc_now().isoformat(),
             "pipeline_duration_seconds": duration,
-            "pipeline_terminal_state": (
-                "FAILED"
-                if general_error is not None or security_error is not None
-                else (
-                    "PARTIAL_FAILURE"
-                    if (
-                        general_result.get("status") == "partial_failure"
-                        or security_result.get("status") == "partial_failure"
-                    )
-                    else "SUCCEEDED"
+            "pipeline_terminal_state": _terminal_state(
+                general_error is not None or security_error is not None,
+                partial_failure,
+            ),
+            "general_pipeline_terminal_state": _terminal_state(
+                general_error is not None,
+                general_result.get("status") == "partial_failure"
+                or bool(notification_persistence_failed)
+                or bool(articles_processing_failed),
+            ),
+            "security_pipeline_terminal_state": (
+                "DISABLED"
+                if security_result.get("status") == "disabled"
+                else _terminal_state(
+                    security_error is not None,
+                    security_result.get("status") == "partial_failure",
                 )
             ),
             "security_pipeline_started_at": security_metrics.get(
@@ -2789,10 +2953,6 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             ),
             "security_pipeline_duration_seconds": security_metrics.get(
                 "pipeline_duration_seconds"
-            ),
-            "security_pipeline_terminal_state": security_metrics.get(
-                "pipeline_terminal_state",
-                "DISABLED" if security_future is None else "FAILED",
             ),
             "security_cancellation_requested_at": security_metrics.get(
                 "cancellation_requested_at"
@@ -2873,12 +3033,14 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 + queue_metrics.get("processing", 0)
                 + queue_metrics.get("retry", 0)
             ),
+            "article_queue_category_totals": queue_category_totals,
+            "article_queue_counts_reconcile": {
+                status: queue_category_totals[status] == queue_metrics.get(status, 0)
+                for status in queue_category_totals
+            },
             "articles_processed": successful,
             "articles_failed": queue_metrics.get("failed", 0),
             "articles_scheduled_for_retry": queue_metrics.get("retry", 0),
-            "telegram_notifications_sent": (
-                delivered + security_metrics["security_alerts_delivered"]
-            ),
             "article_telegram_notifications_sent": delivered,
             "article_notification_classified_immediate": classification_counts[
                 "IMMEDIATE"
@@ -2954,32 +3116,18 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 "last_notification_delivery_messages_sent",
                 0,
             ),
-            "telegram_message_parts_sent": (
-                db.get_state("last_notification_delivery_messages_sent", 0)
-                + security_metrics.get("security_telegram_message_parts_sent", 0)
-            ),
             "article_notifications_by_category": article_notification_by_category,
-            "telegram_notifications_failed": db.get_state(
-                "last_notification_delivery_failed",
-                0,
-            ) + security_metrics["security_alert_delivery_failures"],
+            "telegram_message_parts_sent": delivery_totals[
+                "telegram_messages_sent"
+            ],
             "security_alerts_detected": security_metrics["security_alerts_detected"],
-            "security_alerts_delivered": security_metrics["security_alerts_delivered"],
+            "security_alerts_delivered": security_metrics.get(
+                "security_incidents_delivered",
+                security_metrics["security_alerts_delivered"],
+            ),
             "security_alert_delivery_failures": security_metrics[
                 "security_alert_delivery_failures"
             ],
-            "security_notification_batches_sent": security_metrics.get(
-                "security_notification_batches_sent",
-                0,
-            ),
-            "security_incidents_delivered": security_metrics.get(
-                "security_incidents_delivered",
-                0,
-            ),
-            "security_incidents_failed": security_metrics.get(
-                "security_incidents_failed",
-                0,
-            ),
             "security_alert_updates_sent": security_metrics.get(
                 "security_alert_updates_sent",
                 0,
@@ -3057,10 +3205,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 if general_error is not None or security_error is not None
                 else (
                     "partial_failure"
-                    if (
-                        general_result.get("status") == "partial_failure"
-                        or security_result.get("status") == "partial_failure"
-                    )
+                    if partial_failure
                     else (
                         "no_new_articles"
                         if not new_candidates and not queue_items
@@ -3182,6 +3327,8 @@ def run_digest(
                     settings.gemini_retry_base_delay_seconds,
                     settings.gemini_retry_max_delay_seconds,
                     circuit_breaker=db,
+                    max_concurrency=settings.gemini_max_concurrency,
+                    request_timeout_ms=settings.gemini_request_timeout_ms,
                 )
             if gemini:
                 for item in articles:
@@ -3479,6 +3626,22 @@ def run_cleanup(
         db.close()
 
 
+def run_queue_audit(settings: Settings) -> dict:
+    """Return read-only queue counts; do not initialize indexes or mutate records."""
+    db = MongoDBService(
+        settings.mongodb_uri,
+        settings.mongodb_database,
+        article_retention_days=settings.article_retention_days,
+        dedup_retention_days=settings.dedup_retention_days,
+    )
+    try:
+        return db.get_article_queue_audit(
+            max_attempts=settings.news_queue_max_retries,
+        )
+    finally:
+        db.close()
+
+
 def main() -> None:
 
     configure_logging()
@@ -3495,6 +3658,7 @@ def main() -> None:
             "weekly",
             "cleanup",
             "database-reset",
+            "queue-audit",
         ),
         nargs="?",
         default="monitor",
@@ -3514,10 +3678,20 @@ def main() -> None:
 
     settings = Settings.from_env(
         require_gemini=args.task == "monitor",
-        require_telegram=args.task not in {"cleanup", "database-reset"},
+        require_telegram=args.task not in {
+            "cleanup",
+            "database-reset",
+            "queue-audit",
+        },
     )
 
-    if args.task == "database-reset":
+    if args.task == "queue-audit":
+        LOG.info(
+            "Read-only article queue audit: %s",
+            json.dumps(run_queue_audit(settings), sort_keys=True),
+        )
+
+    elif args.task == "database-reset":
         if args.dry_run and args.execute:
             raise SystemExit("Use either --dry-run or --execute, not both")
         report = run_database_reset(

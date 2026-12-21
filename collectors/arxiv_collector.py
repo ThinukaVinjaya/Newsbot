@@ -28,9 +28,9 @@ def parse_arxiv(xml_text: str, category: str | None = None) -> list[dict]:
         if category:
             mapped_category = category
         elif any(item.startswith("astro-ph") for item in categories):
-            mapped_category = "Astronomy and Space"
+            mapped_category = "Astronomy & Space"
         elif "cs.RO" in categories:
-            mapped_category = "Automation"
+            mapped_category = "Automation & Robotics"
         else:
             mapped_category = "AI"
         papers.append(
