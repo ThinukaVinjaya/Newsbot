@@ -1814,3 +1814,120 @@ def test_two_cybersecurity_incidents_deliver_one_message_each_without_splitting(
     rendered = "\n".join(call[0] for call in tg.calls)
     assert "CVE-2026-41001" in rendered
     assert "CVE-2026-41002" in rendered
+
+
+def test_security_cancellation_preserves_confirmed_delivery_and_source_metrics():
+    from services.security_monitor_service import SecurityCancellation
+
+    delivered_alerts = [
+        {
+            "alert_id": "cancel-sec-1",
+            "identifier": "CVE-2026-51001",
+            "severity": "ORANGE",
+            "threat": "Vendor A Issue",
+            "what_happened": "Confirmed security issue.",
+            "why_it_matters": "Impacts production.",
+            "affected_systems": ["Vendor A 1.0"],
+            "protective_actions": ["Patch Vendor A."],
+            "confidence_status": "VERIFIED",
+            "sinhala_explanation": "Vendor A පද්ධතියේ ආරක්ෂක දෝෂයකි.",
+            "sinhala_actions": "යාවත්කාලීන කරන්න.",
+            "sources": [{"source_id": "cisa_kev", "name": "CISA", "url": "https://www.cisa.gov/kev/51001"}],
+            "delivery_attempts": 1,
+        },
+        {
+            "alert_id": "cancel-sec-2",
+            "identifier": "CVE-2026-51002",
+            "severity": "ORANGE",
+            "threat": "Vendor B Issue",
+            "what_happened": "Confirmed vulnerability.",
+            "why_it_matters": "Impacts services.",
+            "affected_systems": ["Vendor B 2.0"],
+            "protective_actions": ["Patch Vendor B."],
+            "confidence_status": "VERIFIED",
+            "sinhala_explanation": "Vendor B පද්ධතියේ ආරක්ෂක දෝෂයකි.",
+            "sinhala_actions": "යාවත්කාලීන කරන්න.",
+            "sources": [{"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-51002"}],
+            "delivery_attempts": 1,
+        },
+    ]
+
+    cancellation = SecurityCancellation(180)
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def enqueue_security_alerts(self, _alerts):
+            return {"enqueued": 0, "duplicates": 0, "updated": 0, "severity_escalated": 0}
+
+        def claim_pending_security_alerts(self, limit=40):
+            return [dict(a) for a in delivered_alerts]
+
+        def release_pending_security_alerts(self, _ids):
+            return 0
+
+        def record_security_alert_progress(self, *_args, **_kwargs):
+            return 1
+
+        def finish_security_alert(self, _alert_id, **_kwargs):
+            return "SENT"
+
+        def get_security_alert_metrics(self):
+            return {"pending": 0, "retry": 0, "sending": 0, "failed": 0}
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, url, **_kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = b'{"vulnerabilities": []}' if "cisa" in url or "nvd" in url else b"<feed/>"
+            if "github.com" in url:
+                response._content = b"[]"
+            response._content_consumed = True
+            return response
+
+    class CancellingTelegram:
+        def __init__(self):
+            self.calls = 0
+
+        def send_html_messages(self, _messages, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                cancellation.request("monitor_timeout")
+            return [900 + self.calls]
+
+    # Even if cancellation is requested after the first alert is sent,
+    # run_cybersecurity_pipeline preserves source attempts and confirmed delivery.
+    db = FakeDB()
+    tg = CancellingTelegram()
+    orig_init = main.SecurityMonitorService
+
+    class TestService(orig_init):
+        def __init__(self, database, telegram, **kwargs):
+            super().__init__(database, telegram, session=FakeSession(), **kwargs)
+
+    main_svc_backup = main.SecurityMonitorService
+    main.SecurityMonitorService = TestService
+    try:
+        result = main.run_cybersecurity_pipeline(db, tg, cancellation=cancellation)
+    finally:
+        main.SecurityMonitorService = main_svc_backup
+
+    metrics = result["metrics"]
+    assert metrics["security_sources_attempted"] == 5
+    assert metrics["security_alerts_delivered"] >= 1
+    assert metrics["security_incidents_delivered"] >= 1
+    assert metrics["security_telegram_message_parts_sent"] >= 1
+    assert metrics["orange_alerts_delivered"] >= 1

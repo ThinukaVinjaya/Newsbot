@@ -2203,7 +2203,12 @@ def run_cybersecurity_pipeline(
             "security_sources_failed": 0,
             "security_alerts_detected": 0,
             "security_alerts_delivered": 0,
+            "security_incidents_delivered": 0,
+            "security_incidents_failed": 0,
+            "security_notification_batches_sent": 0,
+            "security_telegram_message_parts_sent": 0,
             "security_alert_delivery_failures": 0,
+            **(dict(service.progress_metrics) if service else {}),
         }
         return {
             "status": "cancelled",
@@ -2736,7 +2741,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
         )
 
         security_deadline_seconds = int(
-            getattr(settings, "security_pipeline_deadline_seconds", 180)
+            getattr(settings, "security_pipeline_deadline_seconds", 240)
         )
         security_cancellation = SecurityCancellation(
             security_deadline_seconds
@@ -2851,7 +2856,7 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             if security_future is not None:
                 security_result = security_future.result(
                     timeout=max(
-                        0.0,
+                        5.0,
                         security_cancellation.remaining_seconds(),
                     )
                 )
@@ -3360,6 +3365,8 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "articles_processing_attempted": articles_processing_attempted,
             "articles_processing_succeeded": articles_processing_succeeded,
             "articles_processing_failed": articles_processing_failed,
+            "current_run_articles_processing_failed": articles_processing_failed,
+            "historical_queue_permanently_failed": queue_metrics.get("failed", 0),
             "decision_qualification_counts": decision_qualification_counts,
             "collection_screening_counts": decision_qualification_counts,
             "gemini_classification_counts": general_result.get(

@@ -502,6 +502,7 @@ class SecurityMonitorService:
         self.cancellation = cancellation or SecurityCancellation(600)
         self._uses_default_session = session is None
         self.session = session or requests.Session()
+        self.progress_metrics: dict[str, object] = {}
         self.request_metrics = {
             "source_request_count": 0,
             "source_request_attempt_count": 0,
@@ -1497,6 +1498,10 @@ class SecurityMonitorService:
             )
             attempted += 1
             failed_sources += int(not ok)
+            self.progress_metrics.update({
+                "security_sources_attempted": attempted,
+                "security_sources_failed": failed_sources,
+            })
             if alerts:
                 self.cancellation.check()
                 filtered = filter_security_alerts(alerts)
@@ -1556,6 +1561,17 @@ class SecurityMonitorService:
                 updates_queued += persisted.get("updated", 0)
                 severity_escalations += persisted.get("severity_escalated", 0)
                 alerts_queued += persisted.get("enqueued", 0)
+                self.progress_metrics.update({
+                    "security_alerts_detected": detected,
+                    "security_events_collected": detected,
+                    "security_alerts_queued": alerts_queued,
+                    "security_alert_updates_queued": updates_queued,
+                    "security_severity_escalations": severity_escalations,
+                    "red_alerts_detected": red_detected,
+                    "orange_alerts_detected": orange_detected,
+                    "blue_alerts_detected": blue_detected,
+                    "green_alerts_detected": green_detected,
+                })
             if ok:
                 self.cancellation.check()
                 self.database.set_state(
@@ -1564,10 +1580,22 @@ class SecurityMonitorService:
                 )
         self.cancellation.check()
         delivery = self._deliver_pending()
+        self.progress_metrics.update({
+            "security_alerts_delivered": delivery["incidents_sent"],
+            "security_incidents_delivered": delivery["incidents_sent"],
+            "security_incidents_failed": delivery["incidents_failed"],
+            "security_notification_batches_sent": delivery["sent"],
+            "security_alert_delivery_failures": delivery["failed"],
+            "security_telegram_message_parts_sent": delivery["parts_sent"],
+            "security_events_selected": delivery["selected"],
+            "security_events_retained": delivery["retained"],
+            "red_alerts_delivered": delivery["red"],
+            "orange_alerts_delivered": delivery["orange"],
+            "blue_alerts_delivered": delivery["blue"],
+            "green_alerts_delivered": delivery["green"],
+        })
         if failed_sources == 0:
-            self.cancellation.check()
             self.database.set_state("last_security_monitor_success", now)
-        self.cancellation.check()
         metrics = {
             "pipeline_started_at": pipeline_started.isoformat(),
             "pipeline_ended_at": utc_now().isoformat(),
@@ -1753,7 +1781,6 @@ class SecurityMonitorService:
                             "Telegram did not return exactly one message ID for a part"
                         )
                     alert_message_ids.extend(part_ids)
-                    self.cancellation.check()
                     progress = self.database.record_security_alert_progress(
                         [alert_id],
                         batch_id=batch_id,
@@ -1763,7 +1790,6 @@ class SecurityMonitorService:
                     )
                     if progress < 1:
                         raise RuntimeError("Unable to persist security delivery progress")
-                self.cancellation.check()
                 self.database.finish_security_alert(
                     alert_id,
                     succeeded=True,
@@ -1774,6 +1800,23 @@ class SecurityMonitorService:
                 )
                 delivered_alerts.append(alert)
                 all_message_ids.extend(alert_message_ids)
+                self.progress_metrics.update({
+                    "security_alerts_delivered": len(delivered_alerts),
+                    "security_incidents_delivered": len(delivered_alerts),
+                    "security_telegram_message_parts_sent": len(all_message_ids),
+                    "red_alerts_delivered": sum(
+                        1 for item in delivered_alerts if str(item.get("severity") or "").upper() == "RED"
+                    ),
+                    "orange_alerts_delivered": sum(
+                        1 for item in delivered_alerts if str(item.get("severity") or "").upper() == "ORANGE"
+                    ),
+                    "blue_alerts_delivered": sum(
+                        1 for item in delivered_alerts if str(item.get("severity") or "").upper() == "BLUE"
+                    ),
+                    "green_alerts_delivered": sum(
+                        1 for item in delivered_alerts if str(item.get("severity") or "").upper() == "GREEN"
+                    ),
+                })
             except SecurityPipelineCancelled:
                 raise
             except (BilingualAlertValidationError, ValueError) as exc:
