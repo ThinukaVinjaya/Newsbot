@@ -1038,11 +1038,17 @@ class SecurityMonitorService:
                 ),
                 "",
             )
+            description_text = " ".join(str(description or "").split()).strip()
+            if len(description_text) < 20:
+                continue
             score = None
+            cvss_severity = ""
             for metric_key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30"):
                 metrics = cve.get("metrics", {}).get(metric_key, [])
                 if metrics:
-                    score = metrics[0].get("cvssData", {}).get("baseScore")
+                    cvss_data = metrics[0].get("cvssData", {})
+                    score = cvss_data.get("baseScore")
+                    cvss_severity = str(cvss_data.get("baseSeverity") or "").upper()
                     break
             if score is None:
                 continue
@@ -1052,32 +1058,85 @@ class SecurityMonitorService:
                 continue
             if score < 7:
                 continue
+
+            affected_systems: list[str] = []
+            seen_affected: set[str] = set()
+            for config in cve.get("configurations") or []:
+                for node in config.get("nodes") or []:
+                    for match in node.get("cpeMatch") or []:
+                        criteria = str(match.get("criteria") or "")
+                        parts = criteria.split(":")
+                        if len(parts) >= 6:
+                            vendor = parts[3].replace("_", " ").strip()
+                            product = parts[4].replace("_", " ").strip()
+                            version = parts[5].strip()
+                            if vendor == "*" and product == "*":
+                                continue
+                            label = " ".join(p for p in (vendor, product) if p and p != "*")
+                            if version and version not in {"*", "-"}:
+                                label = f"{label} {version}".strip()
+                            if label and label.casefold() not in seen_affected:
+                                seen_affected.add(label.casefold())
+                                affected_systems.append(label)
+                        if len(affected_systems) >= 6:
+                            break
+                    if len(affected_systems) >= 6:
+                        break
+                if len(affected_systems) >= 6:
+                    break
+
+            first_sentence = re.split(r"(?<=[.!?])\s+", description_text)[0].strip()
+            if len(first_sentence) > 130:
+                first_sentence = first_sentence[:127].rsplit(" ", 1)[0].strip() + "…"
+            threat_title = f"{cve_id}: {first_sentence}" if first_sentence else cve_id
+
+            lower_desc = description_text.lower()
+            vuln_type_si = "තාක්ෂණික ආරක්ෂක දුර්වලතාවයක් (Vulnerability)"
+            if "remote code execution" in lower_desc or "execute arbitrary code" in lower_desc:
+                vuln_type_si = "Remote Code Execution (දුරස්ථව කේත ක්‍රියාත්මක කළ හැකි) අවදානමක්"
+            elif "privilege escalation" in lower_desc or "gain privileges" in lower_desc:
+                vuln_type_si = "Privilege Escalation (අනවසර උසස් අවසර ලබාගැනීමේ) අවදානමක්"
+            elif "authentication bypass" in lower_desc or "bypass authentication" in lower_desc:
+                vuln_type_si = "Authentication Bypass (සත්‍යාපන මඟහැරීමේ) අවදානමක්"
+            elif "sql injection" in lower_desc:
+                vuln_type_si = "SQL Injection දත්ත ආරක්ෂක අවදානමක්"
+            elif "denial of service" in lower_desc:
+                vuln_type_si = "Denial of Service (සේවා අඩපණ වීමේ) අවදානමක්"
+
+            affected_scope_en = (
+                ", ".join(affected_systems[:3])
+                if affected_systems
+                else "specific affected products are not yet structured in NVD"
+            )
+            affected_scope_si = (
+                ", ".join(affected_systems[:3])
+                if affected_systems
+                else "නිල උපදේශනයේ දැක්වෙන අදාළ නිෂ්පාදන"
+            )
+
             alerts.append(
                 {
                     "source_id": "nvd_cve",
                     "identifier": cve_id,
-                    "threat": cve_id,
-                    "what_happened": str(description).strip()
-                    or f"NVD published an update for {cve_id}.",
+                    "threat": threat_title,
+                    "what_happened": description_text,
                     "why_it_matters": (
-                        f"NVD lists a CVSS base score of {score:.1f}. A CVSS score "
-                        "describes technical severity; it does not by itself prove "
-                        "exploitation."
+                        f"Impacts {affected_scope_en} (CVSS {score:.1f}"
+                        + (f" {cvss_severity}" if cvss_severity else "")
+                        + "). Active exploitation is not confirmed by CVSS alone."
                     ),
-                    "affected_systems": [],
+                    "affected_systems": affected_systems,
                     "protective_actions": [DEFENSIVE_ACTION_EN],
-                    "english_explanation": (
-                        "This alert is based on NVD's severity assessment. The score "
-                        "alone is not evidence that the vulnerability is being exploited."
-                    ),
+                    "english_explanation": description_text,
                     "sinhala_explanation": (
-                        f"NVD හි {cve_id} වාර්තාව CVSS {score:.1f} බරපතළතා අගයක් "
-                        "දක්වයි. මෙම අගය තාක්ෂණික බරපතළතාව පෙන්වන අතර, සක්‍රීය "
-                        "ප්‍රහාරයක් සිදුවන බව තනිවම තහවුරු නොකරයි."
+                        f"{cve_id} හි {vuln_type_si} වාර්තා වී ඇත (CVSS {score:.1f}). "
+                        f"බලපෑමට ලක්විය හැක්කේ {affected_scope_si} ය. "
+                        "මෙය තාක්ෂණික අවදානම් අගයක් පමණක් වන අතර, සක්‍රීය ප්‍රහාරයක් "
+                        "මෙතෙක් තහවුරු කර නැත."
                     ),
                     "sinhala_why_it_matters": (
-                        "බලපෑමට ලක්විය හැකි නිෂ්පාදනය සහ අනුවාදය නිෂ්පාදකයාගේ "
-                        "නිල තොරතුරුවලින් තහවුරු කර, නිල උපදෙස් අනුව ක්‍රියා කරන්න."
+                        f"{affected_scope_si} භාවිත කරන පද්ධති සඳහා අවදානමක් ඇති බැවින් "
+                        "නිෂ්පාදකයාගේ නිල Patch හෝ Mitigation පරීක්ෂා කර යොදන්න."
                     ),
                     "english_actions": DEFENSIVE_ACTION_EN,
                     "sinhala_actions": DEFENSIVE_ACTION_SI,
@@ -1093,6 +1152,7 @@ class SecurityMonitorService:
                         }
                     ],
                     "cvss_score": score,
+                    "cvss_severity": cvss_severity or None,
                 }
             )
         return alerts

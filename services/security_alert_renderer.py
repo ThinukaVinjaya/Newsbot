@@ -251,6 +251,17 @@ def _entries(alert: dict, *, max_section_chars: int | None = None) -> list[tuple
         raise BilingualAlertValidationError(
             "Security alert requires a Sinhala explanation"
         )
+    if (
+        alert.get("active_exploitation_verified") is not True
+        and alert.get("cisa_known_exploited") is not True
+        and any(
+            phrase in sinhala_what
+            for phrase in ("සක්‍රීයව භාවිත කෙරේ", "සක්‍රීය ප්‍රහාරයක් තහවුරු")
+        )
+    ):
+        raise BilingualAlertValidationError(
+            "Sinhala explanation must not claim confirmed active exploitation without evidence"
+        )
 
     confidence, _basis = _confidence(alert)
     exploitation_en, _exploitation_si = _exploitation(alert)
@@ -307,6 +318,11 @@ def _entries(alert: dict, *, max_section_chars: int | None = None) -> list[tuple
     _add(entries, header, "⚠️ WHAT HAPPENED", what_en)
     _add(entries, header, "🎯 WHO IS AFFECTED", affected_en)
     _add(entries, header, "📊 IMPACT", impact_en)
+    cvss_score = alert.get("cvss_score")
+    if cvss_score is not None:
+        cvss_sev = _text(alert.get("cvss_severity"))
+        cvss_line = f"CVSS {cvss_score}" + (f" ({cvss_sev})" if cvss_sev else "")
+        _add(entries, header, "📊 CVSS", cvss_line)
     _add(
         entries,
         header,

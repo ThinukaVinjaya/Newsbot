@@ -212,7 +212,7 @@ def test_eight_immediate_classifications_persist_eight_notifications(monkeypatch
             "source_tier": 1,
             "source_type": "rss",
             "content_status": "partial",
-            "published_at": "2026-12-20T20:00:00Z",
+            "published_at": (utc_now() - timedelta(hours=2)).isoformat(),
             "url": f"https://example.com/technology/update-{index}",
         }
         assert main.process_article(article, Database(), Gemini(), 48) is True
@@ -502,7 +502,7 @@ def test_changed_source_content_does_not_reuse_stale_analysis(monkeypatch):
         "source_tier": 1,
         "source_type": "rss",
         "content_status": "partial",
-        "published_at": "2026-12-20T20:00:00Z",
+        "published_at": (utc_now() - timedelta(hours=2)).isoformat(),
         "content": new_content,
     }
     gemini = Gemini()
@@ -727,7 +727,7 @@ def test_process_article_queues_eligible_category_major_news(monkeypatch):
         "publisher": "OpenAI",
         "source_type": "rss",
         "content_status": "full",
-        "published_at": "2026-12-21T07:00:00Z",
+        "published_at": (utc_now() - timedelta(hours=2)).isoformat(),
         "url": "https://example.com/frontier-model",
     }
     monkeypatch.setattr(main, "_extract_if_needed", lambda value: value)

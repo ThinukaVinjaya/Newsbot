@@ -1931,3 +1931,107 @@ def test_security_cancellation_preserves_confirmed_delivery_and_source_metrics()
     assert metrics["security_incidents_delivered"] >= 1
     assert metrics["security_telegram_message_parts_sent"] >= 1
     assert metrics["orange_alerts_delivered"] >= 1
+
+
+def test_nvd_collector_extracts_affected_products_and_skips_bare_cve():
+    class FakeDB:
+        def get_state(self, _k, default=None):
+            return default
+
+    class FakeSession:
+        headers = {}
+
+        def get(self, _url, **_kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response.encoding = "utf-8"
+            response._content = json.dumps({
+                "totalResults": 2,
+                "vulnerabilities": [
+                    {
+                        "cve": {
+                            "id": "CVE-2026-19180",
+                            "descriptions": [{"lang": "en", "value": "Remote code execution in Acme Gateway 3.2 allows unauthenticated attackers to execute commands."}],
+                            "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.4, "baseSeverity": "CRITICAL"}}]},
+                            "configurations": [{"nodes": [{"cpeMatch": [{"criteria": "cpe:2.3:a:acme:gateway:3.2:*:*:*:*:*:*:*"}]}]}],
+                            "published": "2026-12-24T01:00:00.000",
+                            "lastModified": "2026-12-24T02:00:00.000",
+                        }
+                    },
+                    {
+                        "cve": {
+                            "id": "CVE-2026-19181",
+                            "descriptions": [{"lang": "en", "value": "TBD"}],
+                            "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8, "baseSeverity": "CRITICAL"}}]},
+                        }
+                    },
+                ],
+            }).encode("utf-8")
+            response._content_consumed = True
+            return response
+
+    svc = SecurityMonitorService(FakeDB(), object(), session=FakeSession())
+    now = utc_now()
+    alerts = svc._collect_nvd(now - timedelta(hours=4), now)
+    assert len(alerts) == 1
+    assert alerts[0]["identifier"] == "CVE-2026-19180"
+    assert "acme gateway 3.2" in alerts[0]["affected_systems"]
+    assert "Remote code execution" in alerts[0]["threat"]
+    assert "Remote Code Execution" in alerts[0]["sinhala_explanation"]
+
+
+def test_sinhala_validation_rejects_false_active_exploitation_claim():
+    from services.security_alert_renderer import BilingualAlertValidationError, format_security_alert
+
+    alert = {
+        "alert_id": "false-si-1",
+        "identifier": "CVE-2026-77777",
+        "severity": "ORANGE",
+        "threat": "Sample Vulnerability",
+        "what_happened": "Vulnerability details without confirmed exploitation.",
+        "active_exploitation_verified": False,
+        "cisa_known_exploited": False,
+        "sinhala_explanation": "මෙම අවදානම දැනට සක්‍රීයව භාවිත කෙරේ.",
+        "sources": [{"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-77777"}],
+    }
+    with pytest.raises(BilingualAlertValidationError, match="without evidence"):
+        format_security_alert(alert)
+
+
+def test_daily_digest_deduplicates_security_cves_and_states_no_confirmed_exploitation():
+    from reports.daily_digest_formatter import format_daily_digest
+
+    now = utc_now()
+    article = {
+        "article_id": "ai-1",
+        "title": "AI Reasoning Update",
+        "category": "AI",
+        "notification_decision": "DIGEST",
+        "english_summary": "A concise AI summary.",
+        "sinhala_summary": "කෙටි සිංහල සාරාංශයකි.",
+        "why_it_matters_en": "Useful AI development.",
+        "why_it_matters_si": "ප්‍රයෝජනවත් AI වර්ධනයකි.",
+        "url": "https://example.com/ai-1",
+        "published_at": now - timedelta(hours=2),
+    }
+    events = [
+        {
+            "identifier": "CVE-2026-19180",
+            "severity": "ORANGE",
+            "threat": "CVE-2026-19180: Acme Gateway RCE",
+            "what_happened": "Remote code execution flaw in Acme Gateway.",
+            "affected_systems": ["acme gateway 3.2"],
+            "sinhala_explanation": "Acme Gateway පද්ධතියේ RCE අවදානමකි.",
+        },
+        {
+            "identifier": "CVE-2026-19180",
+            "severity": "ORANGE",
+            "threat": "CVE-2026-19180: Duplicate report",
+            "what_happened": "Duplicate report.",
+        },
+    ]
+    digest = format_daily_digest([article], now - timedelta(hours=24), now + timedelta(minutes=1), security_events=events)
+    assert digest.text.count("CVE-2026-19180") == 1
+    assert "No confirmed active exploitation was identified in the reviewed sources." in digest.text
+    assert "Acme Gateway RCE" in digest.text
+    assert "සිංහල:" in digest.text

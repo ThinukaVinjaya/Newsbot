@@ -331,6 +331,110 @@ def _takeaways(articles: list[dict]) -> list[str]:
     return result
 
 
+def _dedupe_security_events(security_events: list[dict]) -> list[dict]:
+    """Group duplicate reports for the same CVE or incident into one entry."""
+    deduped: list[dict] = []
+    seen_keys: set[str] = set()
+    for event in security_events:
+        if not isinstance(event, dict):
+            continue
+        key = str(
+            event.get("identifier")
+            or event.get("incident_fingerprint")
+            or event.get("alert_id")
+            or _plain(event.get("threat"), 120, "")
+        ).strip().casefold()
+        if key and key in seen_keys:
+            continue
+        if key:
+            seen_keys.add(key)
+        deduped.append(event)
+    return deduped
+
+
+def _format_security_summary_lines(
+    security_events: list[dict],
+) -> tuple[list[str], list[str]]:
+    """Build bilingual intelligence lines for daily cybersecurity summaries."""
+    ranked = sorted(
+        [
+            event
+            for event in _dedupe_security_events(security_events)
+            if str(event.get("severity") or "").upper()
+            in {"RED", "ORANGE", "BLUE", "GREEN"}
+        ],
+        key=lambda event: (
+            {"GREEN": 0, "BLUE": 1, "ORANGE": 2, "RED": 3}.get(
+                str(event.get("severity") or "").upper(),
+                0,
+            ),
+            str(event.get("created_at") or ""),
+        ),
+        reverse=True,
+    )[:8]
+    if not ranked:
+        return [], []
+    confirmed_exploitation = any(
+        event.get("active_exploitation_verified") is True
+        or event.get("cisa_known_exploited") is True
+        for event in ranked
+    )
+    html_lines = ["<b>🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS</b>"]
+    text_lines = ["🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS"]
+    if not confirmed_exploitation:
+        note = "Confirmed exploitation: No confirmed active exploitation was identified in the reviewed sources."
+        html_lines.append(f"<i>{escape_telegram_html(note)}</i>")
+        text_lines.append(note)
+    for event in ranked:
+        severity = str(event.get("severity") or "BLUE").upper()
+        threat = _plain(event.get("threat"), 220, "Security development")
+        what = _plain(
+            event.get("what_happened") or event.get("why_it_matters"),
+            260,
+            "Verified defensive context is available in the official source.",
+        )
+        affected = event.get("affected_systems")
+        affected_text = (
+            ", ".join(str(item) for item in affected[:4])
+            if isinstance(affected, list) and affected
+            else ""
+        )
+        sinhala = _plain(event.get("sinhala_explanation"), 220, "")
+        mitigation = _plain(
+            event.get("mitigation") or event.get("required_action"),
+            180,
+            "",
+        )
+        exploit_label = (
+            "Confirmed active exploitation"
+            if event.get("active_exploitation_verified") is True
+            else (
+                "CISA KEV listed (known exploitation)"
+                if event.get("cisa_known_exploited") is True
+                else "Unconfirmed exploitation"
+            )
+        )
+        html_item = (
+            f"<b>{escape_telegram_html(severity)} — "
+            f"{_escaped(event.get('threat'), 220, 300, 'Security development')}</b>\n"
+            f"{_escaped(what, 260, 420, what)}\n"
+            f"<i>Status:</i> {escape_telegram_html(exploit_label)}"
+        )
+        text_item = f"{severity} — {threat}\n{what}\nStatus: {exploit_label}"
+        if affected_text:
+            html_item += f"\n<i>Affected:</i> {_escaped(affected_text, 220, 320, '')}"
+            text_item += f"\nAffected: {affected_text}"
+        if mitigation:
+            html_item += f"\n<i>Action:</i> {_escaped(mitigation, 180, 260, '')}"
+            text_item += f"\nAction: {mitigation}"
+        if sinhala:
+            html_item += f"\n<i>🇱🇰 සිංහල:</i> {_escaped(sinhala, 220, 360, '')}"
+            text_item += f"\nසිංහල: {sinhala}"
+        html_lines.append(html_item)
+        text_lines.append(text_item)
+    return html_lines, text_lines
+
+
 def format_daily_digest(
     articles: list[dict],
     period_start: datetime,
@@ -497,53 +601,8 @@ def format_daily_digest(
     )
     text_blocks.append("🇱🇰 සිංහල සාරාංශය\n\n" + "\n\n".join(sinhala_lines))
 
-    ranked_security = sorted(
-        [
-            event for event in security_events
-            if str(event.get("severity") or "").upper()
-            in {"RED", "ORANGE", "BLUE", "GREEN"}
-        ],
-        key=lambda event: (
-            {"GREEN": 0, "BLUE": 1, "ORANGE": 2, "RED": 3}.get(
-                str(event.get("severity") or "").upper(),
-                0,
-            ),
-            str(event.get("created_at") or ""),
-        ),
-        reverse=True,
-    )[:8]
-    if ranked_security:
-        security_html = ["<b>🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS</b>"]
-        security_text = ["🛡️ IMPORTANT CYBERSECURITY DEVELOPMENTS"]
-        for event in ranked_security:
-            severity = str(event.get("severity") or "BLUE").upper()
-            threat = _plain(event.get("threat"), 220, "Security development")
-            affected = event.get("affected_systems")
-            affected_text = (
-                ", ".join(str(item) for item in affected[:4])
-                if isinstance(affected, list)
-                else ""
-            )
-            why = _plain(
-                event.get("why_it_matters"),
-                300,
-                "Verified defensive context is available in the official source.",
-            )
-            security_html.append(
-                f"<b>{escape_telegram_html(severity)} — "
-                f"{_escaped(event.get('threat'), 220, 300, 'Security development')}</b>\n"
-                f"{_escaped(event.get('why_it_matters'), 300, 500, why)}"
-                + (
-                    f"\nAffected: {_escaped(affected_text, 300, 400, '')}"
-                    if affected_text
-                    else ""
-                )
-            )
-            security_text.append(
-                f"{severity} — {threat}"
-                + (f"\nAffected: {affected_text}" if affected_text else "")
-                + f"\n{why}"
-            )
+    security_html, security_text = _format_security_summary_lines(security_events)
+    if security_html:
         html_blocks.append("\n\n".join(security_html))
         text_blocks.append("\n\n".join(security_text))
 
