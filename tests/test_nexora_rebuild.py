@@ -2035,3 +2035,54 @@ def test_daily_digest_deduplicates_security_cves_and_states_no_confirmed_exploit
     assert "No confirmed active exploitation was identified in the reviewed sources." in digest.text
     assert "Acme Gateway RCE" in digest.text
     assert "සිංහල:" in digest.text
+
+
+def test_paginate_html_sections_splits_oversized_section_safely():
+    from utils.telegram_utils import SAFE_MESSAGE_LIMIT, paginate_html_sections, telegram_text_length
+
+    oversized_paragraphs = [
+        f"<b>{i}. 🛡️ <a href=\"https://example.com/item-{i}\">Security Update {i}</a></b>\n"
+        + ("සිංහල තොරතුරු සහ ආරක්ෂක පියවර විස්තරය. " * 12)
+        for i in range(1, 22)
+    ]
+    oversized_section = "\n\n".join(oversized_paragraphs)
+    assert telegram_text_length(oversized_section) > SAFE_MESSAGE_LIMIT
+
+    messages = paginate_html_sections([oversized_section])
+    assert len(messages) > 1
+    assert all(telegram_text_length(msg) <= SAFE_MESSAGE_LIMIT for msg in messages)
+    joined = "\n".join(messages)
+    for i in range(1, 22):
+        assert f"Security Update {i}" in joined
+        assert f"https://example.com/item-{i}" in joined
+    for msg in messages:
+        assert msg.count("<b>") == msg.count("</b>")
+        assert msg.count("<a ") == msg.count("</a>")
+
+
+def test_security_alert_separates_verification_and_exploitation_status():
+    from services.security_alert_renderer import format_security_alert
+
+    alert = {
+        "alert_id": "sep-status-1",
+        "identifier": "CVE-2026-124095",
+        "severity": "ORANGE",
+        "threat": "CVE-2026-124095: Improper access control in Windows DNS",
+        "what_happened": "Improper access control in Windows DNS allows an authorized attacker to perform spoofing over a network.",
+        "affected_systems": ["Microsoft Windows DNS"],
+        "cvss_score": 8.8,
+        "cvss_severity": "HIGH",
+        "confidence_status": "VERIFIED",
+        "active_exploitation_verified": False,
+        "cisa_known_exploited": False,
+        "sinhala_explanation": "Windows DNS හි ප්‍රවේශ පාලන දුර්වලතාවයක් නිසා spoofing අවදානමක් ඇත.",
+        "sources": [{"source_id": "nvd_cve", "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-124095"}],
+    }
+    messages = format_security_alert(alert)
+    assert len(messages) == 1
+    rendered = messages[0]
+    assert "VERIFICATION STATUS" in rendered
+    assert "VERIFIED" in rendered
+    assert "EXPLOITATION STATUS" in rendered
+    assert "NO CONFIRMED EXPLOITATION IN REVIEWED SOURCES." in rendered
+    assert "VERIFIED — Active exploitation" not in rendered

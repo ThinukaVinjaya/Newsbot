@@ -153,17 +153,18 @@ def _exploitation(alert: dict) -> tuple[str, str]:
     if alert.get("active_exploitation_verified") is True:
         source = _text(alert.get("active_exploitation_source_id")) or "official source"
         return (
-            f"Verified active exploitation reported by {source}.",
+            f"CONFIRMED ACTIVE EXPLOITATION (reported by {source}).",
             f"{source} නිල මූලාශ්‍රය සක්‍රීයව භාවිත කරන බව තහවුරු කර ඇත.",
         )
     if alert.get("cisa_known_exploited") is True:
         return (
-            "CISA KEV records known exploitation; the listing alone does not "
-            "establish that attacks are ongoing now.",
-            "CISA KEV නාමාවලියෙහි මෙම අවදානම භාවිත කළ බව සටහන් වේ. "
-            "එම සටහනෙන් මේ මොහොතේ ප්‍රහාර සිදුවන බව තහවුරු නොවේ.",
+            "CONFIRMED ACTIVE EXPLOITATION (listed in CISA KEV).",
+            "CISA KEV නාමාවලියෙහි මෙම අවදානම භාවිත කළ බව සටහන් වේ.",
         )
-    return _text(alert.get("exploitation_status")) or UNKNOWN_EN, UNKNOWN_SI
+    raw = _text(alert.get("exploitation_status"))
+    if raw:
+        return raw, UNKNOWN_SI
+    return "NO CONFIRMED EXPLOITATION IN REVIEWED SOURCES.", UNKNOWN_SI
 
 
 def _date(value: object) -> str:
@@ -323,11 +324,12 @@ def _entries(alert: dict, *, max_section_chars: int | None = None) -> list[tuple
         cvss_sev = _text(alert.get("cvss_severity"))
         cvss_line = f"CVSS {cvss_score}" + (f" ({cvss_sev})" if cvss_sev else "")
         _add(entries, header, "📊 CVSS", cvss_line)
+    _add(entries, header, "🔍 VERIFICATION STATUS", confidence)
     _add(
         entries,
         header,
         "🚨 EXPLOITATION STATUS",
-        f"{confidence} — {exploitation_en}",
+        exploitation_en,
     )
     actions_block = "\n".join(f"• {escape_telegram_html(item, 350)}" for item in actions_en)
     entries.append((header, f"<b>🛠️ WHAT TO DO</b>\n{actions_block}"))

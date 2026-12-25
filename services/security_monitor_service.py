@@ -1092,16 +1092,31 @@ class SecurityMonitorService:
 
             lower_desc = description_text.lower()
             vuln_type_si = "තාක්ෂණික ආරක්ෂක දුර්වලතාවයක් (Vulnerability)"
+            action_si = ""
             if "remote code execution" in lower_desc or "execute arbitrary code" in lower_desc:
-                vuln_type_si = "Remote Code Execution (දුරස්ථව කේත ක්‍රියාත්මක කළ හැකි) අවදානමක්"
+                vuln_type_si = "Remote Code Execution (දුරස්ථව අනවසර කේත ක්‍රියාත්මක කළ හැකි) අවදානමක්"
+                action_si = "මෙමඟින් ප්‍රහාරකයෙකුට පද්ධතිය තුළ අනවසර විධාන ක්‍රියාත්මක කිරීමට ඉඩ සැලසිය හැකිය."
             elif "privilege escalation" in lower_desc or "gain privileges" in lower_desc:
-                vuln_type_si = "Privilege Escalation (අනවසර උසස් අවසර ලබාගැනීමේ) අවදානමක්"
+                vuln_type_si = "Privilege Escalation (අනවසර උසස් පරිශීලක අවසර ලබාගැනීමේ) අවදානමක්"
+                action_si = "සාමාන්‍ය ප්‍රවේශයක් ඇති පරිශීලකයෙකුට ඉහළ පාලන අවසර ලබාගත හැකිය."
             elif "authentication bypass" in lower_desc or "bypass authentication" in lower_desc:
-                vuln_type_si = "Authentication Bypass (සත්‍යාපන මඟහැරීමේ) අවදානමක්"
+                vuln_type_si = "Authentication Bypass (සත්‍යාපන ආරක්ෂාව මඟහැරීමේ) අවදානමක්"
+                action_si = "නිසි අවසරයකින් තොරව පද්ධතියට ප්‍රවේශ වීමේ අවදානමක් පවතී."
+            elif "spoofing" in lower_desc:
+                vuln_type_si = "Spoofing (ව්‍යාජ තොරතුරු හෝ අනන්‍යතා අනුකරණය කිරීමේ) අවදානමක්"
+                action_si = "බලයලත් ප්‍රහාරකයෙකුට ජාලය හරහා ව්‍යාජ ප්‍රතිචාර හෝ දත්ත යැවීමට ඉඩ සැලසිය හැකිය."
+            elif "improper access control" in lower_desc or "access control" in lower_desc:
+                vuln_type_si = "Improper Access Control (ප්‍රවේශ පාලන දුර්වලතාවයක්)"
+                action_si = "ප්‍රවේශ සීමා නිසි ලෙස ක්‍රියාත්මක නොවීම නිසා අනවසර ක්‍රියාකාරකම් සිදුවිය හැකිය."
+            elif "information disclosure" in lower_desc or "sensitive information" in lower_desc:
+                vuln_type_si = "Information Disclosure (සංවේදී දත්ත නිරාවරණය වීමේ) අවදානමක්"
+                action_si = "අනවසර පාර්ශවයන්ට පද්ධති දත්ත කියවීමට ඉඩ සැලසිය හැකිය."
             elif "sql injection" in lower_desc:
-                vuln_type_si = "SQL Injection දත්ත ආරක්ෂක අවදානමක්"
+                vuln_type_si = "SQL Injection (දත්ත සමුදාය ඉලක්ක කරගත්) අවදානමක්"
+                action_si = "දත්ත සමුදායේ තොරතුරු වෙනස් කිරීමට හෝ ලබාගැනීමට ඉඩ සැලසිය හැකිය."
             elif "denial of service" in lower_desc:
                 vuln_type_si = "Denial of Service (සේවා අඩපණ වීමේ) අවදානමක්"
+                action_si = "පද්ධතිය හෝ සේවාව බිඳවැටීමට හෝ මන්දගාමී වීමට ඉඩ ඇත."
 
             affected_scope_en = (
                 ", ".join(affected_systems[:3])
@@ -1111,7 +1126,7 @@ class SecurityMonitorService:
             affected_scope_si = (
                 ", ".join(affected_systems[:3])
                 if affected_systems
-                else "නිල උපදේශනයේ දැක්වෙන අදාළ නිෂ්පාදන"
+                else "නිල උපදේශනයේ දැක්වෙන අදාළ නිෂ්පාදන (විශේෂිත අනුවාද NVD වාර්තාවේ දක්වා නැත)"
             )
 
             alerts.append(
@@ -1123,16 +1138,16 @@ class SecurityMonitorService:
                     "why_it_matters": (
                         f"Impacts {affected_scope_en} (CVSS {score:.1f}"
                         + (f" {cvss_severity}" if cvss_severity else "")
-                        + "). Active exploitation is not confirmed by CVSS alone."
+                        + ")."
                     ),
                     "affected_systems": affected_systems,
                     "protective_actions": [DEFENSIVE_ACTION_EN],
                     "english_explanation": description_text,
                     "sinhala_explanation": (
-                        f"{cve_id} හි {vuln_type_si} වාර්තා වී ඇත (CVSS {score:.1f}). "
-                        f"බලපෑමට ලක්විය හැක්කේ {affected_scope_si} ය. "
-                        "මෙය තාක්ෂණික අවදානම් අගයක් පමණක් වන අතර, සක්‍රීය ප්‍රහාරයක් "
-                        "මෙතෙක් තහවුරු කර නැත."
+                        f"{cve_id} හි {vuln_type_si} හඳුනාගෙන ඇත. "
+                        + (f"{action_si} " if action_si else "")
+                        + f"බලපෑමට ලක්විය හැක්කේ {affected_scope_si} ය. "
+                        "සක්‍රීය ප්‍රහාරයක් මෙතෙක් තහවුරු කර නැත."
                     ),
                     "sinhala_why_it_matters": (
                         f"{affected_scope_si} භාවිත කරන පද්ධති සඳහා අවදානමක් ඇති බැවින් "
