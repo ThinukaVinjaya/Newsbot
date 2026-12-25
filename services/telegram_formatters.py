@@ -5,6 +5,7 @@ from services.security_alert_renderer import (
     format_security_alert,
     format_security_alerts,
 )
+from utils.date_utils import classify_article_recency, to_colombo
 from utils.telegram_utils import (
     escape_telegram_html,
     paginate_html_sections,
@@ -51,10 +52,15 @@ def format_breaking_news(article: dict) -> list[str]:
         120,
     )
     published_raw = article.get("published_at")
-    if hasattr(published_raw, "isoformat"):
+    published_colombo = to_colombo(published_raw)
+    if published_colombo is not None:
+        published_str = published_colombo.strftime("%Y-%m-%d %H:%M Asia/Colombo")
+    elif hasattr(published_raw, "isoformat"):
         published_str = published_raw.isoformat()
     else:
         published_str = str(published_raw or "Not specified")
+    recency = classify_article_recency(article)
+    recency_prefix = "🔄 <b>UPDATE</b> · " if recency == "IMPORTANT_UPDATE" else ""
     published = escape_telegram_html(published_str, 100)
     link_label = (
         "Open available Google News source link"
@@ -85,7 +91,7 @@ def format_breaking_news(article: dict) -> list[str]:
         (
             "🌐 <b>NEXORA AI — GENERAL NEWS</b>\n\n"
             f"📂 <b>Category:</b> {emoji} {category_label}\n\n"
-            f"📰 <b>{title}</b>\n"
+            f"{recency_prefix}📰 <b>{title}</b>\n"
             f"<i>Published: {published}</i>"
         ),
         f"<b>English Summary</b>\n{summary}",

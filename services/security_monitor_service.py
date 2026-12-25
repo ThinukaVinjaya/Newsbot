@@ -1558,19 +1558,28 @@ class SecurityMonitorService:
         evidence_counts = {"VERIFIED": 0, "CORROBORATED": 0, "UNCONFIRMED": 0, "DISPUTED": 0}
         digest_retained = 0
         detection_outcomes: list[dict[str, str]] = []
-        for source in SECURITY_SOURCES:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_one(source_item: dict) -> tuple[dict, list[dict], bool]:
             self.cancellation.check()
             cursor = _to_utc(
                 self.database.get_state(
-                    f"security_source_cursor:{source['source_id']}"
+                    f"security_source_cursor:{source_item['source_id']}"
                 )
             ) or (now - timedelta(hours=24))
             alerts, ok = self._collect_source(
-                source,
-                source_collectors[source["source_id"]],
+                source_item,
+                source_collectors[source_item["source_id"]],
                 cursor,
                 now,
             )
+            return source_item, alerts, ok
+
+        with ThreadPoolExecutor(max_workers=len(SECURITY_SOURCES)) as pool:
+            fetched_results = list(pool.map(_fetch_one, SECURITY_SOURCES))
+
+        for source, alerts, ok in fetched_results:
+            self.cancellation.check()
             attempted += 1
             failed_sources += int(not ok)
             self.progress_metrics.update({

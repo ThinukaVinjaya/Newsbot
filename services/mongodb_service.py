@@ -1084,35 +1084,13 @@ class MongoDBService:
                         "$and": [
                             eligible,
                             {"category": {"$in": category_variants}},
-                            {"queued_at": {"$lte": aged_cutoff}},
-                        ]
-                    },
-                    claim_update,
-                    sort=[
-                        ("queued_at", ASCENDING),
-                        ("freshness_timestamp", DESCENDING),
-                    ],
-                    return_document=ReturnDocument.AFTER,
-                )
-                if article is not None:
-                    category_cursor = (
-                        (category_cursor + offset + 1)
-                        % len(category_order)
-                    )
-                    break
-                article = self.article_queue.find_one_and_update(
-                    {
-                        "$and": [
-                            eligible,
-                            {"category": {"$in": category_variants}},
                         ]
                     },
                     claim_update,
                     sort=[
                         ("freshness_timestamp", DESCENDING),
-                        ("queued_at", ASCENDING),
                         ("published_at", DESCENDING),
-                        ("first_seen_at", DESCENDING),
+                        ("queued_at", ASCENDING),
                     ],
                     return_document=ReturnDocument.AFTER,
                 )

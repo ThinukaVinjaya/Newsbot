@@ -439,9 +439,8 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
         "RETRY_PENDING",
     ]
     assert pending_query[1]["$or"][-1] == {"next_retry_at": None}
-    assert query["$and"][2] == {
-        "queued_at": {"$lte": now - timedelta(hours=12)}
-    }
+    assert kwargs["sort"][0][0] == "freshness_timestamp"
+    assert kwargs["sort"][0][1] == -1
     processing_query = eligible_query["$or"][1]["$and"]
     assert processing_query[0] == {"processing_status": "PROCESSING"}
     assert processing_query[1]["$or"][0] == {
@@ -450,8 +449,9 @@ def test_claim_queue_recovers_expired_leases_and_increments_attempts():
     assert update["$inc"]["processing_attempts"] == 1
     assert update["$set"]["processing_lease_until"] == now + timedelta(seconds=60)
     assert kwargs["sort"] == [
-        ("queued_at", 1),
         ("freshness_timestamp", -1),
+        ("published_at", -1),
+        ("queued_at", 1),
     ]
     recovery_query = service.article_queue.update_many_calls[1][0]
     assert recovery_query["$or"][1] == {"processing_lease_until": {"$exists": False}}

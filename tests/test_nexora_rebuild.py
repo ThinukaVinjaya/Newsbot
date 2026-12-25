@@ -2086,3 +2086,61 @@ def test_security_alert_separates_verification_and_exploitation_status():
     assert "EXPLOITATION STATUS" in rendered
     assert "NO CONFIRMED EXPLOITATION IN REVIEWED SOURCES." in rendered
     assert "VERIFIED — Active exploitation" not in rendered
+
+
+def test_asia_colombo_utc_conversion_and_recency_classification():
+    from utils.date_utils import (
+        classify_article_recency,
+        colombo_date,
+        compute_delay_metrics,
+        freshness_tier,
+        to_colombo,
+    )
+
+    # 2026-12-24T20:59:50+00:00 -> 2026-12-25 02:29:50+05:30 in Sri Lanka
+    utc_ts = datetime(2026, 12, 24, 20, 59, 50, tzinfo=timezone.utc)
+    local_ts = to_colombo(utc_ts)
+    assert local_ts is not None
+    assert local_ts.year == 2026 and local_ts.month == 12 and local_ts.day == 25
+    assert local_ts.hour == 2 and local_ts.minute == 29 and local_ts.second == 50
+    assert str(colombo_date(utc_ts)) == "2026-12-25"
+
+    now_colombo_afternoon = datetime(2026, 12, 25, 9, 0, 0, tzinfo=timezone.utc)  # 14:30 Asia/Colombo
+    today_article = {"published_at": utc_ts}
+    yesterday_article = {"published_at": datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)}
+    updated_old_article = {
+        "published_at": datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc),
+        "source_updated_at": datetime(2026, 12, 25, 4, 0, 0, tzinfo=timezone.utc),
+    }
+    undated_article = {"collected_at": now_colombo_afternoon}
+
+    assert classify_article_recency(today_article, now=now_colombo_afternoon) == "NEWLY_PUBLISHED_TODAY"
+    assert classify_article_recency(yesterday_article, now=now_colombo_afternoon) == "RECENT_24H"
+    assert classify_article_recency(updated_old_article, now=now_colombo_afternoon) == "IMPORTANT_UPDATE"
+    assert classify_article_recency(undated_article, now=now_colombo_afternoon) == "UNKNOWN"
+
+    # Freshness tier ranks <1h before 12-24h before 24-48h
+    assert freshness_tier({"published_at": now_colombo_afternoon - timedelta(minutes=20)}, now=now_colombo_afternoon) == 0
+    assert freshness_tier({"published_at": now_colombo_afternoon - timedelta(hours=15)}, now=now_colombo_afternoon) == 4
+
+    # Delay metrics compute exact minutes when timestamps exist and None when missing
+    delays = compute_delay_metrics(
+        {"published_at": datetime(2026, 12, 25, 3, 30, tzinfo=timezone.utc)},
+        detected_at=datetime(2026, 12, 25, 3, 38, tzinfo=timezone.utc),
+        delivered_at=datetime(2026, 12, 25, 3, 40, tzinfo=timezone.utc),
+    )
+    assert delays["publication_to_detection_minutes"] == 8.0
+    assert delays["detection_to_delivery_minutes"] == 2.0
+    assert delays["total_delay_minutes"] == 10.0
+    missing_delays = compute_delay_metrics({}, delivered_at=now_colombo_afternoon)
+    assert missing_delays["publication_to_detection_minutes"] is None
+    assert missing_delays["total_delay_minutes"] is None
+
+
+def test_candidate_order_prioritizes_todays_news_over_yesterday_news():
+    # Today's article (published 2026-12-24T21:00Z = 2026-12-25 02:30 Asia/Colombo)
+    # must rank ahead of yesterday's article even if both are within 48h.
+    now = utc_now()
+    today_art = {"published_at": now - timedelta(minutes=30), "source_tier": 2}
+    yesterday_art = {"published_at": now - timedelta(hours=26), "source_tier": 1}
+    assert main._candidate_order(today_art) < main._candidate_order(yesterday_art)

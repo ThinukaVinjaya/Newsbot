@@ -59,10 +59,14 @@ from services.security_monitor_service import (
 from services.telegram_service import TelegramService
 from services.verification_service import verification_status
 from utils.date_utils import (
+    classify_article_recency,
+    compute_delay_metrics,
     evaluate_freshness,
     freshness_reference,
+    freshness_tier,
     normalize_datetime,
     normalize_freshness_fields,
+    to_colombo,
     utc_now,
 )
 from utils.logging_utils import configure_logging
@@ -275,7 +279,17 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
 def _candidate_order(article: dict) -> tuple:
     reference, _reference_type = freshness_reference(article)
     timestamp = reference.timestamp() if reference else 0
+    recency = classify_article_recency(article)
+    recency_rank = {
+        "NEWLY_PUBLISHED_TODAY": 0,
+        "IMPORTANT_UPDATE": 1,
+        "RECENT_24H": 2,
+        "OLDER": 3,
+        "UNKNOWN": 4,
+    }.get(recency, 4)
     return (
+        recency_rank,
+        freshness_tier(article),
         -timestamp,
         int(article.get("source_tier", 4)),
     )
@@ -2012,6 +2026,28 @@ def deliver_pending_notifications(
             message_ids = telegram.send_article(article)
             messages_sent += len(message_ids)
             category_metrics["messages_sent"] += len(message_ids)
+            delivered_at = utc_now()
+            delay_metrics = compute_delay_metrics(article, delivered_at=delivered_at)
+            published_local = to_colombo(article.get("published_at"))
+            detected_local = to_colombo(
+                article.get("first_detected_at")
+                or article.get("first_seen_at")
+                or article.get("collected_at")
+            )
+            delivered_local = to_colombo(delivered_at)
+            LOG.info(
+                "[NEWS_FRESHNESS_REPORT] category=%s recency=%s published=%s "
+                "detected=%s delivered=%s pub_to_detect_min=%s "
+                "detect_to_deliver_min=%s total_delay_min=%s",
+                category,
+                classify_article_recency(article, now=delivered_at),
+                published_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if published_local else "unknown",
+                detected_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if detected_local else "unknown",
+                delivered_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if delivered_local else "unknown",
+                delay_metrics["publication_to_detection_minutes"],
+                delay_metrics["detection_to_delivery_minutes"],
+                delay_metrics["total_delay_minutes"],
+            )
             LOG.info(
                 "[NOTIFICATION] Telegram send confirmed execution_id=%s article_id=%s "
                 "notification_id=%s category=%s message_ids=%s",
