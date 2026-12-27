@@ -2235,3 +2235,66 @@ def test_consecutive_zero_fresh_news_runs_and_source_diagnostics(monkeypatch):
     assert diag["total_fetched"] == 1
     assert diag["stale_entries"] == 1
     assert diag["fresh_entries"] == 0
+
+
+def test_science_and_research_category_and_astronomy_precedence():
+    from services.category_service import infer_primary_category, normalize_category
+
+    assert normalize_category("science & research") == "Science & Research"
+    assert infer_primary_category(
+        "Peer-reviewed CRISPR genetics study reveals new DNA repair mechanism",
+        "University researchers published the experimental findings in Nature.",
+    ) == "Science & Research"
+    assert infer_primary_category(
+        "Space telescope discovers new exoplanet in nearby galaxy",
+        "Astronomers published peer-reviewed astrophysics observations.",
+    ) == "Astronomy & Space"
+
+    msg = format_breaking_news({
+        "title": "New Room-Temperature Superconductor Materials Study",
+        "category": "Science & Research",
+        "publisher": "Nature",
+        "published_at": utc_now(),
+        "original_url": "https://example.com/science-1",
+        "english_summary": "A peer-reviewed materials science experiment reported new findings.",
+        "sinhala_summary": "නව විද්‍යාත්මක පර්යේෂණ ප්‍රතිඵලයක් ප්‍රකාශයට පත් කර ඇත.",
+        "why_it_matters_en": "Advances materials research.",
+        "why_it_matters_si": "ද්‍රව්‍ය විද්‍යා පර්යේෂණ ඉදිරියට ගෙන යයි.",
+    })
+    assert "🔬 Science &amp; Research" in msg[0]
+
+
+def test_cybersecurity_risk_assessment_and_non_cve_attack_classification():
+    from services.security_monitor_service import (
+        assess_cybersecurity_risk,
+        classify_cyberattack_incident,
+    )
+
+    cvss_only = {
+        "cvss_score": 9.8,
+        "active_exploitation_verified": False,
+        "cisa_known_exploited": False,
+        "sources": [{"source_id": "nvd_cve", "url": "https://nvd.nist.gov/vuln/detail/CVE-2026-99999"}],
+    }
+    risk = assess_cybersecurity_risk(cvss_only)
+    assert risk["operational_urgency"] != "CRITICAL"
+
+    ransomware_incident = {
+        "threat": "Major Healthcare Ransomware Attack Disrupts Hospital Systems",
+        "what_happened": "Confirmed ransomware attack encrypted hospital records.",
+        "confidence_status": "VERIFIED",
+        "incident_confirmed": True,
+        "sources": [{"source_id": "cert_cc", "url": "https://www.kb.cert.org/vuls/id/123"}],
+    }
+    classified = classify_cyberattack_incident(ransomware_incident)
+    assert classified["attack_type"] == "ransomware"
+    assert classified["incident_status"] == "CONFIRMED_INCIDENT"
+    assert classified["requires_cve"] is False
+
+    unverified_claim = {
+        "threat": "Unconfirmed breach claim on forum",
+        "what_happened": "Anonymous post alleges data breach.",
+        "confidence_status": "UNCONFIRMED",
+        "sources": [],
+    }
+    assert classify_cyberattack_incident(unverified_claim)["incident_status"] == "UNVERIFIED"

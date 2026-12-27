@@ -19,6 +19,7 @@ def test_general_category_set_contains_all_four_canonical_categories():
         "Technology",
         "Automation & Robotics",
         "Astronomy & Space",
+        "Science & Research",
     )
 
 

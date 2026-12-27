@@ -777,16 +777,17 @@ Supported categories (choose the single best fit, or "Other"):
 - Technology
 - Automation & Robotics
 - Astronomy & Space
+- Science & Research (peer-reviewed studies, preprints, physics, biology, chemistry, medical/climate/materials research; label preprints clearly and never classify space discoveries as Science & Research when Astronomy & Space fits)
 
 Decide delivery_decision purely from relevance and usefulness:
-- SEND_NOW: Relevant and genuinely useful development in one of the four categories
+- SEND_NOW: Relevant and genuinely useful development in one of the five categories
   (significant AI research/model releases, important technology developments, major
   product/platform announcements, meaningful automation/robotics developments,
-  important scientific discoveries/space missions, significant policy/industry/
-  research/infrastructure developments).
+  important scientific discoveries/space missions, peer-reviewed research breakthroughs,
+  or significant policy/industry/research/infrastructure developments).
 - DIGEST: Useful routine development that fits a periodic daily/weekly summary.
 - SKIP: Spam, advertisement/promo/discount/demo/hiring, unsubstantiated claim,
-  irrelevant content, very low-value content, or outside the four categories.
+  irrelevant content, very low-value content, or outside the five categories.
 
 Requirements:
 1. Identify the actual subject and main development.

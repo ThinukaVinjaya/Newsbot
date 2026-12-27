@@ -86,7 +86,7 @@ def test_settings_reject_missing_credentials_and_invalid_user_id(monkeypatch):
 def test_settings_default_monitoring_batch_is_bounded(monkeypatch):
     set_required_environment(monkeypatch)
     monkeypatch.delenv("MAX_ARTICLES_PER_RUN", raising=False)
-    assert Settings.from_env().max_articles_per_run == 8
+    assert Settings.from_env().max_articles_per_run == 12
 
 
 def test_queue_processing_limits_are_configurable(monkeypatch):

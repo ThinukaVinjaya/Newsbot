@@ -45,6 +45,7 @@ def format_breaking_news(article: dict) -> list[str]:
         "Technology": "💻",
         "Automation & Robotics": "🏭",
         "Astronomy & Space": "🔭",
+        "Science & Research": "🔬",
     }
     emoji = category_emojis.get(canonical_category or "", "📰")
     source = escape_telegram_html(

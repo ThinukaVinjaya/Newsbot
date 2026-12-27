@@ -26,6 +26,10 @@ SEARCH_TERMS = {
         "astronomy discoveries OR exoplanets OR black holes OR astrophysics",
         "James Webb telescope OR space missions OR rocket launches OR gravitational waves",
     ],
+    "Science & Research": [
+        "peer-reviewed scientific discovery OR physics breakthrough OR biology research",
+        "medical research breakthrough OR materials science OR climate science study",
+    ],
 }
 
 

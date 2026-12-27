@@ -280,6 +280,95 @@ def score_security_alert(alert: dict) -> dict:
     }
 
 
+def assess_cybersecurity_risk(event: dict) -> dict:
+    """Compute an evidence-weighted cybersecurity risk assessment separate from CVSS alone."""
+    qualification = score_security_alert(event)
+    dims = qualification["dimensions"]
+    active = event.get("active_exploitation_verified") is True
+    kev = event.get("cisa_known_exploited") is True
+    weights = {
+        "technical_severity": 0.20,
+        "exploitation_evidence": 0.30,
+        "attack_activity": 0.15,
+        "affected_population": 0.15,
+        "mitigation_availability": 0.10,
+        "source_reliability": 0.10,
+    }
+    tech_norm = dims["impact"] / 3.0
+    exploit_norm = 1.0 if active else (0.75 if kev else 0.0)
+    attack_norm = 1.0 if active else (0.5 if dims["urgency"] >= 3 else 0.2)
+    pop_norm = dims["reach"] / 3.0
+    mitigation_norm = 1.0 if dims["actionability"] >= 2 else 0.3
+    source_norm = dims["evidence"] / 3.0
+
+    risk_score = round(
+        100.0
+        * (
+            weights["technical_severity"] * tech_norm
+            + weights["exploitation_evidence"] * exploit_norm
+            + weights["attack_activity"] * attack_norm
+            + weights["affected_population"] * pop_norm
+            + weights["mitigation_availability"] * mitigation_norm
+            + weights["source_reliability"] * source_norm
+        ),
+        1,
+    )
+    if active and risk_score >= 70.0:
+        operational_urgency = "CRITICAL"
+    elif (active or kev or dims["impact"] >= 3) and risk_score >= 50.0:
+        operational_urgency = "HIGH"
+    elif risk_score >= 30.0:
+        operational_urgency = "MEDIUM"
+    else:
+        operational_urgency = "LOW"
+    return {
+        "risk_score": risk_score,
+        "operational_urgency": operational_urgency,
+        "weights": weights,
+        "security_level": qualification["level"],
+    }
+
+
+def classify_cyberattack_incident(event: dict) -> dict:
+    """Classify real-world cyberattack news (ransomware, breach, APT, supply-chain) without requiring a CVE."""
+    text = " ".join(
+        str(event.get(field) or "")
+        for field in ("threat", "title", "what_happened", "summary", "description")
+    ).lower()
+    attack_type = "security_incident"
+    for label, keywords in (
+        ("ransomware", ("ransomware", "extortion", "encrypted systems")),
+        ("data_breach", ("data breach", "customer data", "records exposed", "leaked")),
+        ("supply_chain", ("supply-chain", "supply chain", "compromised package")),
+        ("apt_espionage", ("apt", "nation-state", "cyber espionage", "state-sponsored")),
+        ("zero_day", ("zero-day", "zero day")),
+        ("malware_campaign", ("malware", "botnet", "trojan", "infostealer")),
+    ):
+        if any(kw in text for kw in keywords):
+            attack_type = label
+            break
+
+    confirmed = bool(
+        event.get("incident_confirmed") is True
+        or event.get("active_exploitation_verified") is True
+        or str(event.get("confidence_status") or "").upper() in {"VERIFIED", "CORROBORATED"}
+    )
+    disputed = str(event.get("confidence_status") or "").upper() == "DISPUTED"
+    if disputed:
+        incident_status = "DISPUTED"
+    elif confirmed:
+        incident_status = "CONFIRMED_INCIDENT"
+    elif event.get("sources"):
+        incident_status = "CREDIBLE_REPORTED"
+    else:
+        incident_status = "UNVERIFIED"
+    return {
+        "attack_type": attack_type,
+        "incident_status": incident_status,
+        "requires_cve": False,
+    }
+
+
 def qualify_security_alert(alert: dict) -> dict:
     qualification = score_security_alert(alert)
     alert = dict(alert)

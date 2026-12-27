@@ -8,6 +8,7 @@ CANONICAL_GENERAL_CATEGORIES = (
     "Technology",
     "Automation & Robotics",
     "Astronomy & Space",
+    "Science & Research",
 )
 CANONICAL_CATEGORIES = (*CANONICAL_GENERAL_CATEGORIES, "Cybersecurity")
 
@@ -16,6 +17,7 @@ CATEGORY_DISPLAY_NAMES = {
     "Technology": "Technology",
     "Automation & Robotics": "Automation & Robotics",
     "Astronomy & Space": "Astronomy & Space",
+    "Science & Research": "Science & Research",
     "Cybersecurity": "Cybersecurity",
 }
 
@@ -32,6 +34,10 @@ _CATEGORY_ALIASES = {
     "space": "Astronomy & Space",
     "astronomy & space": "Astronomy & Space",
     "astronomy and space": "Astronomy & Space",
+    "science": "Science & Research",
+    "research": "Science & Research",
+    "science & research": "Science & Research",
+    "science and research": "Science & Research",
     "cybersecurity": "Cybersecurity",
 }
 
@@ -48,6 +54,12 @@ _CATEGORY_VARIANTS = {
         "Astronomy & Space",
         "Astronomy and Space",
         "Astronomy and  Space",
+    ),
+    "Science & Research": (
+        "Science",
+        "Research",
+        "Science & Research",
+        "Science and Research",
     ),
     "Cybersecurity": ("Cybersecurity",),
 }
@@ -150,6 +162,16 @@ CONSUMER_APP_PATTERN = re.compile(
     r"\b(astrology|dating app|astrology app|horoscope)\b",
     re.I,
 )
+SCIENCE_RESEARCH_PATTERN = re.compile(
+    r"\b(peer[- ]reviewed|scientific discovery|scientific study|researchers? discovered|"
+    r"laboratory experiment|clinical trial|physics|particle physics|quantum physics|"
+    r"chemistry|biochemistry|biology|biotechnology|genetics|genomics|crispr|"
+    r"neuroscience|medical research|materials science|nanotechnology|"
+    r"superconductor|nuclear fusion|fusion energy|climate science|environmental science|"
+    r"archaeolog(?:y|ical)|molecular biology|journal nature|journal science|preprint|"
+    r"experimental study|university researchers?)\b",
+    re.I,
+)
 
 
 def category_subject_match(category: str, text: object) -> bool:
@@ -175,6 +197,7 @@ def category_subject_match(category: str, text: object) -> bool:
     pattern = {
         "Technology": TECHNOLOGY_PATTERN,
         "Astronomy & Space": ASTRO_PATTERN,
+        "Science & Research": SCIENCE_RESEARCH_PATTERN,
     }.get(category)
     return bool(pattern and pattern.search(subject))
 
@@ -207,6 +230,7 @@ def infer_primary_category(
         "AI",
         "Automation & Robotics",
         "Astronomy & Space",
+        "Science & Research",
     ):
         if scores[category] and any(
             category_subject_match(category, section)

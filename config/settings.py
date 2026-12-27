@@ -91,7 +91,7 @@ class Settings:
             )
         try:
             allowed_user_id = int(os.getenv("TELEGRAM_ALLOWED_USER_ID", "0"))
-            max_articles = int(os.getenv("MAX_ARTICLES_PER_RUN", "8"))
+            max_articles = int(os.getenv("MAX_ARTICLES_PER_RUN", "12"))
             max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
             gemini_max_attempts = int(os.getenv("GEMINI_MAX_ATTEMPTS", "3"))
             gemini_retry_base_delay = float(os.getenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "1"))
