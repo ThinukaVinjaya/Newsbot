@@ -56,6 +56,7 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
             {
                 "title": clean_text(entry.get("title", "")),
                 "url": urljoin(source["source_url"], link),
+                "source_id": source.get("source_id") or source.get("name", ""),
                 "publisher": source.get("name", parsed.feed.get("title", "")),
                 "category": source.get("category", "Technology"),
                 "source_tier": int(source.get("source_tier", 2)),

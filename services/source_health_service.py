@@ -90,6 +90,8 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
                 **metadata,
                 "record_kind": "news_source",
                 "status_code": source.get("status_code"),
+                "etag": source.get("etag"),
+                "last_modified": source.get("last_modified"),
                 "last_published_article_at": (
                     max(publication_dates) if publication_dates else None
                 ),

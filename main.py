@@ -1399,6 +1399,89 @@ def collect_news(
         extra_health,
     )
 
+    source_diagnostics: dict[str, dict[str, int]] = {}
+    for item in health:
+        sid = str(item.get("source_id") or item.get("source_name") or "unknown")
+        source_diagnostics[sid] = {
+            "total_fetched": int(item.get("count") or 0),
+            "newly_discovered": 0,
+            "valid_timestamps": 0,
+            "missing_timestamps": 0,
+            "invalid_timestamps": 0,
+            "fresh_entries": 0,
+            "stale_entries": 0,
+            "duplicates": 0,
+            "selected_candidates": 0,
+        }
+    for art in articles:
+        sid = str(art.get("source_id") or art.get("publisher") or "unknown")
+        diag = source_diagnostics.setdefault(
+            sid,
+            {
+                "total_fetched": 0,
+                "newly_discovered": 0,
+                "valid_timestamps": 0,
+                "missing_timestamps": 0,
+                "invalid_timestamps": 0,
+                "fresh_entries": 0,
+                "stale_entries": 0,
+                "duplicates": 0,
+                "selected_candidates": 0,
+            },
+        )
+        f_status, _, _ = evaluate_freshness(dict(art), settings.max_article_age_hours)
+        if f_status == "undated":
+            diag["missing_timestamps"] += 1
+        elif f_status in {"invalid_date", "future_dated"}:
+            diag["invalid_timestamps"] += 1
+        else:
+            diag["valid_timestamps"] += 1
+            if f_status == "fresh":
+                diag["fresh_entries"] += 1
+            elif f_status == "stale":
+                diag["stale_entries"] += 1
+        try:
+            norm_url = normalize_url(str(art.get("url") or ""))
+        except ValueError:
+            norm_url = ""
+        if norm_url and norm_url in known_urls:
+            diag["duplicates"] += 1
+    for art in unseen:
+        sid = str(art.get("source_id") or art.get("publisher") or "unknown")
+        if sid in source_diagnostics:
+            source_diagnostics[sid]["newly_discovered"] += 1
+    for art in selected:
+        sid = str(art.get("source_id") or art.get("publisher") or "unknown")
+        if sid in source_diagnostics:
+            source_diagnostics[sid]["selected_candidates"] += 1
+    db.set_state("last_collection_source_diagnostics", source_diagnostics)
+
+    total_fresh_canonical = sum(
+        collection_stages.get(cat, {}).get("fresh", 0)
+        for cat in CANONICAL_GENERAL_CATEGORIES
+    )
+    prev_zero_runs = int(db.get_state("consecutive_zero_fresh_news_runs", 0) or 0)
+    consecutive_zero_runs = 0 if total_fresh_canonical > 0 else (prev_zero_runs + 1)
+    db.set_state("consecutive_zero_fresh_news_runs", consecutive_zero_runs)
+    if consecutive_zero_runs >= 3:
+        failed_rss = [
+            str(item.get("source_id") or item.get("source_name"))
+            for item in health
+            if not item.get("ok")
+        ]
+        stale_only_feeds = [
+            sid
+            for sid, d in source_diagnostics.items()
+            if d["total_fetched"] > 0 and d["fresh_entries"] == 0 and d["stale_entries"] > 0
+        ]
+        LOG.warning(
+            "[ZERO_NEWS_DIAGNOSTIC] consecutive_zero_fresh_runs=%d "
+            "failed_rss_sources=%s stale_only_feeds=%d",
+            consecutive_zero_runs,
+            failed_rss,
+            len(stale_only_feeds),
+        )
+
     return (
         selected,
         health,
@@ -3302,6 +3385,32 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             }
             for category in sorted(category_names)
         }
+        general_delivery_status = (
+            "DELIVERY_FAILED"
+            if db.get_state("last_notification_delivery_failed", 0)
+            else (
+                "PERSISTENCE_FAILED"
+                if notification_persistence_failed
+                else (
+                    "PROCESSING_FAILED"
+                    if articles_processing_failed and successful == 0
+                    else (
+                        "PARTIAL_SUCCESS"
+                        if (articles_processing_failed or general_sources_failed)
+                        and delivered > 0
+                        else (
+                            "DELIVERY_SUCCESS"
+                            if delivered > 0
+                            else (
+                                "NO_RELEVANT_ARTICLES"
+                                if successful > 0
+                                else "NO_FRESH_ARTICLES"
+                            )
+                        )
+                    )
+                )
+            )
+        )
         metrics = {
             **source_metrics,
             **delivery_totals,
@@ -3310,13 +3419,23 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             "pipeline_duration_seconds": duration,
             "pipeline_terminal_state": _terminal_state(
                 general_error is not None or security_error is not None,
-                partial_failure,
+                partial_failure or bool(general_sources_failed),
             ),
             "general_pipeline_terminal_state": _terminal_state(
                 general_error is not None,
                 general_result.get("status") == "partial_failure"
                 or bool(notification_persistence_failed)
-                or bool(articles_processing_failed),
+                or bool(articles_processing_failed)
+                or bool(general_sources_failed),
+            ),
+            "general_delivery_status": general_delivery_status,
+            "consecutive_zero_fresh_news_runs": db.get_state(
+                "consecutive_zero_fresh_news_runs",
+                0,
+            ),
+            "source_diagnostics": db.get_state(
+                "last_collection_source_diagnostics",
+                {},
             ),
             "security_pipeline_terminal_state": (
                 "DISABLED"

@@ -2144,3 +2144,94 @@ def test_candidate_order_prioritizes_todays_news_over_yesterday_news():
     today_art = {"published_at": now - timedelta(minutes=30), "source_tier": 2}
     yesterday_art = {"published_at": now - timedelta(hours=26), "source_tier": 1}
     assert main._candidate_order(today_art) < main._candidate_order(yesterday_art)
+
+
+def test_source_health_persists_etag_and_last_modified_for_conditional_requests():
+    from services.source_health_service import collect_all
+
+    with pytest.MonkeyPatch.context() as mp:
+        def fake_collect_feed(source, session=None):
+            source["status_code"] = 200
+            source["etag"] = '"etag-v2"'
+            source["last_modified"] = "Sun, 27 Dec 2026 10:00:00 GMT"
+            return []
+
+        mp.setattr("services.source_health_service.collect_feed", fake_collect_feed)
+        _articles, health = collect_all([
+            {
+                "source_id": "test_rss",
+                "name": "Test RSS",
+                "source_type": "rss",
+                "source_url": "https://example.com/feed.xml",
+            }
+        ])
+    assert len(health) == 1
+    assert health[0]["etag"] == '"etag-v2"'
+    assert health[0]["last_modified"] == "Sun, 27 Dec 2026 10:00:00 GMT"
+
+
+def test_consecutive_zero_fresh_news_runs_and_source_diagnostics(monkeypatch):
+    now = utc_now()
+    stale_article = {
+        "article_id": "stale-ai-1",
+        "title": "Old AI Paper",
+        "url": "https://example.com/old-ai",
+        "normalized_url": "https://example.com/old-ai",
+        "source_id": "ai_rss",
+        "publisher": "AI RSS",
+        "category": "AI",
+        "published_at": now - timedelta(hours=120),
+        "description": "Old archive item.",
+    }
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {"consecutive_zero_fresh_news_runs": 2}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def record_source_health(self, _record):
+            return None
+
+        def sync_source_registry(self, _sources):
+            return None
+
+        def known_article_urls(self, *_args, **_kwargs):
+            return set()
+
+        def get_recent_digest_articles(self, **_kwargs):
+            return []
+
+        def enqueue_articles(self, articles):
+            return {"enqueued": len(articles), "duplicates": 0, "rejected": 0}
+
+    monkeypatch.setattr(
+        main,
+        "collect_all",
+        lambda *_a, **_kw: ([dict(stale_article)], [{"source_id": "ai_rss", "ok": True, "count": 1}]),
+    )
+    monkeypatch.setattr(main, "collect_arxiv", lambda *_a, **_kw: [])
+    monkeypatch.setattr(main, "collect_google_news", lambda *_a, **_kw: [])
+    monkeypatch.setattr(main, "collect_releases", lambda *_a, **_kw: [])
+
+    settings = SimpleNamespace(
+        enable_arxiv_collection=False,
+        enable_google_news_collection=False,
+        github_token="",
+        news_digest_candidate_max_count=10,
+        max_article_age_hours=48,
+        max_articles_per_run=8,
+        news_queue_max_retries=5,
+    )
+    db = FakeDB()
+    selected, _ = main.collect_news({}, settings, db)
+    assert selected == []
+    assert db.get_state("consecutive_zero_fresh_news_runs") == 3
+    diag = db.get_state("last_collection_source_diagnostics")["ai_rss"]
+    assert diag["total_fetched"] == 1
+    assert diag["stale_entries"] == 1
+    assert diag["fresh_entries"] == 0
