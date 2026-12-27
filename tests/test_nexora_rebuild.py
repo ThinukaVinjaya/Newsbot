@@ -2663,6 +2663,73 @@ def test_run_general_news_pipeline_processes_fallback_article_without_marking_st
     assert saved["fb-proc-1"]["news_type"] == "RECENT_IMPORTANT_FALLBACK"
 
 
+def test_fallback_boundary_ages_60h_167h_accepted_169h_rejected():
+    now = utc_now()
+    candidates = [
+        {
+            "article_id": "fb-60h",
+            "title": "New AI Model Architecture Study",
+            "description": "AI researchers publish new transformer benchmark.",
+            "url": "https://example.com/fb-60h",
+            "category": "AI",
+            "source_tier": 1,
+            "published_at": now - timedelta(hours=60),
+        },
+        {
+            "article_id": "fb-167h",
+            "title": "Major Exoplanet Discovery by Space Telescope",
+            "description": "Astronomers observe a temperate exoplanet.",
+            "url": "https://example.com/fb-167h",
+            "category": "Astronomy & Space",
+            "source_tier": 1,
+            "published_at": now - timedelta(hours=167),
+        },
+        {
+            "article_id": "fb-169h",
+            "title": "Expired Robotics Framework Release",
+            "description": "Robotics engineers released a software package.",
+            "url": "https://example.com/fb-169h",
+            "category": "Automation & Robotics",
+            "source_tier": 1,
+            "published_at": now - timedelta(hours=169),
+        },
+    ]
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+    settings = SimpleNamespace(
+        max_article_age_hours=48,
+        general_news_fallback_enabled=True,
+        general_news_fallback_max_age_hours=168,
+        general_news_fallback_max_articles_per_run=2,
+        general_news_fallback_max_articles_per_category=1,
+        general_news_fallback_cooldown_hours=24,
+    )
+    db = FakeDB()
+    selected = main.select_general_news_fallback(
+        candidates,
+        db=db,
+        settings=settings,
+        already_selected=[],
+        now=now,
+        execution_id="exec-fb-bounds",
+    )
+    assert [item["article_id"] for item in selected] == ["fb-60h", "fb-167h"]
+    fb_metrics = db.get_state("last_collection_fallback_metrics")
+    assert fb_metrics["fallback_candidates_examined"] == 3
+    assert fb_metrics["fallback_candidates_eligible"] == 2
+    assert fb_metrics["fallback_candidates_selected"] == 2
+    assert fb_metrics["fallback_rejection_reasons"]["outside_fallback_window"] == 1
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 

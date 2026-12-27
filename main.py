@@ -733,9 +733,19 @@ def select_general_news_fallback(
     settings: Settings,
     already_selected: list[dict],
     now: datetime | None = None,
+    execution_id: str | None = None,
 ) -> list[dict]:
     """Select bounded important recent articles (48h..168h) only for categories with zero fresh news."""
+    metrics: dict[str, object] = {
+        "fallback_candidates_examined": 0,
+        "fallback_candidates_eligible": 0,
+        "fallback_candidates_rejected": 0,
+        "fallback_candidates_selected": 0,
+        "fallback_rejection_reasons": {},
+        "fallback_selected_by_category": {},
+    }
     if not getattr(settings, "general_news_fallback_enabled", True):
+        db.set_state("last_collection_fallback_metrics", metrics)
         return []
     current_utc = normalize_datetime(now) or utc_now()
     primary_hours = int(getattr(settings, "max_article_age_hours", 48))
@@ -744,6 +754,7 @@ def select_general_news_fallback(
     max_per_cat = int(getattr(settings, "general_news_fallback_max_articles_per_category", 1))
     cooldown_hours = int(getattr(settings, "general_news_fallback_cooldown_hours", 24))
     if fallback_max_hours <= primary_hours or max_per_run < 1 or max_per_cat < 1:
+        db.set_state("last_collection_fallback_metrics", metrics)
         return []
 
     fresh_categories = {
@@ -754,7 +765,15 @@ def select_general_news_fallback(
     empty_categories = [
         cat for cat in CANONICAL_GENERAL_CATEGORIES if cat not in fresh_categories
     ]
+    LOG.info(
+        "[FALLBACK_STAGE] STARTED execution_id=%s empty_categories=%s candidate_pool=%d",
+        execution_id or "unknown",
+        empty_categories,
+        len(candidates),
+    )
     if not empty_categories:
+        db.set_state("last_collection_fallback_metrics", metrics)
+        LOG.info("[FALLBACK_STAGE] COMPLETED execution_id=%s selected=0", execution_id or "unknown")
         return []
 
     cooldown_state = db.get_state("general_news_fallback_last_by_category", {})
@@ -767,8 +786,22 @@ def select_general_news_fallback(
         except ValueError:
             pass
 
+    reasons = metrics["fallback_rejection_reasons"]
+
+    def reject(reason: str, article: dict) -> None:
+        metrics["fallback_candidates_rejected"] = int(metrics["fallback_candidates_rejected"]) + 1
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
+        LOG.debug(
+            "[FALLBACK_STAGE] CANDIDATE_REJECTED execution_id=%s article_id=%s reason=%s",
+            execution_id or "unknown",
+            article.get("article_id"),
+            reason,
+        )
+
     eligible_by_category: dict[str, list[dict]] = {}
+    seen_fallback_urls: set[str] = set()
     for article in candidates:
+        metrics["fallback_candidates_examined"] = int(metrics["fallback_candidates_examined"]) + 1
         category = infer_primary_category(
             article.get("title"),
             article.get("description"),
@@ -776,24 +809,39 @@ def select_general_news_fallback(
             article.get("category"),
         )
         if category not in empty_categories:
+            reject("unsupported_or_non_empty_category", article)
             continue
         last_sent = normalize_datetime(cooldown_state.get(category))
         if last_sent is not None and (current_utc - last_sent).total_seconds() < cooldown_hours * 3600:
+            reject("cooldown_active", article)
             continue
         try:
             norm_url = normalize_url(str(article.get("original_url") or article.get("url") or ""))
         except ValueError:
+            reject("invalid_source_url", article)
             continue
-        if norm_url in selected_urls:
+        if norm_url in selected_urls or norm_url in seen_fallback_urls:
+            reject("duplicate_candidate", article)
             continue
+        seen_fallback_urls.add(norm_url)
         ref, _ref_type = freshness_reference(article)
         if ref is None:
+            reject("undated_or_invalid", article)
             continue
         age_hours = (current_utc - ref).total_seconds() / 3600.0
-        if not (primary_hours < age_hours <= fallback_max_hours):
+        if age_hours < -6.0:
+            reject("future_dated", article)
             continue
+        if age_hours <= primary_hours:
+            reject("within_primary_freshness", article)
+            continue
+        if age_hours > fallback_max_hours:
+            reject("outside_fallback_window", article)
+            continue
+        metrics["fallback_candidates_eligible"] = int(metrics["fallback_candidates_eligible"]) + 1
         fallback_item = dict(article)
         fallback_item["category"] = category
+        fallback_item["freshness_status"] = "fallback"
         fallback_item["news_type"] = "RECENT_IMPORTANT_FALLBACK"
         fallback_item["notification_decision"] = "SEND_NOW"
         fallback_item["notification_decision_reason"] = "recent_important_fallback"
@@ -801,6 +849,7 @@ def select_general_news_fallback(
 
     chosen: list[dict] = []
     updated_cooldown = dict(cooldown_state)
+    selected_by_cat: dict[str, int] = {}
     for category in empty_categories:
         pool = sorted(
             eligible_by_category.get(category, []),
@@ -809,15 +858,38 @@ def select_general_news_fallback(
                 -(freshness_reference(item)[0].timestamp() if freshness_reference(item)[0] else 0),
             ),
         )
+        LOG.info(
+            "[FALLBACK_STAGE] CATEGORY_EVALUATED execution_id=%s category=%s eligible=%d",
+            execution_id or "unknown",
+            category,
+            len(pool),
+        )
         for item in pool[:max_per_cat]:
             chosen.append(item)
             updated_cooldown[category] = current_utc.isoformat()
+            selected_by_cat[category] = selected_by_cat.get(category, 0) + 1
+            LOG.info(
+                "[FALLBACK_STAGE] CANDIDATE_SELECTED execution_id=%s category=%s article_id=%s",
+                execution_id or "unknown",
+                category,
+                item.get("article_id"),
+            )
             if len(chosen) >= max_per_run:
                 break
         if len(chosen) >= max_per_run:
             break
+    metrics["fallback_candidates_selected"] = len(chosen)
+    metrics["fallback_selected_by_category"] = selected_by_cat
+    db.set_state("last_collection_fallback_metrics", metrics)
     if chosen:
         db.set_state("general_news_fallback_last_by_category", updated_cooldown)
+    LOG.info(
+        "[FALLBACK_STAGE] COMPLETED execution_id=%s examined=%d eligible=%d selected=%d",
+        execution_id or "unknown",
+        metrics["fallback_candidates_examined"],
+        metrics["fallback_candidates_eligible"],
+        len(chosen),
+    )
     return chosen
 
 
@@ -1326,7 +1398,7 @@ def collect_news(
         if article.get("notification_decision") == "SKIP"
     ][:500]
     db.set_state("last_collection_rejection_trace", rejection_trace)
-    selected = _select_diverse_candidates(
+    normal_selected = _select_diverse_candidates(
         qualified,
         settings.max_articles_per_run,
     )
@@ -1334,11 +1406,12 @@ def collect_news(
         unseen,
         db=db,
         settings=settings,
-        already_selected=selected,
+        already_selected=normal_selected,
+        execution_id=execution_id,
     )
-    if fallback_selected:
-        selected = [*selected, *fallback_selected]
+    selected = [*normal_selected, *fallback_selected] if fallback_selected else normal_selected
     db.set_state("last_collection_fallback_count", len(fallback_selected))
+    db.set_state("last_collection_normal_selected_count", len(normal_selected))
     LOG.info(
         "[GENERAL_STAGE] execution_id=%s stage=CATEGORY_SELECTION_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
@@ -3730,6 +3803,15 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 {},
             ),
             "gemini_metrics": general_result.get("gemini_metrics", {}),
+            "fallback_metrics": db.get_state("last_collection_fallback_metrics", {}),
+            "normal_selected_candidates": db.get_state(
+                "last_collection_normal_selected_count",
+                0,
+            ),
+            "fallback_candidates_selected": db.get_state(
+                "last_collection_fallback_count",
+                0,
+            ),
             "candidates_selected": len(new_candidates),
             "candidates_persisted_to_queue": candidates_persisted_to_queue,
             "articles_claimed": articles_claimed,
