@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 from urllib.parse import urljoin
 
@@ -34,9 +35,32 @@ def collect_feed(source: dict[str, Any], session: requests.Session | None = None
     parsed = feedparser.parse(response.content)
     if parsed.bozo and not parsed.entries:
         raise ValueError(f"Invalid feed from {source.get('name', source['source_url'])}")
+
+    def _entry_sort_key(entry: dict) -> float:
+        ts = (
+            normalize_datetime(entry.get("published"))
+            or normalize_datetime(entry.get("published_parsed"))
+            or normalize_datetime(entry.get("updated"))
+            or normalize_datetime(entry.get("updated_parsed"))
+        )
+        return ts.timestamp() if ts is not None else 0.0
+
+    try:
+        default_max_entries = int(os.getenv("RSS_SOURCE_MAX_ENTRIES", "120"))
+    except ValueError:
+        default_max_entries = 120
+    if default_max_entries < 1:
+        default_max_entries = 120
+    try:
+        max_entries = int(source.get("max_entries") or default_max_entries)
+    except (TypeError, ValueError):
+        max_entries = default_max_entries
+    max_entries = max(1, max_entries)
+    entries = sorted(parsed.entries, key=_entry_sort_key, reverse=True)[:max_entries]
+
     output = []
     collected_at = utc_now()
-    for entry in parsed.entries:
+    for entry in entries:
         link = entry.get("link")
         if not link:
             continue

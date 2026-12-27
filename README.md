@@ -4,7 +4,7 @@
 
 NEXORA AI is a personal bilingual intelligence assistant for tracking
 developments in AI, technology, automation and robotics, astronomy and space,
-and cybersecurity. It collects from configured public sources, evaluates news
+science and research, and cybersecurity. It collects from configured public sources, evaluates news
 quality, stores articles and delivery state in MongoDB Atlas, creates English
 and Sinhala summaries with Gemini, and sends selected alerts and digests through
 Telegram.
@@ -26,9 +26,10 @@ does not include a dashboard, web server, Vercel deployment, or n8n workflow.
 
 ## Monitoring and delivery
 
-The four general-news categories are **AI**, **Technology**,
-**Automation & Robotics**, and **Astronomy & Space**. Cybersecurity has its own
-severity- and evidence-based pipeline.
+The five general-news categories are **AI**, **Technology**,
+**Automation & Robotics**, **Astronomy & Space**, and **Science & Research**.
+Cybersecurity has its own independent severity- and evidence-based pipeline covering both
+vulnerabilities and real-world cyberattack incidents.
 
 General news is relevance-first:
 
@@ -145,8 +146,10 @@ Required repository variables (or the documented secret fallback):
 - `MONGODB_DATABASE`
 
 Optional variables include Gemini retry/concurrency settings,
-`MAX_ARTICLE_AGE_HOURS`, `MAX_ARTICLES_PER_RUN`, queue limits, and retention
-periods. See [`.env.example`](./.env.example) for names and defaults.
+`MAX_ARTICLE_AGE_HOURS`, `MAX_ARTICLES_PER_RUN`, queue limits,
+`RSS_SOURCE_MAX_ENTRIES`, `ARXIV_MAX_RESULTS_PER_CATEGORY`, and retention
+periods. RSS and arXiv limits prevent large archives from consuming collection
+and processing capacity. See [`.env.example`](./.env.example) for names and defaults.
 
 For manual integration checks, configure a **separate** `TELEGRAM_TEST_CHAT_ID`
 secret. Message delivery defaults to skipped and requires selecting `send` on

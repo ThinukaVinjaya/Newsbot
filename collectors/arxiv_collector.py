@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 import xml.etree.ElementTree as ET
 
@@ -31,6 +32,11 @@ def parse_arxiv(xml_text: str, category: str | None = None) -> list[dict]:
             mapped_category = "Astronomy & Space"
         elif "cs.RO" in categories:
             mapped_category = "Automation & Robotics"
+        elif any(
+            item.startswith(("q-bio", "physics", "cond-mat", "chem-ph", "quant-ph"))
+            for item in categories
+        ):
+            mapped_category = "Science & Research"
         else:
             mapped_category = "AI"
         papers.append(
@@ -57,9 +63,23 @@ def parse_arxiv(xml_text: str, category: str | None = None) -> list[dict]:
     return papers
 
 
-def collect_arxiv(categories: tuple[str, ...] = ("cs.AI", "cs.LG", "cs.RO", "astro-ph")) -> list[dict]:
+def collect_arxiv(
+    categories: tuple[str, ...] = (
+        "cs.AI",
+        "cs.LG",
+        "cs.RO",
+        "astro-ph",
+        "q-bio",
+        "physics",
+    ),
+) -> list[dict]:
     papers_by_id = {}
     failures = []
+    try:
+        max_results = int(os.getenv("ARXIV_MAX_RESULTS_PER_CATEGORY", "5"))
+    except ValueError:
+        max_results = 5
+    max_results = max(1, min(max_results, 50))
     for index, category in enumerate(categories):
         if index:
             time.sleep(3)
@@ -70,7 +90,7 @@ def collect_arxiv(categories: tuple[str, ...] = ("cs.AI", "cs.LG", "cs.RO", "ast
                     "search_query": f"cat:{category}",
                     "sortBy": "submittedDate",
                     "sortOrder": "descending",
-                    "max_results": 5,
+                    "max_results": max_results,
                 },
                 headers={"User-Agent": "PersonalAINewsAssistant/1.0 (personal news reader)"},
                 timeout=(4, 15),

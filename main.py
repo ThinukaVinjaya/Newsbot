@@ -340,8 +340,6 @@ def _select_diverse_candidates(
         else max(1, (limit + 1) // 2)
     )
     selected_by_category: dict[str, int] = {}
-    round_index = 0
-
     while len(selected) < limit:
 
         added = False
@@ -365,9 +363,7 @@ def _select_diverse_candidates(
                 key=lambda pair: _candidate_order(pair[0])
             )
 
-            article, publisher = candidates[
-                round_index % len(candidates)
-            ]
+            article, publisher = candidates[0]
             selected_article = publishers[publisher].pop(0)
             selected_article["category"] = category
             selected.append(selected_article)
@@ -382,8 +378,6 @@ def _select_diverse_candidates(
 
         if not added:
             break
-
-        round_index += 1
 
     return selected
 
@@ -3172,11 +3166,22 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
             delivered,
             pending_notifications,
         )
+        general_sources_failed_count = sum(
+            item.get("ok") is False for item in all_general_health_for_status
+        ) if "all_general_health_for_status" in locals() else 0
+        general_log_status = (
+            "partial_failure"
+            if (
+                general_result.get("status") == "partial_failure"
+                or any(item.get("ok") is False for item in health)
+            )
+            else general_result.get("status", "disabled")
+        )
         LOG.info(
             "[GENERAL] Pipeline completed execution_id=%s status=%s "
             "notifications_persisted=%d notifications_sent=%d pending=%d",
             execution_id,
-            general_result.get("status", "disabled"),
+            general_log_status,
             notification_documents_persisted,
             delivered,
             pending_notifications,

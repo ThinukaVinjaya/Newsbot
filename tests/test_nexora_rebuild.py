@@ -2298,3 +2298,132 @@ def test_cybersecurity_risk_assessment_and_non_cve_attack_classification():
         "sources": [],
     }
     assert classify_cyberattack_incident(unverified_claim)["incident_status"] == "UNVERIFIED"
+
+
+def test_rss_collector_bounds_large_archive_feeds_newest_first():
+    from collectors.rss_collector import collect_feed
+
+    entries_xml = "".join(
+        f"""
+        <item>
+            <title>Article {i}</title>
+            <link>https://example.com/post-{i}</link>
+            <pubDate>Mon, {1 + (i % 27):02d} Dec 2026 10:00:00 GMT</pubDate>
+            <description>Summary {i}</description>
+        </item>
+        """
+        for i in range(150)
+    )
+    rss_xml = f"<rss version='2.0'><channel><title>Big Feed</title>{entries_xml}</channel></rss>".encode("utf-8")
+
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        content = rss_xml
+
+        def raise_for_status(self):
+            return None
+
+    class FakeSession:
+        def get(self, *_args, **_kwargs):
+            return FakeResp()
+
+    results = collect_feed(
+        {
+            "source_id": "big_feed",
+            "name": "Big Feed",
+            "source_url": "https://example.com/rss.xml",
+            "max_entries": 20,
+        },
+        session=FakeSession(),
+    )
+    assert len(results) == 20
+    dates = [item["published_at"] for item in results]
+    assert dates == sorted(dates, reverse=True)
+
+
+def test_arxiv_maps_science_categories_to_science_and_research():
+    from collectors.arxiv_collector import parse_arxiv
+
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>http://arxiv.org/abs/2612.00001</id>
+        <published>2026-12-27T10:00:00Z</published>
+        <updated>2026-12-27T10:00:00Z</updated>
+        <title>Novel Protein Folding Mechanism</title>
+        <summary>Experimental molecular biology study.</summary>
+        <category term="q-bio.BM" />
+        <link rel="alternate" href="https://arxiv.org/abs/2612.00001" />
+      </entry>
+    </feed>
+    """
+    papers = parse_arxiv(xml)
+    assert len(papers) == 1
+    assert papers[0]["category"] == "Science & Research"
+    assert papers[0]["peer_reviewed"] is False
+
+
+def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
+    from main import _select_diverse_candidates
+
+    articles = [
+        {
+            "title": f"AI model release {i}",
+            "category": "AI",
+            "publisher": "AI Publisher",
+            "published_at": "2026-12-27T10:00:00Z",
+        }
+        for i in range(4)
+    ] + [
+        {
+            "title": f"Scientific study {i}",
+            "category": "Science & Research",
+            "publisher": "Science Publisher",
+            "published_at": "2026-12-27T10:00:00Z",
+        }
+        for i in range(4)
+    ]
+
+    selected = _select_diverse_candidates(articles, 4)
+    selected_categories = [item["category"] for item in selected]
+
+    assert selected_categories.count("AI") == 2
+    assert selected_categories.count("Science & Research") == 2
+
+
+def test_rss_source_limit_can_be_bounded_by_environment(monkeypatch):
+    from collectors.rss_collector import collect_feed
+
+    monkeypatch.setenv("RSS_SOURCE_MAX_ENTRIES", "2")
+    rss_xml = """
+    <rss version="2.0"><channel><title>Test</title>
+      <item><title>Newest</title><link>https://example.com/newest</link><pubDate>Mon, 27 Dec 2026 11:00:00 GMT</pubDate></item>
+      <item><title>Middle</title><link>https://example.com/middle</link><pubDate>Mon, 27 Dec 2026 10:00:00 GMT</pubDate></item>
+      <item><title>Oldest</title><link>https://example.com/oldest</link><pubDate>Mon, 27 Dec 2026 09:00:00 GMT</pubDate></item>
+    </channel></rss>
+    """.encode("utf-8")
+
+    class FakeResponse:
+        status_code = 200
+        headers = {}
+        content = rss_xml
+
+        def raise_for_status(self):
+            return None
+
+    class FakeSession:
+        def get(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    results = collect_feed(
+        {
+            "source_id": "limited",
+            "name": "Limited",
+            "source_url": "https://example.com/rss.xml",
+        },
+        session=FakeSession(),
+    )
+
+    assert len(results) == 2
+    assert [item["title"] for item in results] == ["Newest", "Middle"]
