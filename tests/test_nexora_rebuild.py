@@ -2412,6 +2412,110 @@ def test_space_com_and_the_register_fresh_articles_qualify_and_security_terminal
     assert status == "PARTIAL_SUCCESS"
 
 
+def test_general_news_fallback_selects_bounded_recent_articles_and_enforces_cooldown():
+    now = utc_now()
+    fallback_ai = {
+        "article_id": "fb-ai-1",
+        "title": "Major AI Benchmark Release",
+        "description": "Large language model evaluation published 72 hours ago.",
+        "url": "https://example.com/fb-ai-1",
+        "original_url": "https://example.com/fb-ai-1",
+        "category": "AI",
+        "source_tier": 1,
+        "published_at": now - timedelta(hours=72),
+        "english_summary": "A major AI benchmark was published.",
+        "sinhala_summary": "වැදගත් AI ඇගයීමක් ප්‍රකාශයට පත් කර ඇත.",
+        "why_it_matters_en": "Establishes new model baselines.",
+        "why_it_matters_si": "නව මිනුම් දඬු ස්ථාපිත කරයි.",
+    }
+    fallback_tech = {
+        "article_id": "fb-tech-1",
+        "title": "Open Source Database Engine 4.0 Released",
+        "description": "Software engineering release with distributed storage improvements.",
+        "url": "https://example.com/fb-tech-1",
+        "original_url": "https://example.com/fb-tech-1",
+        "category": "Technology",
+        "source_tier": 1,
+        "published_at": now - timedelta(hours=96),
+    }
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+    settings = SimpleNamespace(
+        max_article_age_hours=48,
+        general_news_fallback_enabled=True,
+        general_news_fallback_max_age_hours=168,
+        general_news_fallback_max_articles_per_run=2,
+        general_news_fallback_max_articles_per_category=1,
+        general_news_fallback_cooldown_hours=24,
+    )
+    db = FakeDB()
+    chosen = main.select_general_news_fallback(
+        [fallback_ai, fallback_tech],
+        db=db,
+        settings=settings,
+        already_selected=[],
+        now=now,
+    )
+    assert len(chosen) == 2
+    assert all(item["news_type"] == "RECENT_IMPORTANT_FALLBACK" for item in chosen)
+
+    # Cooldown prevents immediate repeat fallback in the same categories
+    chosen_again = main.select_general_news_fallback(
+        [fallback_ai, fallback_tech],
+        db=db,
+        settings=settings,
+        already_selected=[],
+        now=now + timedelta(minutes=15),
+    )
+    assert chosen_again == []
+
+    # Telegram formatting clearly labels fallback news without breaking news wording
+    rendered = format_breaking_news(chosen[0])[0]
+    assert "IMPORTANT RECENT DEVELOPMENT" in rendered
+    assert "RECENT IMPORTANT FALLBACK" in rendered
+    assert "Originally Published:" in rendered
+
+
+def test_collect_cyberattack_news_feeds_discovers_non_cve_ransomware_incident():
+    from services.security_monitor_service import collect_cyberattack_news_feeds
+
+    now_rfc = utc_now().strftime("%a, %d %b %Y %H:%M:%S GMT")
+    rss_bytes = f"""<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Security Feed</title>
+      <item>
+        <title>Major Ransomware Attack Disrupts Regional Healthcare Network</title>
+        <link>https://www.bleepingcomputer.com/news/security/healthcare-ransomware/</link>
+        <pubDate>{now_rfc}</pubDate>
+        <description>A confirmed ransomware attack encrypted hospital systems.</description>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    class FakeResponse:
+        status_code = 200
+        content = rss_bytes
+
+        def raise_for_status(self):
+            return None
+
+    class FakeSession:
+        def get(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    items = collect_cyberattack_news_feeds(session=FakeSession(), max_age_hours=48)
+    assert len(items) >= 1
+    assert items[0]["attack_type"] == "ransomware"
+    assert items[0]["requires_cve"] is False
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 

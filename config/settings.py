@@ -63,6 +63,11 @@ class Settings:
     news_queue_max_size: int = 200
     news_queue_max_retries: int = 5
     news_queue_lease_seconds: int = 900
+    general_news_fallback_enabled: bool = True
+    general_news_fallback_max_age_hours: int = 168
+    general_news_fallback_max_articles_per_run: int = 2
+    general_news_fallback_max_articles_per_category: int = 1
+    general_news_fallback_cooldown_hours: int = 24
     database_reset_enabled: bool = False
 
     @classmethod
@@ -181,6 +186,22 @@ class Settings:
             )
             news_queue_lease_seconds = int(
                 os.getenv("NEWS_QUEUE_LEASE_SECONDS", "900")
+            )
+            general_news_fallback_enabled = _env_bool(
+                "GENERAL_NEWS_FALLBACK_ENABLED",
+                True,
+            )
+            general_news_fallback_max_age_hours = int(
+                os.getenv("GENERAL_NEWS_FALLBACK_MAX_AGE_HOURS", "168")
+            )
+            general_news_fallback_max_articles_per_run = int(
+                os.getenv("GENERAL_NEWS_FALLBACK_MAX_ARTICLES_PER_RUN", "2")
+            )
+            general_news_fallback_max_articles_per_category = int(
+                os.getenv("GENERAL_NEWS_FALLBACK_MAX_ARTICLES_PER_CATEGORY", "1")
+            )
+            general_news_fallback_cooldown_hours = int(
+                os.getenv("GENERAL_NEWS_FALLBACK_COOLDOWN_HOURS", "24")
             )
             database_reset_enabled = _env_bool(
                 "DATABASE_RESET_ENABLED",
@@ -302,6 +323,11 @@ class Settings:
             news_queue_max_size=news_queue_max_size,
             news_queue_max_retries=news_queue_max_retries,
             news_queue_lease_seconds=news_queue_lease_seconds,
+            general_news_fallback_enabled=general_news_fallback_enabled,
+            general_news_fallback_max_age_hours=general_news_fallback_max_age_hours,
+            general_news_fallback_max_articles_per_run=general_news_fallback_max_articles_per_run,
+            general_news_fallback_max_articles_per_category=general_news_fallback_max_articles_per_category,
+            general_news_fallback_cooldown_hours=general_news_fallback_cooldown_hours,
             database_reset_enabled=database_reset_enabled,
         )
 

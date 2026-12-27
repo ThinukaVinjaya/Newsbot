@@ -726,6 +726,101 @@ def _extract_if_needed(article: dict) -> dict:
     return article
 
 
+def select_general_news_fallback(
+    candidates: list[dict],
+    *,
+    db: MongoDBService,
+    settings: Settings,
+    already_selected: list[dict],
+    now: datetime | None = None,
+) -> list[dict]:
+    """Select bounded important recent articles (48h..168h) only for categories with zero fresh news."""
+    if not getattr(settings, "general_news_fallback_enabled", True):
+        return []
+    current_utc = normalize_datetime(now) or utc_now()
+    primary_hours = int(getattr(settings, "max_article_age_hours", 48))
+    fallback_max_hours = int(getattr(settings, "general_news_fallback_max_age_hours", 168))
+    max_per_run = int(getattr(settings, "general_news_fallback_max_articles_per_run", 2))
+    max_per_cat = int(getattr(settings, "general_news_fallback_max_articles_per_category", 1))
+    cooldown_hours = int(getattr(settings, "general_news_fallback_cooldown_hours", 24))
+    if fallback_max_hours <= primary_hours or max_per_run < 1 or max_per_cat < 1:
+        return []
+
+    fresh_categories = {
+        normalize_category(item.get("category"))
+        for item in already_selected
+        if normalize_category(item.get("category")) in CANONICAL_GENERAL_CATEGORIES
+    }
+    empty_categories = [
+        cat for cat in CANONICAL_GENERAL_CATEGORIES if cat not in fresh_categories
+    ]
+    if not empty_categories:
+        return []
+
+    cooldown_state = db.get_state("general_news_fallback_last_by_category", {})
+    if not isinstance(cooldown_state, dict):
+        cooldown_state = {}
+    selected_urls = set()
+    for item in already_selected:
+        try:
+            selected_urls.add(normalize_url(str(item.get("url") or "")))
+        except ValueError:
+            pass
+
+    eligible_by_category: dict[str, list[dict]] = {}
+    for article in candidates:
+        category = infer_primary_category(
+            article.get("title"),
+            article.get("description"),
+            article.get("content"),
+            article.get("category"),
+        )
+        if category not in empty_categories:
+            continue
+        last_sent = normalize_datetime(cooldown_state.get(category))
+        if last_sent is not None and (current_utc - last_sent).total_seconds() < cooldown_hours * 3600:
+            continue
+        try:
+            norm_url = normalize_url(str(article.get("original_url") or article.get("url") or ""))
+        except ValueError:
+            continue
+        if norm_url in selected_urls:
+            continue
+        ref, _ref_type = freshness_reference(article)
+        if ref is None:
+            continue
+        age_hours = (current_utc - ref).total_seconds() / 3600.0
+        if not (primary_hours < age_hours <= fallback_max_hours):
+            continue
+        fallback_item = dict(article)
+        fallback_item["category"] = category
+        fallback_item["news_type"] = "RECENT_IMPORTANT_FALLBACK"
+        fallback_item["notification_decision"] = "SEND_NOW"
+        fallback_item["notification_decision_reason"] = "recent_important_fallback"
+        eligible_by_category.setdefault(category, []).append(fallback_item)
+
+    chosen: list[dict] = []
+    updated_cooldown = dict(cooldown_state)
+    for category in empty_categories:
+        pool = sorted(
+            eligible_by_category.get(category, []),
+            key=lambda item: (
+                int(item.get("source_tier", 4)),
+                -(freshness_reference(item)[0].timestamp() if freshness_reference(item)[0] else 0),
+            ),
+        )
+        for item in pool[:max_per_cat]:
+            chosen.append(item)
+            updated_cooldown[category] = current_utc.isoformat()
+            if len(chosen) >= max_per_run:
+                break
+        if len(chosen) >= max_per_run:
+            break
+    if chosen:
+        db.set_state("general_news_fallback_last_by_category", updated_cooldown)
+    return chosen
+
+
 def _screen_general_candidates(
     articles: list[dict],
     *,
@@ -1235,6 +1330,15 @@ def collect_news(
         qualified,
         settings.max_articles_per_run,
     )
+    fallback_selected = select_general_news_fallback(
+        unseen,
+        db=db,
+        settings=settings,
+        already_selected=selected,
+    )
+    if fallback_selected:
+        selected = [*selected, *fallback_selected]
+    db.set_state("last_collection_fallback_count", len(fallback_selected))
     LOG.info(
         "[GENERAL_STAGE] execution_id=%s stage=CATEGORY_SELECTION_COMPLETED "
         "duration_seconds=%.2f input_count=%d output_count=%d rejected_count=%d",
@@ -1253,11 +1357,19 @@ def collect_news(
             continue
         selected_by_url[selected_url] = article
     persistence_started = time.perf_counter()
+    enqueue_max_age = (
+        max(
+            settings.max_article_age_hours,
+            int(getattr(settings, "general_news_fallback_max_age_hours", 168)),
+        )
+        if fallback_selected
+        else settings.max_article_age_hours
+    )
     try:
         queue_result = db.enqueue_articles(
             list(selected_by_url.values()),
             queue_max_size=getattr(settings, "news_queue_max_size", None),
-            max_article_age_hours=settings.max_article_age_hours,
+            max_article_age_hours=enqueue_max_age,
         )
     except TypeError:
         queue_result = db.enqueue_articles(list(selected_by_url.values()))

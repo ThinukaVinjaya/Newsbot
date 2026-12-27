@@ -88,12 +88,25 @@ def format_breaking_news(article: dict) -> list[str]:
     details = _list(article.get("key_details"))
     limitations = str(article.get("limitations_en") or "").strip()
 
+    is_fallback = article.get("news_type") == "RECENT_IMPORTANT_FALLBACK"
+    banner = (
+        "📌 <b>NEXORA AI | IMPORTANT RECENT DEVELOPMENT</b>"
+        if is_fallback
+        else "🌐 <b>NEXORA AI — GENERAL NEWS</b>"
+    )
+    news_type_line = (
+        "\n🏷️ <b>News Type:</b> RECENT IMPORTANT FALLBACK"
+        if is_fallback
+        else ""
+    )
+    published_label = "Originally Published" if is_fallback else "Published"
+
     sections = [
         (
-            "🌐 <b>NEXORA AI — GENERAL NEWS</b>\n\n"
-            f"📂 <b>Category:</b> {emoji} {category_label}\n\n"
+            f"{banner}\n\n"
+            f"📂 <b>Category:</b> {emoji} {category_label}{news_type_line}\n\n"
             f"{recency_prefix}📰 <b>{title}</b>\n"
-            f"<i>Published: {published}</i>"
+            f"<i>{published_label}: {published}</i>"
         ),
         f"<b>English Summary</b>\n{summary}",
         f"<b>සිංහල සාරාංශය</b>\n{sinhala}",

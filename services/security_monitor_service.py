@@ -177,6 +177,83 @@ def severity_label_for(severity: object) -> str:
     return SEVERITY_LABEL_MAP.get(str(severity or "").upper(), "MEDIUM")
 
 
+SECURITY_NEWS_SOURCES = (
+    {
+        "source_id": "cisa_advisories",
+        "name": "CISA Cybersecurity Advisories",
+        "feed_url": "https://www.cisa.gov/cybersecurity-advisories/all.xml",
+        "source_type": "rss",
+    },
+    {
+        "source_id": "bleepingcomputer",
+        "name": "BleepingComputer",
+        "feed_url": "https://www.bleepingcomputer.com/feed/",
+        "source_type": "rss",
+    },
+    {
+        "source_id": "the_record",
+        "name": "The Record",
+        "feed_url": "https://therecord.media/feed",
+        "source_type": "rss",
+    },
+    {
+        "source_id": "securityweek",
+        "name": "SecurityWeek",
+        "feed_url": "https://feeds.feedburner.com/securityweek",
+        "source_type": "rss",
+    },
+)
+
+
+def collect_cyberattack_news_feeds(
+    session=None,
+    *,
+    max_age_hours: int = 48,
+) -> list[dict]:
+    """Discover real-world cyberattack news (ransomware, breaches, APT, supply-chain) without requiring a CVE."""
+    client = session or requests.Session()
+    cutoff = utc_now() - timedelta(hours=max_age_hours)
+    discovered: list[dict] = []
+    for source in SECURITY_NEWS_SOURCES:
+        try:
+            response = client.get(source["feed_url"], timeout=(4, 12))
+            response.raise_for_status()
+            parsed = feedparser.parse(response.content)
+        except Exception as exc:
+            LOG.warning(
+                "Cyberattack news feed failed source=%s error=%s",
+                source["source_id"],
+                type(exc).__name__,
+            )
+            continue
+        for entry in parsed.entries[:30]:
+            title = str(entry.get("title") or "").strip()
+            link = str(entry.get("link") or "").strip()
+            summary = BeautifulSoup(str(entry.get("summary") or ""), "html.parser").get_text(" ", strip=True)
+            published = parse_date(entry.get("published") or entry.get("updated"))
+            if not title or not link:
+                continue
+            if published is not None and published < cutoff:
+                continue
+            classification = classify_cyberattack_incident(
+                {"threat": title, "what_happened": summary, "sources": [{"url": link}]}
+            )
+            if classification["attack_type"] == "security_incident":
+                continue
+            discovered.append({
+                "source_id": source["source_id"],
+                "source_name": source["name"],
+                "threat": title,
+                "what_happened": summary or title,
+                "attack_type": classification["attack_type"],
+                "incident_status": classification["incident_status"],
+                "requires_cve": False,
+                "published_at": published,
+                "sources": [{"source_id": source["source_id"], "name": source["name"], "url": link}],
+            })
+    return discovered
+
+
 def score_security_alert(alert: dict) -> dict:
     """Deterministic S0-S3 qualification; CVSS is only one impact hint."""
     text = " ".join(
