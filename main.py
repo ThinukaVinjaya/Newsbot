@@ -2725,12 +2725,20 @@ def run_general_news_pipeline(
             return article, False, f"extraction:{extraction_error}"
 
         category = _metric_category(article.get("category"))
+        effective_max_age = (
+            max(
+                settings.max_article_age_hours,
+                int(getattr(settings, "general_news_fallback_max_age_hours", 168)),
+            )
+            if article.get("news_type") == "RECENT_IMPORTANT_FALLBACK"
+            else settings.max_article_age_hours
+        )
         try:
             processed = process_article(
                 article,
                 db,
                 gemini,
-                settings.max_article_age_hours,
+                effective_max_age,
                 execution_id=execution_id,
             )
         except Exception as exc:
@@ -2837,6 +2845,18 @@ def run_general_news_pipeline(
                     )
                     continue
                 successful += int(processed)
+                if not processed:
+                    LOG.info(
+                        "[ARTICLE_SKIP] execution_id=%s article_id=%s category=%s reason=%s",
+                        execution_id or "unknown",
+                        article_id_value,
+                        category,
+                        str(
+                            processed_article.get("notification_decision_reason")
+                            or processed_article.get("freshness_status")
+                            or "unspecified"
+                        ),
+                    )
                 articles_persisted += int(
                     bool(processed_article.get("article_persisted"))
                 )

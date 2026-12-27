@@ -2566,6 +2566,103 @@ def test_claim_queued_articles_preserves_fallback_items_up_to_168_hours():
     assert stale_nor["$or"][1]["$and"][0] == {"news_type": "RECENT_IMPORTANT_FALLBACK"}
 
 
+def test_run_general_news_pipeline_processes_fallback_article_without_marking_stale(monkeypatch):
+    now = utc_now()
+    fallback_article = {
+        "article_id": "fb-proc-1",
+        "title": "Major Robotics Breakthrough",
+        "url": "https://example.com/fb-proc-1",
+        "normalized_url": "https://example.com/fb-proc-1",
+        "category": "Automation & Robotics",
+        "news_type": "RECENT_IMPORTANT_FALLBACK",
+        "published_at": now - timedelta(hours=72),
+        "description": "Engineers demonstrated a new autonomous robotic assembly system in production.",
+        "content": "Engineers demonstrated a new autonomous robotic assembly system in production with verified benchmarks.",
+        "processing_attempts": 1,
+    }
+    saved = {}
+    persisted_notifications = []
+
+    class FakeDB:
+        def __init__(self):
+            self.state = {}
+
+        def get_state(self, key, default=None):
+            return self.state.get(key, default)
+
+        def set_state(self, key, value):
+            self.state[key] = value
+
+        def is_gemini_circuit_open(self):
+            return False
+
+        def claim_queued_articles(self, *_args, **_kwargs):
+            return [dict(fallback_article)]
+
+        def finish_queued_article(self, *_args, **_kwargs):
+            return "PROCESSED"
+
+        def find_existing_article(self, _art):
+            return None
+
+        def find_similar_articles(self, _art):
+            return []
+
+        def save_article(self, art):
+            doc = dict(art)
+            saved[art["article_id"]] = doc
+            return doc, True
+
+        def persist_immediate_notification(self, art):
+            nid = f"immediate:{art['article_id']}"
+            persisted_notifications.append(nid)
+            return {"notification_id": nid, "category": art["category"]}, True
+
+        def get_pending_notification_count(self):
+            return len(persisted_notifications)
+
+        def record_source_health(self, _rec):
+            return None
+
+    class FakeGemini:
+        def get_metrics(self):
+            return {"operations": 1, "successes": 1, "failures": 0}
+
+        def analyze_general_news(self, _art, verification_status):
+            payload = _valid_general_gemini_payload(
+                title="Major Robotics Breakthrough",
+                category="Automation & Robotics",
+                delivery_decision="SEND_NOW",
+            )
+            payload["verification_status"] = verification_status
+            return payload
+
+    monkeypatch.setattr(main, "collect_news", lambda *_a, **_kw: ([], []))
+    monkeypatch.setattr(main, "extract_article", lambda url, **_kw: {"content": fallback_article["content"], "content_status": "full"})
+    monkeypatch.setattr(main, "verification_status", lambda _art: "SINGLE_SOURCE")
+    monkeypatch.setattr(main, "GeminiService", lambda *_a, **_kw: FakeGemini())
+
+    settings = SimpleNamespace(
+        gemini_api_key="k",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_max_attempts=3,
+        gemini_retry_base_delay_seconds=1.0,
+        gemini_retry_max_delay_seconds=8.0,
+        gemini_max_concurrency=2,
+        gemini_request_timeout_ms=20000,
+        max_articles_per_run=12,
+        max_article_age_hours=48,
+        general_news_fallback_max_age_hours=168,
+        news_queue_lease_seconds=900,
+        news_queue_max_retries=5,
+    )
+    res = main.run_general_news_pipeline({}, settings, FakeDB(), None, "exec-fb-proc")
+    assert res["articles_processing_succeeded"] == 1
+    assert res["classification_counts"]["SEND_NOW"] == 1
+    assert persisted_notifications == ["immediate:fb-proc-1"]
+    assert saved["fb-proc-1"]["news_type"] == "RECENT_IMPORTANT_FALLBACK"
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 
