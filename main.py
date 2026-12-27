@@ -3541,7 +3541,9 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                     security_error=security_error,
                     security_status=str(security_result.get("status") or "failed"),
                     delivered=int(security_metrics.get("security_alerts_delivered", 0)),
-                    failed_alerts=int(security_metrics.get("security_alerts_failed", 0)),
+                    failed_alerts=int(
+                        security_metrics.get("security_alert_delivery_failures", 0)
+                    ),
                     source_failed=int(security_metrics.get("security_sources_failed", 0)),
                 )
             ),

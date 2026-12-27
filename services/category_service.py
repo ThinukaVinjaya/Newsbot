@@ -87,12 +87,22 @@ def category_aliases(value: object) -> list[str]:
 
 ASTRO_PATTERN = re.compile(
     r"\b(space\s*(agency|mission|launch|station|shuttle|flight|telescope|probe)|"
+    r"astronauts?|cosmonauts?|orbiter|lander|rover|"
     r"moon|mars|lunar|orbit(?:al)?|spacecraft|rocket|satellite|astronomy|"
     r"astronomical|astrophysics|exoplanet|planet|telescope|galaxy|black hole|"
     r"planetary science|planetary defense|solar storm|solar flare|space weather|"
-    r"jwst|james webb|starship|artemis|falcon\s*9|blue origin|mars rover|"
-    r"asteroid|comet|nebula|supernova|cosmos|cosmic|space exploration|"
+    r"jwst|james webb|hubble|starship|starlink|artemis|falcon\s*9|blue origin|mars rover|"
+    r"asteroid|comet|nebula|supernova|cosmos|cosmic|space exploration|eclipse|meteor|"
     r"solstice|northern lights|aurora(?:e)?|geomagnetic storm|gravitational wave)\b",
+    re.I,
+)
+ASTRO_ORGANIZATION_PATTERN = re.compile(
+    r"\b(nasa|esa|isro|spacex)\b",
+    re.I,
+)
+ASTRO_SUBJECT_CONTEXT_PATTERN = re.compile(
+    r"\b(space|rocket|launch|orbit|satellite|moon|lunar|mars|planet|telescope|"
+    r"astronaut|spacecraft|capsule|mission|starship|falcon|artemis|galaxy|cosmos)\b",
     re.I,
 )
 ROBOTICS_PATTERN = re.compile(
@@ -148,12 +158,12 @@ FESTO_AUTOMATION_CONTEXT_PATTERN = re.compile(
 TECHNOLOGY_PATTERN = re.compile(
     r"\b(software|software package|package release|packages?|operating system|"
     r"hardware|semiconductor|processor|microchip|chipmaker|chips?|gpu|cpu|tpu|"
-    r"tsmc|2nm|3nm|risc-v|webassembly|linux|kernel|"
-    r"quantum computing|cloud computing|cloud platform|cloud service|"
+    r"tsmc|2nm|3nm|risc-v|webassembly|linux|kernel|windows|macos|android|ios|"
+    r"quantum computing|cloud computing|cloud platform|cloud service|aws|azure|cloudflare|"
     r"platform (?:release|update|service|launch)|new platform|service (?:release|update|launch)|"
-    r"internet infrastructure|developer tools?|developer platform|"
-    r"software engineering|software development|enterprise technology|"
-    r"enterprise software|business software|programming language|"
+    r"internet infrastructure|developer tools?|developer platform|api|firmware|server|"
+    r"software engineering|software development|enterprise technology|outage|"
+    r"enterprise software|business software|programming language|browser|firefox|chrome|"
     r"open[- ]source|database system|software framework|application framework|"
     r"web browser|smartphone|laptop|silicon|data center|it infrastructure|"
     r"technology product|tech company|telecom|5g|6g|cybersecurity)\b",
@@ -198,9 +208,16 @@ def category_subject_match(category: str, text: object) -> bool:
                 and FESTO_AUTOMATION_CONTEXT_PATTERN.search(subject)
             )
         )
+    if category == "Astronomy & Space":
+        return bool(
+            ASTRO_PATTERN.search(subject)
+            or (
+                ASTRO_ORGANIZATION_PATTERN.search(subject)
+                and ASTRO_SUBJECT_CONTEXT_PATTERN.search(subject)
+            )
+        )
     pattern = {
         "Technology": TECHNOLOGY_PATTERN,
-        "Astronomy & Space": ASTRO_PATTERN,
         "Science & Research": SCIENCE_RESEARCH_PATTERN,
     }.get(category)
     return bool(pattern and pattern.search(subject))

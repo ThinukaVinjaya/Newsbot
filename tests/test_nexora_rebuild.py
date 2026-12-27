@@ -2300,8 +2300,10 @@ def test_cybersecurity_risk_assessment_and_non_cve_attack_classification():
     assert classify_cyberattack_incident(unverified_claim)["incident_status"] == "UNVERIFIED"
 
 
-def test_rss_collector_bounds_large_archive_feeds_newest_first():
+def test_rss_collector_bounds_large_archive_feeds_newest_first(monkeypatch):
     from collectors.rss_collector import collect_feed
+
+    monkeypatch.setattr("collectors.rss_collector.validate_public_http_url", lambda _url: None)
 
     entries_xml = "".join(
         f"""
@@ -2364,6 +2366,52 @@ def test_arxiv_maps_science_categories_to_science_and_research():
     assert papers[0]["peer_reviewed"] is False
 
 
+def test_space_com_and_the_register_fresh_articles_qualify_and_security_terminal_state():
+    now = utc_now()
+    candidates = [
+        {
+            "article_id": "space-1",
+            "title": "NASA Artemis rocket launch preparations enter final stage",
+            "description": "Astronauts and mission engineers complete spacecraft checks.",
+            "url": "https://www.space.com/artemis-launch-prep",
+            "original_url": "https://www.space.com/artemis-launch-prep",
+            "publisher": "Space.com",
+            "category": "Astronomy & Space",
+            "published_at": now - timedelta(hours=3),
+        },
+        {
+            "article_id": "reg-1",
+            "title": "Cloudflare outage disrupts European server traffic",
+            "description": "Engineers trace the network outage to a firmware update.",
+            "url": "https://www.theregister.com/2026/12/27/cloudflare_outage/",
+            "original_url": "https://www.theregister.com/2026/12/27/cloudflare_outage/",
+            "publisher": "The Register",
+            "category": "Technology",
+            "published_at": now - timedelta(hours=2),
+        },
+    ]
+    qualified, decision_counts, by_category = main._screen_general_candidates(
+        candidates,
+        digest_max_count=50,
+        max_age_hours=48,
+    )
+    assert len(qualified) == 2
+    assert by_category["Astronomy & Space"] == 1
+    assert by_category["Technology"] == 1
+    assert decision_counts["SKIP"] == 0
+
+    # Historical security_alerts_failed=14 must NOT make current run DELIVERY_FAILURE
+    # when security_alert_delivery_failures=0 and 2 alerts were delivered.
+    status = main._security_pipeline_status(
+        security_error=None,
+        security_status="partial_failure",
+        delivered=2,
+        failed_alerts=0,
+        source_failed=1,
+    )
+    assert status == "PARTIAL_SUCCESS"
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 
@@ -2395,6 +2443,7 @@ def test_category_selection_is_round_robin_across_available_categories(monkeypat
 def test_rss_source_limit_can_be_bounded_by_environment(monkeypatch):
     from collectors.rss_collector import collect_feed
 
+    monkeypatch.setattr("collectors.rss_collector.validate_public_http_url", lambda _url: None)
     monkeypatch.setenv("RSS_SOURCE_MAX_ENTRIES", "2")
     rss_xml = """
     <rss version="2.0"><channel><title>Test</title>
