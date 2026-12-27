@@ -2650,6 +2650,9 @@ def run_general_news_pipeline(
             max_attempts=settings.news_queue_max_retries,
             category_start=category_start,
             max_article_age_hours=settings.max_article_age_hours,
+            fallback_max_age_hours=int(
+                getattr(settings, "general_news_fallback_max_age_hours", 168)
+            ),
         )
     )
     if queue_items:

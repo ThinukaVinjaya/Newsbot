@@ -932,6 +932,7 @@ class MongoDBService:
         max_attempts: int = 5,
         category_start: int = 0,
         max_article_age_hours: int = 48,
+        fallback_max_age_hours: int = 168,
     ) -> list[dict]:
         if limit < 1:
             return []
@@ -939,11 +940,22 @@ class MongoDBService:
             raise ValueError("Queue lease and retry limit must be positive")
         now = now or utc_now()
         stale_cutoff = now - timedelta(hours=max_article_age_hours)
+        fallback_cutoff = now - timedelta(hours=max(max_article_age_hours, fallback_max_age_hours))
         future_cutoff = now + timedelta(hours=6)
         trusted_freshness = self._trusted_queue_freshness_query(
             stale_cutoff,
             future_cutoff,
         )
+        fallback_freshness = {
+            "$and": [
+                {"news_type": "RECENT_IMPORTANT_FALLBACK"},
+                self._trusted_queue_freshness_query(
+                    fallback_cutoff,
+                    future_cutoff,
+                ),
+            ]
+        }
+        effective_freshness = {"$or": [trusted_freshness, fallback_freshness]}
         pending_retry_states = ["PENDING", "RETRY", "RETRY_PENDING"]
         self.article_queue.update_many(
             {
@@ -953,7 +965,7 @@ class MongoDBService:
                             "$in": pending_retry_states
                         }
                     },
-                    {"$nor": [trusted_freshness]},
+                    {"$nor": [effective_freshness]},
                 ]
             },
             {
@@ -1015,7 +1027,7 @@ class MongoDBService:
         claimed = []
         eligible = {
             "$and": [
-                trusted_freshness,
+                effective_freshness,
                 {
                     "$or": [
                         {

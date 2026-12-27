@@ -2516,6 +2516,56 @@ def test_collect_cyberattack_news_feeds_discovers_non_cve_ransomware_incident():
     assert items[0]["requires_cve"] is False
 
 
+def test_claim_queued_articles_preserves_fallback_items_up_to_168_hours():
+    from services.mongodb_service import MongoDBService
+
+    class FakeCollection:
+        def __init__(self):
+            self.update_many_calls = []
+            self.claim_queries = []
+
+        def update_many(self, query, update):
+            self.update_many_calls.append((query, update))
+
+        def update_one(self, *_args, **_kwargs):
+            return None
+
+        def find_one_and_update(self, query, update, **_kwargs):
+            self.claim_queries.append(query)
+            return {
+                "article_id": "fb-claim-1",
+                "url": "https://example.com/fb-claim-1",
+                "category": "AI",
+                "news_type": "RECENT_IMPORTANT_FALLBACK",
+            }
+
+    class FakeDB:
+        def __getitem__(self, _col):
+            return FakeCollection()
+
+    class FakeClient:
+        def __init__(self):
+            self.admin = SimpleNamespace(command=lambda _cmd: {"ok": 1})
+
+        def __getitem__(self, _name):
+            return FakeDB()
+
+    svc = MongoDBService("", "test", client=FakeClient())
+    svc.article_queue = FakeCollection()
+    now = utc_now()
+    claimed = svc.claim_queued_articles(
+        1,
+        now=now,
+        max_article_age_hours=48,
+        fallback_max_age_hours=168,
+    )
+    assert len(claimed) == 1
+    assert claimed[0]["article_id"] == "fb-claim-1"
+    stale_nor = svc.article_queue.update_many_calls[0][0]["$and"][1]["$nor"][0]
+    assert "$or" in stale_nor
+    assert stale_nor["$or"][1]["$and"][0] == {"news_type": "RECENT_IMPORTANT_FALLBACK"}
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 
