@@ -34,6 +34,7 @@ from reports.weekly_digest_formatter import format_weekly_digest
 from services.category_service import (
     CANONICAL_GENERAL_CATEGORIES,
     CANONICAL_CATEGORIES,
+    category_subject_match,
     infer_primary_category,
     normalize_category,
 )
@@ -123,6 +124,56 @@ def _terminal_state(fatal_failure: bool, partial_failure: bool) -> str:
     if partial_failure:
         return "PARTIAL_FAILURE"
     return "SUCCESS"
+
+
+def _general_pipeline_status(
+    *,
+    general_error: Exception | None,
+    general_status: str,
+    delivered: int,
+    processed: int,
+    processing_failed: int,
+    notification_failed: int,
+    source_failed: int,
+    candidates_claimed: int,
+    newly_selected: int,
+) -> str:
+    if general_error is not None or general_status == "failed":
+        return "FAILED"
+    if notification_failed:
+        return "DELIVERY_FAILURE"
+    if processing_failed:
+        return "PROCESSING_FAILURE" if processed == 0 else "PARTIAL_SUCCESS"
+    if source_failed:
+        return "PARTIAL_SUCCESS" if delivered or processed or newly_selected else "COLLECTION_PARTIAL_FAILURE"
+    if delivered:
+        return "SUCCESS"
+    if processed:
+        return "PARTIAL_SUCCESS"
+    if candidates_claimed or newly_selected:
+        return "PROCESSING_FAILURE"
+    return "NO_FRESH_ARTICLES"
+
+
+def _security_pipeline_status(
+    *,
+    security_error: Exception | None,
+    security_status: str,
+    delivered: int,
+    failed_alerts: int,
+    source_failed: int,
+) -> str:
+    if security_error is not None or security_status in {"failed", "FAILED"}:
+        return "FAILED"
+    if security_status == "disabled":
+        return "DISABLED"
+    if failed_alerts:
+        return "DELIVERY_FAILURE"
+    if source_failed:
+        return "PARTIAL_SUCCESS" if delivered else "COLLECTION_PARTIAL_FAILURE"
+    if delivered:
+        return "SUCCESS"
+    return "NO_ACTIONABLE_ALERTS"
 
 
 def _telegram_delivery_totals(
@@ -737,6 +788,18 @@ def _screen_general_candidates(
             article.get("content"),
             article.get("category"),
         )
+        source_category = normalize_category(article.get("category"))
+        article["category_source_fallback"] = bool(
+            inferred_category
+            and source_category == inferred_category
+            and not category_subject_match(
+                inferred_category,
+                " ".join(
+                    str(article.get(field) or "")
+                    for field in ("title", "description", "content")
+                ),
+            )
+        )
         category = inferred_category or "unknown"
         article["category"] = category
 
@@ -1149,6 +1212,25 @@ def collect_news(
         digest_max_count=settings.news_digest_candidate_max_count,
         max_age_hours=settings.max_article_age_hours,
     )
+    rejection_trace = [
+        {
+            "article_id": str(article.get("article_id") or ""),
+            "title": str(article.get("title") or "")[:200],
+            "url": str(article.get("url") or ""),
+            "category": _metric_category(article.get("category")),
+            "reason": str(
+                article.get("notification_decision_reason") or "unspecified"
+            ),
+            "freshness_status": str(article.get("freshness_status") or ""),
+            "published_at": article.get("published_at"),
+            "source_updated_at": article.get("source_updated_at"),
+            "updated_at": article.get("updated_at"),
+            "collected_at": article.get("collected_at"),
+        }
+        for article in unseen
+        if article.get("notification_decision") == "SKIP"
+    ][:500]
+    db.set_state("last_collection_rejection_trace", rejection_trace)
     selected = _select_diverse_candidates(
         qualified,
         settings.max_articles_per_run,
@@ -1403,6 +1485,8 @@ def collect_news(
             "missing_timestamps": 0,
             "invalid_timestamps": 0,
             "fresh_entries": 0,
+            "known_fresh": 0,
+            "new_fresh": 0,
             "stale_entries": 0,
             "duplicates": 0,
             "selected_candidates": 0,
@@ -1418,6 +1502,8 @@ def collect_news(
                 "missing_timestamps": 0,
                 "invalid_timestamps": 0,
                 "fresh_entries": 0,
+                "known_fresh": 0,
+                "new_fresh": 0,
                 "stale_entries": 0,
                 "duplicates": 0,
                 "selected_candidates": 0,
@@ -1440,6 +1526,10 @@ def collect_news(
             norm_url = ""
         if norm_url and norm_url in known_urls:
             diag["duplicates"] += 1
+            if f_status == "fresh":
+                diag["known_fresh"] += 1
+        elif norm_url and f_status == "fresh":
+            diag["new_fresh"] += 1
     for art in unseen:
         sid = str(art.get("source_id") or art.get("publisher") or "unknown")
         if sid in source_diagnostics:
@@ -3426,12 +3516,16 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 general_error is not None or security_error is not None,
                 partial_failure or bool(general_sources_failed),
             ),
-            "general_pipeline_terminal_state": _terminal_state(
-                general_error is not None,
-                general_result.get("status") == "partial_failure"
-                or bool(notification_persistence_failed)
-                or bool(articles_processing_failed)
-                or bool(general_sources_failed),
+            "general_pipeline_terminal_state": _general_pipeline_status(
+                general_error=general_error,
+                general_status=str(general_result.get("status") or "failed"),
+                delivered=delivered,
+                processed=articles_processing_succeeded,
+                processing_failed=articles_processing_failed,
+                notification_failed=notification_persistence_failed,
+                source_failed=general_sources_failed,
+                candidates_claimed=articles_claimed,
+                newly_selected=general_result.get("newly_selected", len(new_candidates)),
             ),
             "general_delivery_status": general_delivery_status,
             "consecutive_zero_fresh_news_runs": db.get_state(
@@ -3443,11 +3537,12 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                 {},
             ),
             "security_pipeline_terminal_state": (
-                "DISABLED"
-                if security_result.get("status") == "disabled"
-                else _terminal_state(
-                    security_error is not None,
-                    security_result.get("status") == "partial_failure",
+                _security_pipeline_status(
+                    security_error=security_error,
+                    security_status=str(security_result.get("status") or "failed"),
+                    delivered=int(security_metrics.get("security_alerts_delivered", 0)),
+                    failed_alerts=int(security_metrics.get("security_alerts_failed", 0)),
+                    source_failed=int(security_metrics.get("security_sources_failed", 0)),
                 )
             ),
             "security_pipeline_started_at": security_metrics.get(

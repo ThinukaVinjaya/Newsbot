@@ -4,6 +4,7 @@ import hashlib
 import logging
 import random
 import re
+import ssl
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -888,13 +889,15 @@ class SecurityMonitorService:
             if (parts.hostname or "").lower() != initial_host:
                 request_headers.pop("Authorization", None)
             if scheme == "https":
+                ssl_context = ssl.create_default_context()
+                ssl_context.load_verify_locations(certifi.where())
                 pool = urllib3.HTTPSConnectionPool(
                     host=address,
                     port=port,
                     assert_hostname=hostname,
                     server_hostname=hostname,
                     cert_reqs="CERT_REQUIRED",
-                    ca_certs=certifi.where(),
+                    ssl_context=ssl_context,
                 )
             else:
                 pool = urllib3.HTTPConnectionPool(host=address, port=port)

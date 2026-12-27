@@ -139,7 +139,11 @@ def classify_general_news(
             "relevant": False,
             "content_usefulness": "LOW",
         }
-    relevant = True if model_decision in {"SEND_NOW", "DIGEST"} else category_subject_match(category, text)
+    relevant = bool(
+        model_decision in {"SEND_NOW", "DIGEST"}
+        or article.get("category_source_fallback") is True
+        or category_subject_match(category, text)
+    )
     if not relevant:
         return {
             "decision": "SKIP",

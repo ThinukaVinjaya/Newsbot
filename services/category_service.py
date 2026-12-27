@@ -150,6 +150,7 @@ TECHNOLOGY_PATTERN = re.compile(
     r"hardware|semiconductor|processor|microchip|chipmaker|chips?|gpu|cpu|tpu|"
     r"tsmc|2nm|3nm|risc-v|webassembly|linux|kernel|"
     r"quantum computing|cloud computing|cloud platform|cloud service|"
+    r"platform (?:release|update|service|launch)|new platform|service (?:release|update|launch)|"
     r"internet infrastructure|developer tools?|developer platform|"
     r"software engineering|software development|enterprise technology|"
     r"enterprise software|business software|programming language|"
@@ -169,7 +170,10 @@ SCIENCE_RESEARCH_PATTERN = re.compile(
     r"neuroscience|medical research|materials science|nanotechnology|"
     r"superconductor|nuclear fusion|fusion energy|climate science|environmental science|"
     r"archaeolog(?:y|ical)|molecular biology|journal nature|journal science|preprint|"
-    r"experimental study|university researchers?)\b",
+    r"experimental (?:study|research|experiment)|university researchers?|"
+    r"scientists? (?:discover|discovered|find|found|develop|developed)|"
+    r"research (?:paper|study|study group|findings|breakthrough)|"
+    r"study (?:finds|suggests|shows|reports|published)|findings?\s+(?:show|suggest|reveal))\b",
     re.I,
 )
 
@@ -247,8 +251,8 @@ def infer_primary_category(
     ]
     if len(best) == 1:
         return best[0]
-    # Break genuine multi-category ties using the source category if it is among the tied winners,
-    # otherwise fall back to canonical category order so valid articles are not dropped as Uncategorized.
+    # Break genuine multi-category ties using the source category if it is among the tied winners.
+    # Otherwise use canonical category order only after subject evidence was matched.
     normalized_source = normalize_category(source_category)
     if normalized_source in best:
         return normalized_source

@@ -2427,3 +2427,95 @@ def test_rss_source_limit_can_be_bounded_by_environment(monkeypatch):
 
     assert len(results) == 2
     assert [item["title"] for item in results] == ["Newest", "Middle"]
+
+
+def test_source_category_recovers_generic_but_relevant_article():
+    from services.category_service import infer_primary_category
+
+    assert infer_primary_category(
+        "New platform release",
+        "The company published its latest platform update.",
+        "",
+        "Technology",
+    ) == "Technology"
+
+
+def test_source_category_does_not_override_conflicting_subject():
+    from services.category_service import infer_primary_category
+
+    assert infer_primary_category(
+        "Astronomers detect a distant exoplanet",
+        "A telescope observed an exoplanet in a nearby stellar system.",
+        "",
+        "Technology",
+    ) == "Astronomy & Space"
+
+
+def test_freshness_reference_prefers_meaningful_source_update():
+    from utils.date_utils import freshness_reference
+
+    published = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    updated = datetime(2026, 12, 27, tzinfo=timezone.utc)
+    reference, reference_type = freshness_reference({
+        "published_at": published,
+        "source_updated_at": updated,
+    })
+
+    assert reference == updated
+    assert reference_type == "source_update"
+
+
+def test_general_pipeline_status_exposes_actionable_terminal_states():
+    assert main._general_pipeline_status(
+        general_error=None,
+        general_status="success",
+        delivered=0,
+        processed=0,
+        processing_failed=0,
+        notification_failed=0,
+        source_failed=0,
+        candidates_claimed=0,
+        newly_selected=0,
+    ) == "NO_FRESH_ARTICLES"
+
+    assert main._general_pipeline_status(
+        general_error=None,
+        general_status="partial_failure",
+        delivered=0,
+        processed=0,
+        processing_failed=0,
+        notification_failed=0,
+        source_failed=1,
+        candidates_claimed=0,
+        newly_selected=0,
+    ) == "COLLECTION_PARTIAL_FAILURE"
+
+    assert main._general_pipeline_status(
+        general_error=None,
+        general_status="success",
+        delivered=1,
+        processed=1,
+        processing_failed=0,
+        notification_failed=0,
+        source_failed=1,
+        candidates_claimed=1,
+        newly_selected=1,
+    ) == "PARTIAL_SUCCESS"
+
+
+def test_security_pipeline_status_preserves_delivered_success_with_failed_source():
+    assert main._security_pipeline_status(
+        security_error=None,
+        security_status="partial_failure",
+        delivered=2,
+        failed_alerts=0,
+        source_failed=1,
+    ) == "PARTIAL_SUCCESS"
+
+    assert main._security_pipeline_status(
+        security_error=None,
+        security_status="partial_failure",
+        delivered=0,
+        failed_alerts=0,
+        source_failed=1,
+    ) == "COLLECTION_PARTIAL_FAILURE"

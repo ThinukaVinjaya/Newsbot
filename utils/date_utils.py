@@ -157,16 +157,24 @@ def normalize_datetime(value: object) -> datetime | None:
 
 
 def freshness_reference(article: dict) -> tuple[datetime | None, str | None]:
-    """Choose a publication or source-update timestamp, never a discovery time."""
-    candidates = (
-        ("published_at", "publication"),
-        ("source_updated_at", "source_update"),
-        ("updated_at", "source_update"),
+    """Choose the latest reliable source timestamp, never a discovery time."""
+    published = normalize_datetime(article.get("published_at"))
+    updates = (
+        normalize_datetime(article.get("source_updated_at")),
+        normalize_datetime(article.get("updated_at")),
     )
-    for field, reference_type in candidates:
-        parsed = normalize_datetime(article.get(field))
-        if parsed is not None:
-            return parsed, reference_type
+    source_update = max(
+        (value for value in updates if value is not None),
+        default=None,
+    )
+    if source_update is not None and (
+        published is None or source_update > published
+    ):
+        return source_update, "source_update"
+    if published is not None:
+        return published, "publication"
+    if source_update is not None:
+        return source_update, "source_update"
     return None, None
 
 
