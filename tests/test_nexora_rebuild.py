@@ -2739,6 +2739,7 @@ def test_freshness_first_bands_and_configurable_168h_defaults(monkeypatch):
     monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_ID", "123")
     monkeypatch.delenv("MAX_ARTICLE_AGE_HOURS", raising=False)
     monkeypatch.delenv("FRESH_NEWS_PRIORITY_HOURS", raising=False)
     monkeypatch.delenv("NORMAL_NEWS_PRIORITY_HOURS", raising=False)
