@@ -100,11 +100,19 @@ def format_breaking_news(article: dict) -> list[str]:
         else ""
     )
     published_label = "Originally Published" if is_fallback else "Published"
+    research_status_line = ""
+    if canonical_category == "Science & Research" and "peer_reviewed" in article:
+        peer_label = (
+            "Peer-reviewed research"
+            if article.get("peer_reviewed") is True
+            else "Preprint / preliminary report (not yet peer-reviewed)"
+        )
+        research_status_line = f"\n🔬 <b>Research Status:</b> {peer_label}"
 
     sections = [
         (
             f"{banner}\n\n"
-            f"📂 <b>Category:</b> {emoji} {category_label}{news_type_line}\n\n"
+            f"📂 <b>Category:</b> {emoji} {category_label}{news_type_line}{research_status_line}\n\n"
             f"{recency_prefix}📰 <b>{title}</b>\n"
             f"<i>{published_label}: {published}</i>"
         ),

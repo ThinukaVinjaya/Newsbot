@@ -2776,6 +2776,21 @@ def test_freshness_first_bands_and_configurable_168h_defaults(monkeypatch):
     a120 = {"published_at": now - timedelta(hours=120), "source_tier": 1}
     assert main._candidate_order(a2) < main._candidate_order(a36) < main._candidate_order(a60) < main._candidate_order(a120)
 
+    # Science & Research preprint labeling
+    preprint_msg = format_breaking_news({
+        "title": "Experimental Quantum Biology Preprint",
+        "category": "Science & Research",
+        "publisher": "arXiv",
+        "peer_reviewed": False,
+        "published_at": now - timedelta(hours=4),
+        "original_url": "https://arxiv.org/abs/2612.99999",
+        "english_summary": "A preprint reports preliminary quantum biology measurements.",
+        "sinhala_summary": "ප්‍රාථමික විද්‍යාත්මක පර්යේෂණ පෙර-ප්‍රකාශනයක් නිකුත් කර ඇත.",
+        "why_it_matters_en": "Suggests new experimental directions.",
+        "why_it_matters_si": "නව පර්යේෂණ මාර්ග පෙන්වා දෙයි.",
+    })[0]
+    assert "Preprint / preliminary report (not yet peer-reviewed)" in preprint_msg
+
 
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
