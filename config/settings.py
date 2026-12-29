@@ -68,6 +68,11 @@ class Settings:
     general_news_fallback_max_articles_per_run: int = 2
     general_news_fallback_max_articles_per_category: int = 1
     general_news_fallback_cooldown_hours: int = 24
+    fresh_news_priority_hours: int = 24
+    normal_news_priority_hours: int = 48
+    important_news_max_age_hours: int = 168
+    enable_freshness_priority: bool = True
+    enable_important_news_fallback: bool = True
     database_reset_enabled: bool = False
 
     @classmethod
@@ -97,7 +102,20 @@ class Settings:
         try:
             allowed_user_id = int(os.getenv("TELEGRAM_ALLOWED_USER_ID", "0"))
             max_articles = int(os.getenv("MAX_ARTICLES_PER_RUN", "12"))
-            max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "48"))
+            max_article_age_hours = int(os.getenv("MAX_ARTICLE_AGE_HOURS", "168"))
+            fresh_news_priority_hours = int(
+                os.getenv("FRESH_NEWS_PRIORITY_HOURS", "24")
+            )
+            normal_news_priority_hours = int(
+                os.getenv("NORMAL_NEWS_PRIORITY_HOURS", "48")
+            )
+            important_news_max_age_hours = int(
+                os.getenv("IMPORTANT_NEWS_MAX_AGE_HOURS", "168")
+            )
+            enable_freshness_priority = _env_bool(
+                "ENABLE_FRESHNESS_PRIORITY",
+                True,
+            )
             gemini_max_attempts = int(os.getenv("GEMINI_MAX_ATTEMPTS", "3"))
             gemini_retry_base_delay = float(os.getenv("GEMINI_RETRY_BASE_DELAY_SECONDS", "1"))
             gemini_retry_max_delay = float(os.getenv("GEMINI_RETRY_MAX_DELAY_SECONDS", "8"))
@@ -188,11 +206,14 @@ class Settings:
                 os.getenv("NEWS_QUEUE_LEASE_SECONDS", "900")
             )
             general_news_fallback_enabled = _env_bool(
-                "GENERAL_NEWS_FALLBACK_ENABLED",
-                True,
+                "ENABLE_IMPORTANT_NEWS_FALLBACK",
+                _env_bool("GENERAL_NEWS_FALLBACK_ENABLED", True),
             )
             general_news_fallback_max_age_hours = int(
-                os.getenv("GENERAL_NEWS_FALLBACK_MAX_AGE_HOURS", "168")
+                os.getenv(
+                    "GENERAL_NEWS_FALLBACK_MAX_AGE_HOURS",
+                    str(important_news_max_age_hours),
+                )
             )
             general_news_fallback_max_articles_per_run = int(
                 os.getenv("GENERAL_NEWS_FALLBACK_MAX_ARTICLES_PER_RUN", "2")
@@ -328,6 +349,11 @@ class Settings:
             general_news_fallback_max_articles_per_run=general_news_fallback_max_articles_per_run,
             general_news_fallback_max_articles_per_category=general_news_fallback_max_articles_per_category,
             general_news_fallback_cooldown_hours=general_news_fallback_cooldown_hours,
+            fresh_news_priority_hours=fresh_news_priority_hours,
+            normal_news_priority_hours=normal_news_priority_hours,
+            important_news_max_age_hours=important_news_max_age_hours,
+            enable_freshness_priority=enable_freshness_priority,
+            enable_important_news_fallback=general_news_fallback_enabled,
             database_reset_enabled=database_reset_enabled,
         )
 

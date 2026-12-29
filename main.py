@@ -63,6 +63,7 @@ from utils.date_utils import (
     classify_article_recency,
     compute_delay_metrics,
     evaluate_freshness,
+    evaluate_freshness_band,
     freshness_reference,
     freshness_tier,
     normalize_datetime,
@@ -330,6 +331,13 @@ def load_source_config(path: Path = SOURCE_CONFIG) -> dict:
 def _candidate_order(article: dict) -> tuple:
     reference, _reference_type = freshness_reference(article)
     timestamp = reference.timestamp() if reference else 0
+    band, _age = evaluate_freshness_band(article)
+    band_rank = {
+        "0_24h_priority": 0,
+        "24_48h_normal": 1,
+        "48_72h_extended": 2,
+        "72_168h_high_value": 3,
+    }.get(band, 4)
     recency = classify_article_recency(article)
     recency_rank = {
         "NEWLY_PUBLISHED_TODAY": 0,
@@ -339,10 +347,11 @@ def _candidate_order(article: dict) -> tuple:
         "UNKNOWN": 4,
     }.get(recency, 4)
     return (
+        band_rank,
         recency_rank,
         freshness_tier(article),
-        -timestamp,
         int(article.get("source_tier", 4)),
+        -timestamp,
     )
 
 
@@ -808,8 +817,11 @@ def select_general_news_fallback(
             article.get("content"),
             article.get("category"),
         )
+        if category not in CANONICAL_GENERAL_CATEGORIES:
+            reject("unsupported_category", article)
+            continue
         if category not in empty_categories:
-            reject("unsupported_or_non_empty_category", article)
+            reject("category_already_selected", article)
             continue
         last_sent = normalize_datetime(cooldown_state.get(category))
         if last_sent is not None and (current_utc - last_sent).total_seconds() < cooldown_hours * 3600:
@@ -2807,6 +2819,15 @@ def run_general_news_pipeline(
             else settings.max_article_age_hours
         )
         try:
+            band, band_age = evaluate_freshness_band(article)
+            LOG.info(
+                "[ARTICLE_SELECTED] execution_id=%s article_id=%s category=%s age_hours=%s freshness_band=%s",
+                execution_id or "unknown",
+                article.get("article_id"),
+                category,
+                band_age,
+                band,
+            )
             processed = process_article(
                 article,
                 db,

@@ -46,7 +46,7 @@ def test_integration_workflow_is_manual_and_maps_existing_secrets():
 
 def test_news_monitor_limits_gemini_work_per_scheduled_run():
     workflow = (WORKFLOWS / "news-monitor.yml").read_text(encoding="utf-8")
-    assert "MAX_ARTICLES_PER_RUN: ${{ vars.MAX_ARTICLES_PER_RUN || '8' }}" in workflow
+    assert "MAX_ARTICLES_PER_RUN: ${{ vars.MAX_ARTICLES_PER_RUN || '12' }}" in workflow
     assert "GEMINI_MAX_CONCURRENCY:" in workflow
     assert "GEMINI_REQUEST_TIMEOUT_MS:" in workflow
     assert "NEWS_QUEUE_MAX_RETRIES:" in workflow

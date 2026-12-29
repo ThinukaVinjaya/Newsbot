@@ -2730,6 +2730,52 @@ def test_fallback_boundary_ages_60h_167h_accepted_169h_rejected():
     assert fb_metrics["fallback_rejection_reasons"]["outside_fallback_window"] == 1
 
 
+def test_freshness_first_bands_and_configurable_168h_defaults(monkeypatch):
+    from config.settings import Settings
+    from utils.date_utils import evaluate_freshness_band
+
+    monkeypatch.setenv("MONGODB_URI", "mongodb://example")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    monkeypatch.delenv("MAX_ARTICLE_AGE_HOURS", raising=False)
+    monkeypatch.delenv("FRESH_NEWS_PRIORITY_HOURS", raising=False)
+    monkeypatch.delenv("NORMAL_NEWS_PRIORITY_HOURS", raising=False)
+    monkeypatch.delenv("IMPORTANT_NEWS_MAX_AGE_HOURS", raising=False)
+    settings = Settings.from_env()
+    assert settings.max_article_age_hours == 168
+    assert settings.fresh_news_priority_hours == 24
+    assert settings.normal_news_priority_hours == 48
+    assert settings.important_news_max_age_hours == 168
+    assert settings.enable_freshness_priority is True
+    assert settings.enable_important_news_fallback is True
+
+    now = utc_now()
+    expected = [
+        (2, "0_24h_priority"),
+        (12, "0_24h_priority"),
+        (24, "0_24h_priority"),
+        (36, "24_48h_normal"),
+        (48, "24_48h_normal"),
+        (60, "48_72h_extended"),
+        (72, "48_72h_extended"),
+        (120, "72_168h_high_value"),
+        (167, "72_168h_high_value"),
+        (169, "over_168h_stale"),
+    ]
+    for hours, expected_band in expected:
+        band, _age = evaluate_freshness_band({"published_at": now - timedelta(hours=hours)}, now=now)
+        assert band == expected_band
+
+    # Freshness-first ranking orders 2h < 36h < 60h < 120h
+    a2 = {"published_at": now - timedelta(hours=2), "source_tier": 2}
+    a36 = {"published_at": now - timedelta(hours=36), "source_tier": 1}
+    a60 = {"published_at": now - timedelta(hours=60), "source_tier": 1}
+    a120 = {"published_at": now - timedelta(hours=120), "source_tier": 1}
+    assert main._candidate_order(a2) < main._candidate_order(a36) < main._candidate_order(a60) < main._candidate_order(a120)
+
+
 def test_category_selection_is_round_robin_across_available_categories(monkeypatch):
     from main import _select_diverse_candidates
 

@@ -84,7 +84,44 @@ def freshness_tier(
         return 4
     if age_hours <= 48.0:
         return 5
-    return 6
+    if age_hours <= 72.0:
+        return 6
+    if age_hours <= 168.0:
+        return 7
+    return 8
+
+
+def evaluate_freshness_band(
+    article: dict,
+    now: datetime | None = None,
+    *,
+    fresh_hours: int = 24,
+    normal_hours: int = 48,
+    extended_hours: int = 72,
+    max_age_hours: int = 168,
+    future_tolerance_hours: int = 6,
+) -> tuple[str, float | None]:
+    """Classify article age into freshness-first bands without altering published_at."""
+    current_utc = normalize_datetime(now) or utc_now()
+    ref, _ = freshness_reference(article)
+    if ref is None:
+        invalid = bool(article.get("_invalid_freshness_timestamp")) or any(
+            article.get(field) not in (None, "")
+            for field in ("published_at", "source_updated_at", "updated_at")
+        )
+        return ("invalid_date" if invalid else "undated"), None
+    age_hours = round((current_utc - ref).total_seconds() / 3600.0, 2)
+    if age_hours < -float(future_tolerance_hours):
+        return "future_dated", age_hours
+    if age_hours <= fresh_hours:
+        return "0_24h_priority", max(0.0, age_hours)
+    if age_hours <= normal_hours:
+        return "24_48h_normal", age_hours
+    if age_hours <= extended_hours:
+        return "48_72h_extended", age_hours
+    if age_hours <= max_age_hours:
+        return "72_168h_high_value", age_hours
+    return "over_168h_stale", age_hours
 
 
 def compute_delay_metrics(
