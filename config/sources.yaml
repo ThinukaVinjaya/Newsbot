@@ -139,6 +139,66 @@ sources:
     verification_method: operator_config
     language: en
     description: Astronomy and space news coverage. Endpoint verified 2026-12-10.
+  - name: NASA Breaking News
+    category: Astronomy & Space
+    source_url: https://www.nasa.gov/rss/dyn/breaking_news.rss
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Official NASA breaking news and mission updates.
+  - name: NASA JPL News
+    category: Astronomy & Space
+    source_url: https://www.jpl.nasa.gov/feeds/news/
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Official NASA Jet Propulsion Laboratory planetary, telescope, and deep-space mission news.
+  - name: ESA Space Science
+    category: Astronomy & Space
+    source_url: https://www.esa.int/rssfeed/Our_Activities/Space_Science
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Official European Space Agency Space Science feed covering Euclid, Webb, Gaia, and planetary missions.
+  - name: Phys.org Space & Astronomy
+    category: Astronomy & Space
+    source_url: https://phys.org/rss-feed/space-news/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Peer-reviewed astrophysics, cosmology, exoplanet, and space science research news.
+  - name: Sky & Telescope
+    category: Astronomy & Space
+    source_url: https://skyandtelescope.org/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Observational astronomy, celestial events, telescopes, and astrophysics coverage.
+  - name: EarthSky
+    category: Astronomy & Space
+    source_url: https://earthsky.org/feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Astronomy, space weather, meteor showers, and cosmic discovery reporting.
   - name: Open Robotics Discourse
     category: Automation & Robotics
     source_url: https://discourse.openrobotics.org/latest.rss

@@ -89,11 +89,12 @@ def format_breaking_news(article: dict) -> list[str]:
     limitations = str(article.get("limitations_en") or "").strip()
 
     is_fallback = article.get("news_type") == "RECENT_IMPORTANT_FALLBACK"
-    banner = (
-        "📌 <b>NEXORA AI | IMPORTANT RECENT DEVELOPMENT</b>"
-        if is_fallback
-        else "🌐 <b>NEXORA AI — GENERAL NEWS</b>"
-    )
+    if is_fallback:
+        banner = "📌 <b>NEXORA AI | IMPORTANT RECENT DEVELOPMENT</b>"
+    elif canonical_category == "Astronomy & Space":
+        banner = "🌌 <b>NEXORA AI | ASTRONOMY &amp; SPACE</b>"
+    else:
+        banner = "🌐 <b>NEXORA AI — GENERAL NEWS</b>"
     news_type_line = (
         "\n🏷️ <b>News Type:</b> RECENT IMPORTANT FALLBACK"
         if is_fallback
@@ -101,13 +102,26 @@ def format_breaking_news(article: dict) -> list[str]:
     )
     published_label = "Originally Published" if is_fallback else "Published"
     research_status_line = ""
-    if canonical_category == "Science & Research" and "peer_reviewed" in article:
+    if canonical_category == "Astronomy & Space":
+        mission_or_source = (
+            article.get("mission")
+            or article.get("observatory")
+            or article.get("telescope")
+            or article.get("institution")
+            or article.get("publisher")
+        )
+        if mission_or_source:
+            research_status_line += (
+                f"\n🔭 <b>Source / Mission:</b> "
+                f"{escape_telegram_html(str(mission_or_source), 120)}"
+            )
+    if canonical_category in ("Science & Research", "Astronomy & Space") and "peer_reviewed" in article:
         peer_label = (
             "Peer-reviewed research"
             if article.get("peer_reviewed") is True
             else "Preprint / preliminary report (not yet peer-reviewed)"
         )
-        research_status_line = f"\n🔬 <b>Research Status:</b> {peer_label}"
+        research_status_line += f"\n🔬 <b>Research Status:</b> {peer_label}"
 
     sections = [
         (

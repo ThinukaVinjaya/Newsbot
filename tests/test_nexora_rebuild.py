@@ -2948,3 +2948,202 @@ def test_security_pipeline_status_preserves_delivered_success_with_failed_source
         failed_alerts=0,
         source_failed=1,
     ) == "COLLECTION_PARTIAL_FAILURE"
+
+
+def test_astronomy_sources_registered_and_verified():
+    import yaml
+
+    with open("config/sources.yaml", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+
+    astro_sources = {
+        s["name"]: s
+        for s in data["sources"]
+        if s.get("category") == "Astronomy & Space" and s.get("enabled")
+    }
+    expected = {
+        "Space.com",
+        "SpaceNews",
+        "Universe Today",
+        "NASA Breaking News",
+        "NASA JPL News",
+        "ESA Space Science",
+        "Phys.org Space & Astronomy",
+        "Sky & Telescope",
+        "EarthSky",
+    }
+    assert expected.issubset(astro_sources.keys())
+    for name in expected:
+        assert astro_sources[name]["verification_status"] == "VERIFIED"
+    assert "astro-ph" in data["arxiv"]["categories"]
+
+
+def test_astronomy_subdomain_classification_and_boundaries():
+    from services.category_service import infer_primary_category
+
+    assert (
+        infer_primary_category(
+            title="James Webb Space Telescope detects water vapor on exoplanet",
+            description="Astronomers report new spectroscopy from JWST.",
+        )
+        == "Astronomy & Space"
+    )
+    assert (
+        infer_primary_category(
+            title="Euclid observatory maps dark matter and dark energy across distant galaxies",
+            description="ESA cosmology mission releases new deep-field survey.",
+        )
+        == "Astronomy & Space"
+    )
+    assert (
+        infer_primary_category(
+            title="Neutron star merger triggers gravitational waves and gamma-ray burst",
+            description="Astrophysics observatories confirm kilonova signal.",
+        )
+        == "Astronomy & Space"
+    )
+    assert (
+        infer_primary_category(
+            title="JAXA and NASA lunar mission prepares Europa and Mars rover instruments",
+            description="Planetary science teams test lander payload.",
+        )
+        == "Astronomy & Space"
+    )
+    assert (
+        infer_primary_category(
+            title="Starlink satellite terminal CVE-2026-12345 RCE vulnerability exploited",
+            description="Attackers exploit zero-day firmware flaw in ground terminals.",
+        )
+        != "Astronomy & Space"
+    )
+    assert (
+        infer_primary_category(
+            title="NASA releases open-source cloud software tool for enterprise developers",
+            description="New API framework and developer platform.",
+        )
+        == "Technology"
+    )
+
+
+def test_astronomy_telegram_formatter_banner_and_bilingual_fields():
+    from services.telegram_formatters import format_breaking_news
+
+    parts = format_breaking_news(
+        {
+            "title": "Webb Confirms Atmosphere Around Rocky Exoplanet",
+            "category": "Astronomy & Space",
+            "publisher": "NASA JPL News",
+            "mission": "James Webb Space Telescope",
+            "peer_reviewed": True,
+            "published_at": "2026-12-20T10:00:00+00:00",
+            "english_summary": "JWST detected atmospheric carbon gases on a rocky exoplanet.",
+            "sinhala_summary": "ජේම්ස් වෙබ් දුරේක්ෂය පාෂාණමය බාහිර ග්‍රහලෝකයක වායුගෝලයක් හඳුනා ගත්තේය.",
+            "url": "https://www.jpl.nasa.gov/news/webb-exoplanet-atmosphere",
+        }
+    )
+    msg = "\n".join(parts)
+    assert "🌌 <b>NEXORA AI | ASTRONOMY &amp; SPACE</b>" in msg
+    assert "🔭 <b>Source / Mission:</b> James Webb Space Telescope" in msg
+    assert "🔬 <b>Research Status:</b> Peer-reviewed research" in msg
+    assert "JWST detected atmospheric carbon gases" in msg
+    assert "ජේම්ස් වෙබ් දුරේක්ෂය" in msg
+
+
+def test_astronomy_feed_304_and_failure_isolation(monkeypatch):
+    from collectors import rss_collector
+
+    class _Resp304:
+        status_code = 304
+        headers = {}
+        text = ""
+
+        def raise_for_status(self):
+            return None
+
+    class _FakeSession:
+        def get(self, *args, **kwargs):
+            return _Resp304()
+
+    monkeypatch.setattr(rss_collector, "validate_public_http_url", lambda url, **kwargs: url)
+    entries = rss_collector.collect_feed(
+        {
+            "name": "NASA News Releases",
+            "category": "Astronomy & Space",
+            "source_url": "https://www.nasa.gov/news-release/feed/",
+            "source_tier": 1,
+        },
+        session=_FakeSession(),
+    )
+    assert entries == []
+
+    def _mock_collect_feed(source, **kwargs):
+        if source["name"] == "Broken Astro Feed":
+            raise ValueError("timeout")
+        return [
+            {
+                "title": "New Exoplanet Discovered by TESS",
+                "url": "https://example.org/tess-exoplanet",
+                "category": "Astronomy & Space",
+                "source_name": source["name"],
+            }
+        ]
+
+    monkeypatch.setattr(rss_collector, "collect_feed", _mock_collect_feed)
+    broken_health = rss_collector.source_health(
+        {"name": "Broken Astro Feed", "category": "Astronomy & Space", "source_url": "https://bad.example/rss"}
+    )
+    healthy_health = rss_collector.source_health(
+        {"name": "EarthSky", "category": "Astronomy & Space", "source_url": "https://earthsky.org/feed/"}
+    )
+    assert broken_health["ok"] is False
+    assert broken_health["count"] == 0
+    assert "timeout" in str(broken_health["error"])
+    assert healthy_health["ok"] is True
+    assert healthy_health["count"] == 1
+
+
+def test_quantum_research_and_satellite_software_category_boundaries():
+    from services.category_service import infer_primary_category
+
+    assert (
+        infer_primary_category(
+            title="Quantum computing research achieves fault-tolerant qubit entanglement",
+            description="Peer-reviewed physics experiment reduces quantum error rates.",
+        )
+        == "Science & Research"
+    )
+    assert (
+        infer_primary_category(
+            title="Satellite imagery software announcement targets enterprise mapping",
+            description="New commercial satellite data platform adds cloud API analytics.",
+        )
+        == "Technology"
+    )
+
+
+def test_source_health_no_new_articles_and_failed_states(monkeypatch):
+    from services import source_health_service
+
+    def _mock_collect_feed(source):
+        if source["name"] == "Empty Feed":
+            return []
+        if source["name"] == "Broken Feed":
+            raise ValueError("HTTP 503")
+        return [{"title": "Fresh Story", "published_at": None}]
+
+    monkeypatch.setattr(source_health_service, "collect_feed", _mock_collect_feed)
+    articles, health = source_health_service.collect_all(
+        [
+            {"name": "Empty Feed", "category": "Astronomy & Space", "source_url": "https://a.example/rss", "source_type": "rss"},
+            {"name": "Broken Feed", "category": "Technology", "source_url": "https://b.example/rss", "source_type": "rss"},
+            {"name": "Good Feed", "category": "AI", "source_url": "https://c.example/rss", "source_type": "rss"},
+        ]
+    )
+    assert len(articles) == 1
+    by_name = {item["source_name"]: item for item in health}
+    assert by_name["Empty Feed"]["ok"] is True
+    assert by_name["Empty Feed"]["health_state"] == "NO_NEW_ARTICLES"
+    assert by_name["Broken Feed"]["ok"] is False
+    assert by_name["Broken Feed"]["health_state"] == "FAILED"
+    assert by_name["Good Feed"]["ok"] is True
+    assert by_name["Good Feed"]["health_state"] == "HEALTHY"

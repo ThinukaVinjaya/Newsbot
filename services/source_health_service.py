@@ -86,6 +86,7 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
                 for article in found
                 if isinstance((date := article.get("published_at")), datetime)
             ]
+            duration_seconds = round(time.perf_counter() - started, 3)
             record = {
                 **metadata,
                 "record_kind": "news_source",
@@ -96,6 +97,8 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
                     max(publication_dates) if publication_dates else None
                 ),
                 "ok": True,
+                "health_state": "HEALTHY" if found else "NO_NEW_ARTICLES",
+                "fetch_duration_seconds": duration_seconds,
                 "count": len(found),
                 "error": None,
             }
@@ -103,7 +106,7 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
                 "[SOURCE] %s fetched %d articles in %.2fs",
                 metadata["source_name"],
                 len(found),
-                time.perf_counter() - started,
+                duration_seconds,
             )
             return found, record
         except Exception as exc:
@@ -122,6 +125,8 @@ def collect_all(sources: list[dict]) -> tuple[list[dict], list[dict]]:
                     source.get("status_code"),
                 ),
                 "ok": False,
+                "health_state": "FAILED",
+                "fetch_duration_seconds": round(time.perf_counter() - started, 3),
                 "count": 0,
                 "error": type(exc).__name__,
             }

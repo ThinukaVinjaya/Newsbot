@@ -86,23 +86,49 @@ def category_aliases(value: object) -> list[str]:
 
 
 ASTRO_PATTERN = re.compile(
-    r"\b(space\s*(agency|mission|launch|station|shuttle|flight|telescope|probe)|"
+    r"\b(space\s*(agency|mission|launch|station|shuttle|flight|telescope|probe|exploration)|"
+    r"human spaceflight|rocket launch|lunar mission|mars mission|"
     r"astronauts?|cosmonauts?|orbiter|lander|rover|"
-    r"moon|mars|lunar|orbit(?:al)?|spacecraft|rocket|satellite|astronomy|"
-    r"astronomical|astrophysics|exoplanet|planet|telescope|galaxy|black hole|"
-    r"planetary science|planetary defense|solar storm|solar flare|space weather|"
-    r"jwst|james webb|hubble|starship|starlink|artemis|falcon\s*9|blue origin|mars rover|"
-    r"asteroid|comet|nebula|supernova|cosmos|cosmic|space exploration|eclipse|meteor|"
-    r"solstice|northern lights|aurora(?:e)?|geomagnetic storm|gravitational wave)\b",
+    r"moon|mars|lunar|jupiter|saturn|uranus|neptune|europa|titan|enceladus|"
+    r"orbit(?:al)?|spacecraft|rocket|satellite|astronomy|"
+    r"astronomical|astrophysics|exoplanets?|planets?|telescopes?|galax(?:y|ies)|"
+    r"black holes?|neutron stars?|pulsars?|quasars?|dark matter|dark energy|"
+    r"cosmolog(?:y|ical)|early universe|cosmic rays?|interstellar|near-earth objects?|"
+    r"planetary science|planetary defense|astrobiology|extraterrestrial|biosignatures?|habitable zone|"
+    r"solar storm|solar flare|space weather|meteor showers?|celestial events?|"
+    r"jwst|james webb|hubble|nancy grace roman|roman space telescope|chandra|"
+    r"euclid|tess|gaia|vera\s*(?:c\.\s*)?rubin|alma|eso observatory|"
+    r"starship|starlink|artemis|falcon\s*9|blue origin|mars rover|"
+    r"asteroids?|comets?|nebulas?|nebulae|supernovas?|supernovae|cosmos|cosmic|"
+    r"eclipse|meteors?|solstice|northern lights|aurora(?:e)?|geomagnetic storm|"
+    r"gravitational waves?|gamma-ray bursts?|fast radio bursts?)\b",
     re.I,
 )
 ASTRO_ORGANIZATION_PATTERN = re.compile(
-    r"\b(nasa|esa|isro|spacex)\b",
+    r"\b(nasa|esa|isro|spacex|jaxa|cnsa|jpl|eso|roscosmos|rocket lab)\b",
     re.I,
 )
 ASTRO_SUBJECT_CONTEXT_PATTERN = re.compile(
     r"\b(space|rocket|launch|orbit|satellite|moon|lunar|mars|planet|telescope|"
-    r"astronaut|spacecraft|capsule|mission|starship|falcon|artemis|galaxy|cosmos)\b",
+    r"astronaut|spacecraft|capsule|mission|starship|falcon|artemis|galaxy|cosmos|"
+    r"astro|exoplanet|nebula|supernova|black hole|neutron star|dark matter|dark energy|"
+    r"cosmolog|rover|lander|orbiter|probe|observatory|solar|spaceflight|payload|space station)\b",
+    re.I,
+)
+ASTRO_CYBER_EXCLUDE_PATTERN = re.compile(
+    r"\b(cve-\d{4}-\d+|vulnerability|zero-day|0-day|ransomware|malware|"
+    r"cyberattack|cyber\s*attack|data breach|exploit(?:ed|ation)?|rce|phishing|"
+    r"threat actor|botnet|trojan)\b",
+    re.I,
+)
+ASTRO_TECH_EXCLUDE_PATTERN = re.compile(
+    r"\b(satellite (?:imagery|analytics|data|fleet) (?:software|platform|saas|api)|"
+    r"commercial satellite software)\b",
+    re.I,
+)
+ASTRO_DISCOVERY_OVERRIDE_PATTERN = re.compile(
+    r"\b(exoplanets?|galax(?:y|ies)|telescopes?|nebulas?|nebulae|"
+    r"supernovas?|supernovae|black holes?|astronomy|astrophysics|cosmology)\b",
     re.I,
 )
 ROBOTICS_PATTERN = re.compile(
@@ -176,6 +202,8 @@ CONSUMER_APP_PATTERN = re.compile(
 SCIENCE_RESEARCH_PATTERN = re.compile(
     r"\b(peer[- ]reviewed|scientific discovery|scientific study|researchers? discovered|"
     r"laboratory experiment|clinical trial|physics|particle physics|quantum physics|"
+    r"quantum science|quantum computing research|quantum research|quantum mechanics|"
+    r"quantum entanglement|qubit|"
     r"chemistry|biochemistry|biology|biotechnology|genetics|genomics|crispr|"
     r"neuroscience|medical research|materials science|nanotechnology|"
     r"superconductor|nuclear fusion|fusion energy|climate science|environmental science|"
@@ -209,6 +237,13 @@ def category_subject_match(category: str, text: object) -> bool:
             )
         )
     if category == "Astronomy & Space":
+        if ASTRO_CYBER_EXCLUDE_PATTERN.search(subject):
+            return False
+        if (
+            ASTRO_TECH_EXCLUDE_PATTERN.search(subject)
+            and not ASTRO_DISCOVERY_OVERRIDE_PATTERN.search(subject)
+        ):
+            return False
         return bool(
             ASTRO_PATTERN.search(subject)
             or (
