@@ -3451,3 +3451,18 @@ def test_enqueue_security_alerts_batches_find_and_bulk_write():
     assert db.security_alerts.find_one_calls == 0
     assert db.security_alerts.bulk_write_calls == 1
     assert db.security_alerts.update_one_calls == 1
+
+
+def test_science_and_research_all_six_subfields():
+    from services.category_service import infer_primary_category
+
+    samples = [
+        ("New microbiology and immunology study uncovers gut bacteria mechanism", "Cell biology experiment."),
+        ("Marine ecosystems and forest biodiversity survey tracks endangered species", "Ecology research."),
+        ("Experimental physics team advances fusion energy and materials science", "Superconductor research."),
+        ("Biomedical research accelerates vaccine research and drug discovery", "Clinical trial findings."),
+        ("Seismology and volcanology study maps deep oceanography fault", "Geology and paleontology evidence."),
+        ("Archaeology and anthropology researchers date ancient settlement", "Peer-reviewed study."),
+    ]
+    for title, description in samples:
+        assert infer_primary_category(title=title, description=description) == "Science & Research"
