@@ -1486,9 +1486,32 @@ class MongoDBService:
         outcomes: list[dict[str, str]] = []
         now = utc_now()
         severity_rank = {"BLUE": 0, "GREEN": 0, "ORANGE": 1, "RED": 2}
+        existing_by_id: dict[str, dict] | None = None
+        if alerts and callable(getattr(self.security_alerts, "find", None)):
+            try:
+                alert_ids = [
+                    a["alert_id"]
+                    for a in alerts
+                    if isinstance(a, dict) and a.get("alert_id")
+                ]
+                if alert_ids:
+                    docs = self.security_alerts.find({"alert_id": {"$in": alert_ids}})
+                    if docs is not None:
+                        existing_by_id = {
+                            doc["alert_id"]: doc
+                            for doc in docs
+                            if isinstance(doc, dict) and doc.get("alert_id")
+                        }
+            except Exception:
+                existing_by_id = None
+        pending_existing_updates: list[tuple[str, dict]] = []
         for alert in alerts:
             alert_id = alert["alert_id"]
-            existing = self.security_alerts.find_one({"alert_id": alert_id})
+            existing = (
+                existing_by_id.get(alert_id)
+                if existing_by_id is not None
+                else self.security_alerts.find_one({"alert_id": alert_id})
+            )
             if existing:
                 duplicates += 1
                 existing_sources = existing.get("sources") or []
@@ -1722,10 +1745,7 @@ class MongoDBService:
                             else "suppressed_duplicate"
                         ),
                     })
-                self.security_alerts.update_one(
-                    {"alert_id": alert_id},
-                    {"$set": update_fields},
-                )
+                pending_existing_updates.append((alert_id, update_fields))
                 if meaningful_update:
                     red += int(alert.get("severity") == "RED")
                     orange += int(alert.get("severity") == "ORANGE")
@@ -1778,6 +1798,24 @@ class MongoDBService:
             orange += int(alert.get("severity") == "ORANGE")
             blue += int(alert.get("severity") == "BLUE")
             green += int(alert.get("severity") == "GREEN")
+        if pending_existing_updates:
+            bulk_write = getattr(self.security_alerts, "bulk_write", None)
+            if callable(bulk_write):
+                from pymongo import UpdateOne
+
+                bulk_write(
+                    [
+                        UpdateOne({"alert_id": aid}, {"$set": fields})
+                        for aid, fields in pending_existing_updates
+                    ],
+                    ordered=False,
+                )
+            else:
+                for aid, fields in pending_existing_updates:
+                    self.security_alerts.update_one(
+                        {"alert_id": aid},
+                        {"$set": fields},
+                    )
         self._last_security_enqueue_outcomes = outcomes
         return {
             "enqueued": enqueued,

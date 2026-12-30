@@ -3385,3 +3385,69 @@ def test_security_cancellation_reconciles_source_metrics(monkeypatch):
     assert result["status"] == "cancelled"
     assert result["metrics"]["security_sources_attempted"] == 5
     assert result["metrics"]["security_sources_failed"] == 1
+
+
+def test_enqueue_security_alerts_batches_find_and_bulk_write():
+    from services.mongodb_service import MongoDBService
+
+    class _FakeBulkCollection:
+        def __init__(self):
+            self.find_calls = 0
+            self.find_one_calls = 0
+            self.bulk_write_calls = 0
+            self.update_one_calls = 0
+            self.docs = {
+                "a1": {
+                    "alert_id": "a1",
+                    "severity": "ORANGE",
+                    "delivery_status": "SENT",
+                    "sent_at": datetime.now(timezone.utc),
+                    "sources": [{"url": "https://example.com/1"}],
+                }
+            }
+
+        def find(self, query):
+            self.find_calls += 1
+            ids = set(query["alert_id"]["$in"])
+            return [doc for aid, doc in self.docs.items() if aid in ids]
+
+        def find_one(self, query):
+            self.find_one_calls += 1
+            return self.docs.get(query.get("alert_id"))
+
+        def bulk_write(self, ops, ordered=False):
+            self.bulk_write_calls += 1
+            assert len(ops) == 1
+            assert ordered is False
+
+        def update_one(self, _filter, update, upsert=False):
+            self.update_one_calls += 1
+            if upsert:
+                return type("_Res", (), {"upserted_id": "new_id"})()
+            return type("_Res", (), {"upserted_id": None})()
+
+    db = MongoDBService.__new__(MongoDBService)
+    db.security_alerts = _FakeBulkCollection()
+
+    result = db.enqueue_security_alerts(
+        [
+            {
+                "alert_id": "a1",
+                "identifier": "CVE-2026-0001",
+                "severity": "ORANGE",
+                "sources": [{"url": "https://example.com/1"}],
+            },
+            {
+                "alert_id": "a2",
+                "identifier": "CVE-2026-0002",
+                "severity": "RED",
+                "sources": [{"url": "https://example.com/2"}],
+            },
+        ]
+    )
+    assert result["duplicates"] == 1
+    assert result["enqueued"] == 1
+    assert db.security_alerts.find_calls == 1
+    assert db.security_alerts.find_one_calls == 0
+    assert db.security_alerts.bulk_write_calls == 1
+    assert db.security_alerts.update_one_calls == 1
