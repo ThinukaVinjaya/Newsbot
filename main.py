@@ -2942,7 +2942,13 @@ def run_general_news_pipeline(
                         execution_id or "unknown",
                         article_id_value,
                         category,
-                        str(processed_article.get("source") or "unknown"),
+                        str(
+                            processed_article.get("publisher")
+                            or processed_article.get("source_name")
+                            or processed_article.get("source_id")
+                            or processed_article.get("source")
+                            or "unknown"
+                        ),
                         queue_state["attempts"],
                         final_queue_status,
                         error,

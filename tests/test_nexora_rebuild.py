@@ -3288,3 +3288,49 @@ def test_fallback_rejection_populates_missing_article_id():
         execution_id="test-exec",
     )
     assert candidate.get("article_id")
+
+
+def test_science_ecology_and_biodiversity_classification_92b9707d():
+    from services.category_service import infer_primary_category
+
+    assert (
+        infer_primary_category(
+            title="Beetles, spiders and flies, oh my. Scientists find 2,000 critter species sharing our homes",
+            description="Biodiversity and entomology researchers catalog indoor insect ecosystems.",
+        )
+        == "Science & Research"
+    )
+
+
+def test_nvd_pagination_bounded_to_three_pages():
+    from services.security_monitor_service import SecurityMonitorService
+
+    svc = SecurityMonitorService.__new__(SecurityMonitorService)
+    svc.cancellation = type("_Cancel", (), {"check": lambda self: None, "wait": lambda self, _s: None})()
+    calls = {"n": 0}
+
+    def _fake_get_json(_url, _params=None):
+        calls["n"] += 1
+        return {
+            "totalResults": 20000,
+            "vulnerabilities": [],
+        }
+
+    svc._get_json = _fake_get_json
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    alerts = svc._collect_nvd(now - timedelta(hours=24), now)
+    assert alerts == []
+    assert calls["n"] == 1  # empty page stops immediately
+
+    calls["n"] = 0
+
+    def _fake_nonempty_pages(_url, _params=None):
+        calls["n"] += 1
+        return {
+            "totalResults": 20000,
+            "vulnerabilities": [{"cve": {"id": f"CVE-2026-{1000 + calls['n']}", "descriptions": [], "metrics": {}}}],
+        }
+
+    svc._get_json = _fake_nonempty_pages
+    svc._collect_nvd(now - timedelta(hours=24), now)
+    assert calls["n"] == 3

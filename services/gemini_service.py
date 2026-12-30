@@ -782,7 +782,7 @@ Supported categories (choose the single best fit, or "Other"):
 - Technology
 - Automation & Robotics
 - Astronomy & Space
-- Science & Research (peer-reviewed studies, preprints, physics, biology, chemistry, medical/climate/materials research; label preprints clearly and never classify space discoveries as Science & Research when Astronomy & Space fits)
+- Science & Research (peer-reviewed studies, preprints, physics, biology, ecology, biodiversity, zoology, entomology, chemistry, medical/neuroscience/climate/environmental/materials research; label preprints clearly, never reject legitimate biological or ecological research as non-core science, and never classify space discoveries as Science & Research when Astronomy & Space fits)
 
 Decide delivery_decision purely from relevance and usefulness:
 - SEND_NOW: Relevant and genuinely useful development in one of the five categories

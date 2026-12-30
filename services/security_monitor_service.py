@@ -1176,8 +1176,11 @@ class SecurityMonitorService:
         vulnerabilities = []
         start_index = 0
         total_results = None
-        while total_results is None or start_index < total_results:
+        page_count = 0
+        max_pages = 3
+        while (total_results is None or start_index < total_results) and page_count < max_pages:
             self.cancellation.check()
+            page_count += 1
             data = self._get_json(
                 NVD_CVE_URL,
                 {**base_params, "startIndex": start_index},
@@ -1919,8 +1922,13 @@ class SecurityMonitorService:
             ),
             "security_sources_attempted": attempted,
             "security_sources_failed": failed_sources,
+            "security_raw_records_fetched": detected,
             "security_alerts_detected": detected,
             "security_events_collected": detected,
+            "security_unique_normalized_events": len(unique_incident_ids),
+            "security_newly_discovered_incidents": max(0, alerts_queued - updates_queued),
+            "security_material_updates_queued": updates_queued,
+            "security_alerts_eligible_pending": delivery.get("retry_eligible", 0),
             "security_alerts_delivered": delivery["incidents_sent"],
             "security_notification_batches_sent": delivery["sent"],
             "security_alert_delivery_failures": delivery["failed"],
