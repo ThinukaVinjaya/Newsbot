@@ -1751,9 +1751,9 @@ class SecurityMonitorService:
             )
             return source_item, alerts, ok
 
-        collection_budget = max(
-            15.0,
-            self.cancellation.remaining_seconds() - 25.0,
+        collection_budget = min(
+            90.0,
+            max(15.0, self.cancellation.remaining_seconds() - 45.0),
         )
         fetched_results: list[tuple[dict, list[dict], bool]] = []
         pool = ThreadPoolExecutor(max_workers=len(SECURITY_SOURCES))

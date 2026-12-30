@@ -205,7 +205,7 @@ SCIENCE_RESEARCH_PATTERN = re.compile(
     r"quantum science|quantum computing research|quantum research|quantum mechanics|"
     r"quantum entanglement|qubit|"
     r"chemistry|biochemistry|biology|biotechnology|genetics|genomics|crispr|"
-    r"ecology|biodiversity|ecosystems?|zoology|entomology|species|wildlife biology|marine biology|botany|"
+    r"ecology|biodiversity|ecosystems?|zoology|entomology|species|wildlife biology|wildlife conservation|conservation biology|marine biology|botany|soil science|soil organic carbon|"
     r"neuroscience|medical research|materials science|nanotechnology|"
     r"superconductor|nuclear fusion|fusion energy|climate science|environmental science|"
     r"archaeolog(?:y|ical)|molecular biology|journal nature|journal science|preprint|"

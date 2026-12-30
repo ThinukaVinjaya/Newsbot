@@ -2402,22 +2402,28 @@ def deliver_pending_notifications(
             category_metrics["messages_sent"] += len(message_ids)
             delivered_at = utc_now()
             delay_metrics = compute_delay_metrics(article, delivered_at=delivered_at)
-            published_local = to_colombo(article.get("published_at"))
-            detected_local = to_colombo(
+            published_utc = normalize_datetime(article.get("published_at"))
+            detected_utc = normalize_datetime(
                 article.get("first_detected_at")
                 or article.get("first_seen_at")
                 or article.get("collected_at")
             )
+            published_local = to_colombo(published_utc)
+            detected_local = to_colombo(detected_utc)
             delivered_local = to_colombo(delivered_at)
             LOG.info(
                 "[NEWS_FRESHNESS_REPORT] category=%s recency=%s published=%s "
-                "detected=%s delivered=%s pub_to_detect_min=%s "
+                "detected=%s delivered=%s published_utc=%s detected_utc=%s "
+                "delivered_utc=%s pub_to_detect_min=%s "
                 "detect_to_deliver_min=%s total_delay_min=%s",
                 category,
                 classify_article_recency(article, now=delivered_at),
                 published_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if published_local else "unknown",
                 detected_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if detected_local else "unknown",
                 delivered_local.strftime("%Y-%m-%d %H:%M Asia/Colombo") if delivered_local else "unknown",
+                published_utc.isoformat() if published_utc else "unknown",
+                detected_utc.isoformat() if detected_utc else "unknown",
+                delivered_at.isoformat(),
                 delay_metrics["publication_to_detection_minutes"],
                 delay_metrics["detection_to_delivery_minutes"],
                 delay_metrics["total_delay_minutes"],
@@ -2594,9 +2600,15 @@ def run_cybersecurity_pipeline(
             "Cybersecurity pipeline cancelled reason=%s",
             type(exc).__name__,
         )
+        source_metrics_snapshot = dict(service.source_metrics) if service else {}
+        progress_snapshot = dict(service.progress_metrics) if service else {}
+        attempted_from_sources = len(source_metrics_snapshot)
+        failed_from_sources = sum(
+            1 for item in source_metrics_snapshot.values() if not item.get("ok")
+        )
         metrics = {
             **(service.request_metrics if service else {}),
-            "source_metrics": dict(service.source_metrics) if service else {},
+            "source_metrics": source_metrics_snapshot,
             "pipeline_started_at": started_at.isoformat(),
             "pipeline_ended_at": utc_now().isoformat(),
             "pipeline_duration_seconds": round(
@@ -2618,8 +2630,16 @@ def run_cybersecurity_pipeline(
             "security_notification_batches_sent": 0,
             "security_telegram_message_parts_sent": 0,
             "security_alert_delivery_failures": 0,
-            **(dict(service.progress_metrics) if service else {}),
+            **progress_snapshot,
         }
+        metrics["security_sources_attempted"] = max(
+            int(metrics.get("security_sources_attempted", 0)),
+            attempted_from_sources,
+        )
+        metrics["security_sources_failed"] = max(
+            int(metrics.get("security_sources_failed", 0)),
+            failed_from_sources,
+        )
         return {
             "status": "cancelled",
             "duration_seconds": round(time.perf_counter() - started, 3),

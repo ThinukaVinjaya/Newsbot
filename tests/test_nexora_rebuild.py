@@ -3334,3 +3334,54 @@ def test_nvd_pagination_bounded_to_three_pages():
     svc._get_json = _fake_nonempty_pages
     svc._collect_nvd(now - timedelta(hours=24), now)
     assert calls["n"] == 3
+
+
+def test_science_conservation_and_soil_carbon_classification_2d711268():
+    from services.category_service import infer_primary_category
+
+    assert (
+        infer_primary_category(
+            title="Wildlife conservation study tracks genetic recovery in endangered mammals",
+            description="Zoology researchers publish multi-year conservation biology findings.",
+        )
+        == "Science & Research"
+    )
+    assert (
+        infer_primary_category(
+            title="Soil organic carbon sequestration measured across temperate grasslands",
+            description="Peer-reviewed environmental science and soil science experiment.",
+        )
+        == "Science & Research"
+    )
+
+
+def test_security_cancellation_reconciles_source_metrics(monkeypatch):
+    from services.security_monitor_service import SecurityCancellation, SecurityPipelineCancelled
+
+    class _CancelledService:
+        def __init__(self, *_args, **_kwargs):
+            self.request_metrics = {"source_request_count": 5}
+            self.source_metrics = {
+                "cisa_kev": {"ok": True},
+                "nvd_cve": {"ok": True},
+                "cert_cc": {"ok": True},
+                "slcert": {"ok": False, "error": "SSLError"},
+                "github_advisories": {"ok": True},
+            }
+            self.progress_metrics = {
+                "security_sources_attempted": 3,
+                "security_sources_failed": 0,
+            }
+
+        def run(self):
+            raise SecurityPipelineCancelled("deadline_exceeded")
+
+    monkeypatch.setattr(main, "SecurityMonitorService", _CancelledService)
+    result = main.run_cybersecurity_pipeline(
+        db=object(),
+        telegram=object(),
+        cancellation=SecurityCancellation(10),
+    )
+    assert result["status"] == "cancelled"
+    assert result["metrics"]["security_sources_attempted"] == 5
+    assert result["metrics"]["security_sources_failed"] == 1
