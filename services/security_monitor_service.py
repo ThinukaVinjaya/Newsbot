@@ -1410,7 +1410,8 @@ class SecurityMonitorService:
     def _collect_github_advisories(self, cursor: datetime) -> list[dict]:
         data = []
         page = 1
-        while True:
+        max_pages = 5
+        while page <= max_pages:
             self.cancellation.check()
             results = self._get_json(
                 GITHUB_ADVISORIES_URL,
@@ -1422,6 +1423,9 @@ class SecurityMonitorService:
                     "direction": "desc",
                 },
             )
+            if isinstance(results, dict):
+                message = str(results.get("message") or "unexpected dict response").strip()
+                raise ValueError(f"GitHub Advisory API error: {message}")
             if not isinstance(results, list):
                 raise ValueError("GitHub Advisory API response is not a list")
             data.extend(results)
@@ -1727,7 +1731,7 @@ class SecurityMonitorService:
         evidence_counts = {"VERIFIED": 0, "CORROBORATED": 0, "UNCONFIRMED": 0, "DISPUTED": 0}
         digest_retained = 0
         detection_outcomes: list[dict[str, str]] = []
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
         def _fetch_one(source_item: dict) -> tuple[dict, list[dict], bool]:
             self.cancellation.check()
@@ -1744,8 +1748,51 @@ class SecurityMonitorService:
             )
             return source_item, alerts, ok
 
-        with ThreadPoolExecutor(max_workers=len(SECURITY_SOURCES)) as pool:
-            fetched_results = list(pool.map(_fetch_one, SECURITY_SOURCES))
+        collection_budget = max(
+            15.0,
+            self.cancellation.remaining_seconds() - 25.0,
+        )
+        fetched_results: list[tuple[dict, list[dict], bool]] = []
+        pool = ThreadPoolExecutor(max_workers=len(SECURITY_SOURCES))
+        future_to_source = {
+            pool.submit(_fetch_one, source_item): source_item
+            for source_item in SECURITY_SOURCES
+        }
+        try:
+            for future in as_completed(future_to_source, timeout=collection_budget):
+                source_item = future_to_source[future]
+                try:
+                    fetched_results.append(future.result())
+                except SecurityPipelineCancelled:
+                    raise
+                except Exception as exc:
+                    sid = source_item["source_id"]
+                    self.request_metrics["source_failure_reasons_by_source"][sid] = (
+                        self._sanitized_failure_reason(exc)
+                    )
+                    fetched_results.append((source_item, [], False))
+        except TimeoutError:
+            completed_sources = {item[0]["source_id"] for item in fetched_results}
+            for future, source_item in future_to_source.items():
+                sid = source_item["source_id"]
+                if sid in completed_sources:
+                    continue
+                future.cancel()
+                self.request_metrics["source_timeout_count"] += 1
+                self.request_metrics["source_failure_reasons_by_source"][sid] = (
+                    "CollectionDeadlineExceeded"
+                )
+                self.source_metrics[sid] = {
+                    "source_id": sid,
+                    "source_name": source_item.get("name", sid),
+                    "ok": False,
+                    "health_state": "FAILED",
+                    "count": 0,
+                    "error": "CollectionDeadlineExceeded",
+                }
+                fetched_results.append((source_item, [], False))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         for source, alerts, ok in fetched_results:
             self.cancellation.check()

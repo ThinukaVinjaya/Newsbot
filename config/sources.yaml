@@ -249,6 +249,56 @@ sources:
     verification_method: operator_config
     language: en
     description: Robotics research and industry publication. Endpoint verified 2026-12-10.
+  - name: Nature News
+    category: Science & Research
+    source_url: https://www.nature.com/nature.rss
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Peer-reviewed scientific research and Nature news reporting.
+  - name: ScienceDaily Top Science
+    category: Science & Research
+    source_url: https://www.sciencedaily.com/rss/top/science.xml
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: University and laboratory research news across physics, biology, medicine, and chemistry.
+  - name: Phys.org Latest Science
+    category: Science & Research
+    source_url: https://phys.org/rss-feed/
+    source_type: rss
+    source_tier: 2
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: Peer-reviewed physics, chemistry, biology, quantum, and materials science discoveries.
+  - name: Science Magazine News
+    category: Science & Research
+    source_url: https://www.science.org/rss/news_current.xml
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: AAAS Science Magazine research news and peer-reviewed findings.
+  - name: MIT News Science
+    category: Science & Research
+    source_url: https://news.mit.edu/rss/topic/science
+    source_type: rss
+    source_tier: 1
+    enabled: true
+    verification_status: VERIFIED
+    verification_method: operator_config
+    language: en
+    description: MIT scientific research and laboratory breakthroughs.
 google_news:
   enabled: true
   personal_use_only: true
@@ -268,5 +318,7 @@ arxiv:
     - cs.LG
     - cs.RO
     - astro-ph
+    - q-bio
+    - physics
     - q-bio
     - physics

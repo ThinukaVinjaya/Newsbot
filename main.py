@@ -800,10 +800,20 @@ def select_general_news_fallback(
     def reject(reason: str, article: dict) -> None:
         metrics["fallback_candidates_rejected"] = int(metrics["fallback_candidates_rejected"]) + 1
         reasons[reason] = int(reasons.get(reason, 0)) + 1
+        article_id_val = article.get("article_id")
+        if not article_id_val and article.get("url"):
+            try:
+                import hashlib
+                article_id_val = hashlib.sha256(
+                    normalize_url(str(article.get("url"))).encode("utf-8")
+                ).hexdigest()
+                article["article_id"] = article_id_val
+            except ValueError:
+                pass
         LOG.debug(
             "[FALLBACK_STAGE] CANDIDATE_REJECTED execution_id=%s article_id=%s reason=%s",
             execution_id or "unknown",
-            article.get("article_id"),
+            article_id_val,
             reason,
         )
 
@@ -3328,37 +3338,45 @@ def run_monitor(settings: Settings) -> dict[str, str | int | float]:
                     "cancellation requested"
                 )
             raise_after_general_dispatch = general_error is not None
+            persisted_sec_metrics = db.get_state("last_security_run_metrics", {})
+            if not isinstance(persisted_sec_metrics, dict):
+                persisted_sec_metrics = {}
+            alert_queue_counts = (
+                db.get_security_alert_metrics()
+                if hasattr(db, "get_security_alert_metrics")
+                else {}
+            )
             security_metrics = {
-                "security_sources_attempted": 0,
-                "security_sources_failed": 1,
-                "security_alerts_detected": 0,
-                "security_alerts_delivered": 0,
-                "security_alert_delivery_failures": 1,
-                "security_notification_batches_sent": 0,
-                "security_incidents_delivered": 0,
-                "security_incidents_failed": 0,
-                "security_alert_updates_sent": 0,
-                "security_severity_escalations": 0,
-                "security_alerts_queued": 0,
-                "security_alert_updates_queued": 0,
-                "security_telegram_message_parts_sent": 0,
-                "security_alert_retries": 0,
-                "security_alerts_pending": 0,
-                "security_alerts_failed": 0,
-                "security_sinhala_validation_failures": 0,
-                "security_incomplete_bilingual_alerts": 0,
-                "security_events_selected": 0,
-                "security_events_retained": 0,
-                "security_duplicate_alerts_suppressed": 0,
-                "security_duplicate_events_removed": 0,
-                "red_alerts_detected": 0,
-                "orange_alerts_detected": 0,
-                "blue_alerts_detected": 0,
-                "green_alerts_detected": 0,
-                "red_alerts_delivered": 0,
-                "orange_alerts_delivered": 0,
-                "blue_alerts_delivered": 0,
-                "green_alerts_delivered": 0,
+                "security_sources_attempted": persisted_sec_metrics.get("security_sources_attempted", 0),
+                "security_sources_failed": max(1, int(persisted_sec_metrics.get("security_sources_failed", 0))),
+                "security_alerts_detected": persisted_sec_metrics.get("security_alerts_detected", 0),
+                "security_alerts_delivered": persisted_sec_metrics.get("security_alerts_delivered", 0),
+                "security_alert_delivery_failures": max(1, int(persisted_sec_metrics.get("security_alert_delivery_failures", 0))),
+                "security_notification_batches_sent": persisted_sec_metrics.get("security_notification_batches_sent", 0),
+                "security_incidents_delivered": persisted_sec_metrics.get("security_incidents_delivered", 0),
+                "security_incidents_failed": persisted_sec_metrics.get("security_incidents_failed", 0),
+                "security_alert_updates_sent": persisted_sec_metrics.get("security_alert_updates_sent", 0),
+                "security_severity_escalations": persisted_sec_metrics.get("security_severity_escalations", 0),
+                "security_alerts_queued": persisted_sec_metrics.get("security_alerts_queued", 0),
+                "security_alert_updates_queued": persisted_sec_metrics.get("security_alert_updates_queued", 0),
+                "security_telegram_message_parts_sent": persisted_sec_metrics.get("security_telegram_message_parts_sent", 0),
+                "security_alert_retries": persisted_sec_metrics.get("security_alert_retries", 0),
+                "security_alerts_pending": alert_queue_counts.get("pending", persisted_sec_metrics.get("security_alerts_pending", 0)),
+                "security_alerts_failed": alert_queue_counts.get("failed_records", persisted_sec_metrics.get("security_alerts_failed", 0)),
+                "security_sinhala_validation_failures": persisted_sec_metrics.get("security_sinhala_validation_failures", 0),
+                "security_incomplete_bilingual_alerts": persisted_sec_metrics.get("security_incomplete_bilingual_alerts", 0),
+                "security_events_selected": persisted_sec_metrics.get("security_events_selected", 0),
+                "security_events_retained": persisted_sec_metrics.get("security_events_retained", 0),
+                "security_duplicate_alerts_suppressed": persisted_sec_metrics.get("security_duplicate_alerts_suppressed", 0),
+                "security_duplicate_events_removed": persisted_sec_metrics.get("security_duplicate_events_removed", 0),
+                "red_alerts_detected": persisted_sec_metrics.get("red_alerts_detected", 0),
+                "orange_alerts_detected": persisted_sec_metrics.get("orange_alerts_detected", 0),
+                "blue_alerts_detected": persisted_sec_metrics.get("blue_alerts_detected", 0),
+                "green_alerts_detected": persisted_sec_metrics.get("green_alerts_detected", 0),
+                "red_alerts_delivered": persisted_sec_metrics.get("red_alerts_delivered", 0),
+                "orange_alerts_delivered": persisted_sec_metrics.get("orange_alerts_delivered", 0),
+                "blue_alerts_delivered": persisted_sec_metrics.get("blue_alerts_delivered", 0),
+                "green_alerts_delivered": persisted_sec_metrics.get("green_alerts_delivered", 0),
             }
         LOG.info(
             "[GENERAL] Processing stage completed"

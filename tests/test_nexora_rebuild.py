@@ -3147,3 +3147,144 @@ def test_source_health_no_new_articles_and_failed_states(monkeypatch):
     assert by_name["Broken Feed"]["health_state"] == "FAILED"
     assert by_name["Good Feed"]["ok"] is True
     assert by_name["Good Feed"]["health_state"] == "HEALTHY"
+
+
+def test_gemini_transient_quota_metric_and_circuit_threshold_7bd2c66f(monkeypatch):
+    from services.gemini_service import GeminiService
+
+    monkeypatch.setattr("services.gemini_service.time.sleep", lambda *_args, **_kwargs: None)
+
+    class _RateLimitError(Exception):
+        def __init__(self, msg: str):
+            super().__init__(msg)
+            self.code = 429
+            self.status = "RESOURCE_EXHAUSTED"
+            self.message = msg
+
+    class _Server503Error(Exception):
+        def __init__(self):
+            super().__init__("Service unavailable")
+            self.code = 503
+            self.status = "UNAVAILABLE"
+            self.message = "Service unavailable"
+
+    class _Breaker:
+        def __init__(self):
+            self.calls = []
+            self.resets = 0
+
+        def is_gemini_circuit_open(self):
+            return False
+
+        def record_gemini_failure(self, **kwargs):
+            self.calls.append(kwargs)
+
+        def reset_gemini_circuit(self):
+            self.resets += 1
+
+    breaker = _Breaker()
+    svc = GeminiService(
+        api_key="test-key",
+        model="gemini-3.5-flash-lite",
+        max_attempts=2,
+        retry_base_delay_seconds=0.1,
+        retry_max_delay_seconds=0.2,
+        client=object(),
+        circuit_breaker=breaker,
+    )
+
+    attempts = {"n": 0}
+
+    def _transient_quota_then_ok():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise _RateLimitError("Quota exceeded for quota metric 'GenerateRequestsPerMinute'")
+        return "ok"
+
+    assert svc._request("transient-quota", _transient_quota_then_ok) == "ok"
+    assert breaker.resets == 1
+
+    with pytest.raises(RuntimeError, match="quota exhausted"):
+        svc._request(
+            "hard-quota",
+            lambda: (_ for _ in ()).throw(_RateLimitError("FreeTier requests per day exceeded")),
+        )
+    assert breaker.calls[-1] == {"threshold": 1, "cooldown_seconds": 1800}
+
+    with pytest.raises(RuntimeError, match="temporary Gemini service failure"):
+        svc._request(
+            "server-503",
+            lambda: (_ for _ in ()).throw(_Server503Error()),
+        )
+    assert breaker.calls[-1] == {"threshold": 6, "cooldown_seconds": 180}
+
+
+def test_github_advisories_dict_error_raises_structured_value_error():
+    from services.security_monitor_service import SecurityMonitorService
+
+    svc = SecurityMonitorService.__new__(SecurityMonitorService)
+    svc.cancellation = type("_Cancel", (), {"check": lambda self: None})()
+    svc._get_json = lambda *_args, **_kwargs: {"message": "API rate limit exceeded"}
+
+    with pytest.raises(ValueError, match="GitHub Advisory API error: API rate limit exceeded"):
+        svc._collect_github_advisories(datetime(2026, 12, 29, tzinfo=timezone.utc))
+
+
+def test_science_and_research_sources_and_arxiv_categories_expanded():
+    import yaml
+
+    with open("config/sources.yaml", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+
+    science_sources = {
+        s["name"]: s
+        for s in data["sources"]
+        if s.get("category") == "Science & Research" and s.get("enabled")
+    }
+    expected = {
+        "Nature News",
+        "ScienceDaily Top Science",
+        "Phys.org Latest Science",
+        "Science Magazine News",
+        "MIT News Science",
+    }
+    assert expected.issubset(science_sources.keys())
+    for name in expected:
+        assert science_sources[name]["verification_status"] == "VERIFIED"
+    assert "q-bio" in data["arxiv"]["categories"]
+    assert "physics" in data["arxiv"]["categories"]
+
+
+def test_fallback_rejection_populates_missing_article_id():
+    from types import SimpleNamespace
+
+    class _FakeDB:
+        def get_state(self, _key, default=None):
+            return default
+
+        def set_state(self, _key, _value):
+            return None
+
+    settings = SimpleNamespace(
+        general_news_fallback_enabled=True,
+        max_article_age_hours=48,
+        general_news_fallback_max_age_hours=168,
+        general_news_fallback_max_articles_per_run=2,
+        general_news_fallback_max_articles_per_category=1,
+        general_news_fallback_cooldown_hours=24,
+    )
+    candidate = {
+        "title": "New Semiconductor Node Architecture Announced",
+        "description": "Chipmaker details 2nm hardware processor.",
+        "url": "https://example.com/2nm-chip",
+        "published_at": datetime(2026, 12, 20, tzinfo=timezone.utc),
+    }
+    main.select_general_news_fallback(
+        [candidate],
+        db=_FakeDB(),
+        settings=settings,
+        already_selected=[],
+        now=datetime(2026, 12, 30, tzinfo=timezone.utc),
+        execution_id="test-exec",
+    )
+    assert candidate.get("article_id")

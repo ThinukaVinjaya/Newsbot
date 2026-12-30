@@ -11,6 +11,7 @@ def test_source_registry_uses_only_the_four_supported_categories():
         "AI",
         "Automation & Robotics",
         "Astronomy & Space",
+        "Science & Research",
     }
     sources = config["sources"]
     assert sources

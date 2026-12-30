@@ -98,7 +98,6 @@ HARD_QUOTA_PHRASES = (
     "per day",
     "daily quota",
     "limit: 0",
-    "quota exceeded for quota metric",
     "billing",
     "free_tier_requests",
     "exceeded your current quota",
@@ -674,7 +673,13 @@ class GeminiService:
                         if record:
                             record(threshold=1, cooldown_seconds=1800)
                     elif retryable and self.circuit_breaker:
-                        self.circuit_breaker.record_gemini_failure()
+                        try:
+                            self.circuit_breaker.record_gemini_failure(
+                                threshold=6,
+                                cooldown_seconds=180,
+                            )
+                        except TypeError:
+                            self.circuit_breaker.record_gemini_failure()
                     if retryable and attempt == self.max_attempts:
                         self._increment_metric("retry_exhausted")
                     suffix = (
