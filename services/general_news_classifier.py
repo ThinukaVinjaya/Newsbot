@@ -51,6 +51,11 @@ ROUTINE_UPDATE_PATTERN = re.compile(
     r"community digest|office hours|newsletter)\b",
     re.I,
 )
+POLITICAL_CEREMONIAL_PATTERN = re.compile(
+    r"\b(applauds president|signing bipartisan|bipartisan \d{4} authorization act|"
+    r"congratulates (?:the )?president|commends congress)\b",
+    re.I,
+)
 
 VALID_DECISIONS = {"SEND_NOW", "DIGEST", "SKIP"}
 LEGACY_DECISION_MAP = {
@@ -201,6 +206,15 @@ def classify_general_news(
         }
 
     if model_decision == "SEND_NOW":
+        if POLITICAL_CEREMONIAL_PATTERN.search(text):
+            return {
+                "decision": "DIGEST",
+                "reason": "ceremonial_political_announcement",
+                "category": category,
+                "primary_category": category,
+                "relevant": True,
+                "content_usefulness": "MEDIUM",
+            }
         if len(evidence) >= 50 or len(str(article.get("title") or "").strip()) >= 20:
             if normalized_credibility == "UNCONFIRMED" and len(evidence) < 80:
                 return {

@@ -1866,12 +1866,19 @@ class MongoDBService:
         now: datetime | None = None,
         lease_seconds: int = 900,
         max_attempts: int = 5,
+        max_pending_age_days: int | None = None,
     ) -> list[dict]:
         if limit < 1:
             return []
         if lease_seconds < 1 or max_attempts < 1:
             raise ValueError("Alert lease and retry limit must be positive")
         now = now or utc_now()
+        if max_pending_age_days is None:
+            max_pending_age_days = max(
+                1,
+                int(os.getenv("SECURITY_ALERT_PENDING_MAX_AGE_DAYS", "14")),
+            )
+        expiry_cutoff = now - timedelta(days=max_pending_age_days)
         expired_or_missing_lease = {
             "$or": [
                 {"delivery_lease_until": {"$type": "date", "$lte": now}},
@@ -1909,6 +1916,30 @@ class MongoDBService:
                     "delivery_status": "FAILED",
                     "last_delivery_error": "delivery retry limit exhausted",
                     "failed_at": now,
+                },
+                "$unset": {"delivery_lease_until": ""},
+            },
+        )
+        self.security_alerts.update_many(
+            {
+                "$and": [
+                    {"delivery_status": {"$in": ["PENDING", "RETRY"]}},
+                    {"severity": {"$ne": "RED"}},
+                    {"created_at": {"$type": "date", "$lt": expiry_cutoff}},
+                    {
+                        "$or": [
+                            {"last_seen_at": {"$exists": False}},
+                            {"last_seen_at": None},
+                            {"last_seen_at": {"$type": "date", "$lt": expiry_cutoff}},
+                        ]
+                    },
+                ]
+            },
+            {
+                "$set": {
+                    "delivery_status": "EXPIRED",
+                    "expired_at": now,
+                    "expired_reason": f"obsolete_pending_backlog_exceeded_{max_pending_age_days}d",
                 },
                 "$unset": {"delivery_lease_until": ""},
             },
@@ -2276,6 +2307,9 @@ class MongoDBService:
             )
             for status in ("PENDING", "SENDING", "RETRY", "SENT", "FAILED")
         }
+        metrics["expired"] = self.security_alerts.count_documents(
+            {"$and": [{"delivery_status": "EXPIRED"}]}
+        )
         due_retry = {
             "$and": [
                 {"delivery_status": {"$in": ["PENDING", "RETRY"]}},

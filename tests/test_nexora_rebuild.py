@@ -3466,3 +3466,94 @@ def test_science_and_research_all_six_subfields():
     ]
     for title, description in samples:
         assert infer_primary_category(title=title, description=description) == "Science & Research"
+
+
+def test_claim_pending_security_alerts_expires_obsolete_non_red_backlog():
+    from services.mongodb_service import MongoDBService
+
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    stale_time = now - timedelta(days=20)
+    fresh_time = now - timedelta(days=1)
+
+    class _FakeAlertCollection:
+        def __init__(self):
+            self.docs = [
+                {
+                    "alert_id": "old-orange",
+                    "severity": "ORANGE",
+                    "delivery_status": "PENDING",
+                    "created_at": stale_time,
+                    "delivery_attempts": 0,
+                },
+                {
+                    "alert_id": "old-red",
+                    "severity": "RED",
+                    "delivery_status": "PENDING",
+                    "created_at": stale_time,
+                    "delivery_attempts": 0,
+                },
+                {
+                    "alert_id": "fresh-orange",
+                    "severity": "ORANGE",
+                    "delivery_status": "PENDING",
+                    "created_at": fresh_time,
+                    "delivery_attempts": 0,
+                },
+            ]
+            self.update_many_calls = []
+
+        def update_many(self, filt, update):
+            self.update_many_calls.append((filt, update))
+            # Apply expiration simulation for the obsolete non-RED filter
+            if "$set" in update and update["$set"].get("delivery_status") == "EXPIRED":
+                for doc in self.docs:
+                    if (
+                        doc["delivery_status"] in {"PENDING", "RETRY"}
+                        and doc["severity"] != "RED"
+                        and doc["created_at"] < now - timedelta(days=14)
+                    ):
+                        doc["delivery_status"] = "EXPIRED"
+                        doc["expired_reason"] = update["$set"]["expired_reason"]
+
+        def find_one_and_update(self, *_args, **_kwargs):
+            for doc in self.docs:
+                if doc["delivery_status"] in {"PENDING", "RETRY"}:
+                    doc["delivery_status"] = "SENDING"
+                    return dict(doc)
+            return None
+
+        def count_documents(self, filt):
+            status = filt.get("delivery_status")
+            if isinstance(status, str):
+                return sum(1 for d in self.docs if d["delivery_status"] == status)
+            if isinstance(filt.get("$and"), list) and filt["$and"] == [{"delivery_status": "EXPIRED"}]:
+                return sum(1 for d in self.docs if d["delivery_status"] == "EXPIRED")
+            return 0
+
+    db = MongoDBService.__new__(MongoDBService)
+    db.security_alerts = _FakeAlertCollection()
+
+    claimed = db.claim_pending_security_alerts(limit=10, now=now, max_pending_age_days=14)
+    claimed_ids = {item["alert_id"] for item in claimed}
+    assert claimed_ids == {"old-red", "fresh-orange"}
+    old_orange = next(d for d in db.security_alerts.docs if d["alert_id"] == "old-orange")
+    assert old_orange["delivery_status"] == "EXPIRED"
+    assert "14d" in old_orange["expired_reason"]
+    metrics = db.get_security_alert_metrics(now=now)
+    assert metrics["expired"] == 1
+
+
+def test_ceremonial_political_press_release_downgraded_from_send_now():
+    from services.general_news_classifier import classify_general_news
+
+    result = classify_general_news(
+        {
+            "title": "NASA Applauds President Trump Signing Bipartisan 2026 Authorization Act",
+            "category": "Astronomy & Space",
+            "description": "NASA leadership issued a statement following the signing of the bipartisan 2026 authorization act.",
+            "freshness_status": "fresh",
+        },
+        gemini_decision="SEND_NOW",
+    )
+    assert result["decision"] == "DIGEST"
+    assert result["reason"] == "ceremonial_political_announcement"
