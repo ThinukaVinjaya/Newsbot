@@ -25,10 +25,17 @@ SINHALA_SCRIPT = re.compile(r"[\u0D80-\u0DFF]")
 OFFICIAL_SOURCE_DOMAINS = {
     "cisa": ("cisa.gov",),
     "cisa_kev": ("cisa.gov",),
+    "cisa_advisories": ("cisa.gov",),
     "nvd_cve": ("nist.gov",),
     "cert_cc": ("cert.org",),
     "slcert": ("slcert.gov.lk",),
     "github_advisories": ("github.com",),
+    "bleepingcomputer": ("bleepingcomputer.com",),
+    "the_record": ("therecord.media",),
+    "securityweek": ("securityweek.com",),
+    "the_hacker_news": ("thehackernews.com", "feeds.feedburner.com"),
+    "microsoft_security": ("microsoft.com",),
+    "google_security": ("security.googleblog.com", "blog.google"),
 }
 
 
@@ -125,9 +132,15 @@ def _header(alert: dict, sources: list[dict]) -> tuple[str, str]:
     if alert.get("delivery_update_kind"):
         id_parts.append("<i>Verified update</i>")
     headline = escape_telegram_html(alert.get("threat") or identifier, 240)
+    threat_type = _text(alert.get("attack_type_label") or alert.get("attack_type"))
+    threat_type_line = (
+        f"\n⚠️ <b>THREAT TYPE:</b> {escape_telegram_html(threat_type, 80)}"
+        if threat_type
+        else ""
+    )
     header = (
         f"{ALERT_BANNER}\n\n"
-        f"<b>{heading}</b>\n"
+        f"<b>{heading}</b>{threat_type_line}\n"
         + " · ".join(id_parts)
         + f"\n\n📌 <b>HEADLINE</b>\n{headline}"
     )

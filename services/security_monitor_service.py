@@ -51,10 +51,17 @@ NEGATED_EXPLOITATION_PATTERN = re.compile(
 TRUSTED_SECURITY_DOMAINS = {
     "cisa": ("cisa.gov",),
     "cisa_kev": ("cisa.gov",),
+    "cisa_advisories": ("cisa.gov",),
     "nvd_cve": ("nist.gov",),
     "cert_cc": ("cert.org",),
     "slcert": ("slcert.gov.lk",),
     "github_advisories": ("github.com",),
+    "bleepingcomputer": ("bleepingcomputer.com",),
+    "the_record": ("therecord.media",),
+    "securityweek": ("securityweek.com",),
+    "the_hacker_news": ("thehackernews.com", "feeds.feedburner.com"),
+    "microsoft_security": ("microsoft.com",),
+    "google_security": ("security.googleblog.com", "blog.google"),
 }
 
 SECURITY_SOURCES = (
@@ -202,13 +209,52 @@ SECURITY_NEWS_SOURCES = (
         "feed_url": "https://feeds.feedburner.com/securityweek",
         "source_type": "rss",
     },
+    {
+        "source_id": "the_hacker_news",
+        "name": "The Hacker News",
+        "feed_url": "https://feeds.feedburner.com/TheHackersNews",
+        "source_type": "rss",
+    },
+    {
+        "source_id": "microsoft_security",
+        "name": "Microsoft Security Blog",
+        "feed_url": "https://www.microsoft.com/en-us/security/blog/feed/",
+        "source_type": "rss",
+    },
+    {
+        "source_id": "google_security",
+        "name": "Google Security Blog",
+        "feed_url": "https://security.googleblog.com/feeds/posts/default",
+        "source_type": "rss",
+    },
 )
+
+CYBERATTACK_TYPE_LABELS = {
+    "ransomware": "Ransomware Attack",
+    "data_breach": "Data Breach",
+    "government_cyberattack": "Government Cyberattack / Espionage",
+    "critical_infrastructure": "Critical Infrastructure Attack",
+    "malware_campaign": "Malware & Cybercrime",
+    "supply_chain": "Supply Chain Attack",
+    "zero_day": "Zero-Day Exploit",
+    "global_cyber_incident": "Major Cyber Incident",
+    "security_incident": "Security Incident",
+}
+
+
+def _cyberattack_identifier(title: str, link: str) -> str:
+    match = CVE_PATTERN.search(title)
+    if match:
+        return match.group(0).upper()
+    digest = hashlib.sha256(f"{title.lower()}|{link}".encode("utf-8")).hexdigest()[:12].upper()
+    return f"CYBER-{digest}"
 
 
 def collect_cyberattack_news_feeds(
     session=None,
     *,
     max_age_hours: int = 48,
+    gemini_service=None,
 ) -> list[dict]:
     """Discover real-world cyberattack news (ransomware, breaches, APT, supply-chain) without requiring a CVE."""
     client = session or requests.Session()
@@ -240,13 +286,60 @@ def collect_cyberattack_news_feeds(
             )
             if classification["attack_type"] == "security_incident":
                 continue
+            attack_type = classification["attack_type"]
+            attack_label = CYBERATTACK_TYPE_LABELS.get(attack_type, "Major Cyber Incident")
+            identifier = _cyberattack_identifier(title, link)
+            what_happened = summary or title
+            why_it_matters = (
+                f"Reported {attack_label.lower()} from {source['name']}. "
+                "Review confirmed impact and apply recommended defensive measures."
+            )
+            sinhala_explanation = (
+                f"{source['name']} වාර්තාවට අනුව {attack_label} සිදුවීමක් ({title}) වාර්තා වී ඇත. "
+                "බලපෑමට ලක්වූ පද්ධති සහ නිල තහවුරු කිරීම් මුල් මූලාශ්‍රයෙන් පරීක්ෂා කරන්න."
+            )
+            sinhala_why_it_matters = (
+                "මෙම සයිබර් ප්‍රහාරය හෝ තර්ජනය ඔබගේ පද්ධතිවලට අදාළදැයි පරීක්ෂා කර ආරක්ෂක පියවර යොදන්න."
+            )
+            affected_systems: list[str] = []
+            protective_actions = [DEFENSIVE_ACTION_EN]
+            if gemini_service is not None and callable(getattr(gemini_service, "analyze_security_incident", None)):
+                try:
+                    enriched = gemini_service.analyze_security_incident(
+                        title=title,
+                        summary=what_happened,
+                        source_name=source["name"],
+                        url=link,
+                    )
+                    if isinstance(enriched, dict):
+                        what_happened = str(enriched.get("what_happened") or what_happened).strip()
+                        why_it_matters = str(enriched.get("why_it_matters") or why_it_matters).strip()
+                        sinhala_explanation = str(enriched.get("sinhala_explanation") or sinhala_explanation).strip()
+                        if isinstance(enriched.get("affected_systems"), list):
+                            affected_systems = [str(x).strip() for x in enriched["affected_systems"] if str(x).strip()]
+                        if isinstance(enriched.get("protective_actions"), list) and enriched["protective_actions"]:
+                            protective_actions = [str(x).strip() for x in enriched["protective_actions"] if str(x).strip()]
+                except Exception as exc:
+                    LOG.warning("Gemini cyberattack enrichment failed source=%s error=%s", source["source_id"], type(exc).__name__)
             discovered.append({
                 "source_id": source["source_id"],
                 "source_name": source["name"],
+                "identifier": identifier,
                 "threat": title,
-                "what_happened": summary or title,
-                "attack_type": classification["attack_type"],
+                "what_happened": what_happened,
+                "why_it_matters": why_it_matters,
+                "affected_systems": affected_systems,
+                "protective_actions": protective_actions,
+                "english_explanation": what_happened,
+                "sinhala_explanation": sinhala_explanation,
+                "sinhala_why_it_matters": sinhala_why_it_matters,
+                "english_actions": protective_actions[0],
+                "sinhala_actions": DEFENSIVE_ACTION_SI,
+                "recommended_actions_users_si": DEFENSIVE_ACTION_SI,
+                "attack_type": attack_type,
+                "attack_type_label": attack_label,
                 "incident_status": classification["incident_status"],
+                "confidence": f"{source['name'].upper()} REPORT",
                 "requires_cve": False,
                 "published_at": published,
                 "sources": [{"source_id": source["source_id"], "name": source["name"], "url": link}],
@@ -292,6 +385,10 @@ def score_security_alert(alert: dict) -> dict:
         or "ransomware" in text
         or "data breach" in text
         or "supply-chain" in text
+        or "supply chain" in text
+        or "critical infrastructure" in text
+        or "government cyberattack" in text
+        or "state-sponsored" in text
         or "remote code execution" in text
         or "authentication bypass" in text
     )
@@ -416,11 +513,13 @@ def classify_cyberattack_incident(event: dict) -> dict:
     attack_type = "security_incident"
     for label, keywords in (
         ("ransomware", ("ransomware", "extortion", "encrypted systems")),
-        ("data_breach", ("data breach", "customer data", "records exposed", "leaked")),
-        ("supply_chain", ("supply-chain", "supply chain", "compromised package")),
-        ("apt_espionage", ("apt", "nation-state", "cyber espionage", "state-sponsored")),
-        ("zero_day", ("zero-day", "zero day")),
-        ("malware_campaign", ("malware", "botnet", "trojan", "infostealer")),
+        ("critical_infrastructure", ("critical infrastructure", "power grid", "electricity", "hospital", "healthcare", "telecom", "banking", "water utility")),
+        ("data_breach", ("data breach", "customer data", "records exposed", "leaked", "personal information")),
+        ("supply_chain", ("supply-chain", "supply chain", "compromised package", "third-party service")),
+        ("government_cyberattack", ("government", "ministry", "federal agency", "apt", "nation-state", "cyber espionage", "state-sponsored")),
+        ("zero_day", ("zero-day", "zero day", "actively exploited")),
+        ("malware_campaign", ("malware", "botnet", "trojan", "infostealer", "spyware", "phishing", "ddos")),
+        ("global_cyber_incident", ("cyberattack", "cyber attack", "cyber incident")),
     ):
         if any(kw in text for kw in keywords):
             attack_type = label
@@ -509,6 +608,24 @@ def classify_security_event(event: dict) -> str:
     if (
         event.get("cisa_known_exploited") is True
         and has_verified_source("cisa_kev")
+    ):
+        return "ORANGE"
+    if (
+        event.get("requires_cve") is False
+        and event.get("attack_type") in {
+            "ransomware",
+            "data_breach",
+            "critical_infrastructure",
+            "government_cyberattack",
+            "supply_chain",
+            "zero_day",
+        }
+        and event.get("incident_status") in {"CONFIRMED_INCIDENT", "CREDIBLE_REPORTED"}
+        and any(
+            has_verified_source(source.get("source_id", ""))
+            for source in sources
+            if isinstance(source, dict)
+        )
     ):
         return "ORANGE"
     if event.get("cvss_score") is not None:
@@ -662,11 +779,13 @@ class SecurityMonitorService:
         session=None,
         github_token="",
         cancellation: SecurityCancellation | None = None,
+        gemini_service=None,
     ):
         self.database = database
         self.telegram = telegram
         self.github_token = str(github_token or "").strip()
         self.cancellation = cancellation or SecurityCancellation(600)
+        self.gemini_service = gemini_service
         self._uses_default_session = session is None
         self.session = session or requests.Session()
         self.progress_metrics: dict[str, object] = {}
@@ -1881,6 +2000,46 @@ class SecurityMonitorService:
                     f"security_source_cursor:{source['source_id']}",
                     now,
                 )
+        cyberattack_detected = 0
+        cyberattack_queued = 0
+        if self.cancellation.remaining_seconds() > 35.0:
+            try:
+                news_cursor = _to_utc(
+                    self.database.get_state("security_source_cursor:cyberattack_news")
+                ) or (now - timedelta(hours=24))
+                news_hours = max(1, min(48, int((now - news_cursor).total_seconds() // 3600) + 1))
+                raw_cyber_news = collect_cyberattack_news_feeds(
+                    session=self.session,
+                    max_age_hours=news_hours,
+                    gemini_service=self.gemini_service,
+                )
+                persisted_news = [self._persist(item) for item in raw_cyber_news]
+                cyberattack_detected = len(persisted_news)
+                if persisted_news:
+                    filtered_news = filter_security_alerts(persisted_news)
+                    for level, count in filtered_news.get("counts", {}).items():
+                        severity_counts[level] = severity_counts.get(level, 0) + count
+                    news_qualified = filtered_news["alerts"]
+                    news_digest = filtered_news.get("digest_items", [])
+                    news_persisted = self.database.enqueue_security_alerts(news_qualified)
+                    cyberattack_queued = int(news_persisted.get("enqueued", 0))
+                    alerts_queued += cyberattack_queued
+                    updates_queued += int(news_persisted.get("updated", 0))
+                    detected += cyberattack_detected
+                    unique_incident_ids.update(
+                        item["alert_id"] for item in persisted_news if item.get("alert_id")
+                    )
+                    if news_digest:
+                        digest_writer = getattr(self.database, "enqueue_security_digest_items", None)
+                        if callable(digest_writer):
+                            digest_result = digest_writer(news_digest)
+                            digest_retained += int(digest_result.get("enqueued", 0))
+                self.database.set_state("security_source_cursor:cyberattack_news", now)
+            except SecurityPipelineCancelled:
+                raise
+            except Exception as exc:
+                LOG.warning("Cyberattack news stage failed error=%s", type(exc).__name__)
+
         self.cancellation.check()
         delivery = self._deliver_pending()
         self.progress_metrics.update({
@@ -1974,6 +2133,8 @@ class SecurityMonitorService:
             "security_events_selected": delivery["selected"],
             "security_events_retained": delivery["retained"],
             "security_digest_items_retained": digest_retained,
+            "security_cyberattack_incidents_detected": cyberattack_detected,
+            "security_cyberattack_incidents_queued": cyberattack_queued,
             "security_severity_distribution": severity_counts,
             "security_evidence_distribution": evidence_counts,
             "security_detection_outcomes": detection_outcomes,

@@ -3557,3 +3557,87 @@ def test_ceremonial_political_press_release_downgraded_from_send_now():
     )
     assert result["decision"] == "DIGEST"
     assert result["reason"] == "ceremonial_political_announcement"
+
+
+def test_cyberattack_news_all_categories_gemini_enrichment_and_telegram_rendering():
+    from services.security_alert_renderer import format_security_alert
+    from services.security_monitor_service import (
+        SECURITY_NEWS_SOURCES,
+        classify_cyberattack_incident,
+        classify_security_event,
+        collect_cyberattack_news_feeds,
+    )
+
+    source_ids = {s["source_id"] for s in SECURITY_NEWS_SOURCES}
+    assert {
+        "cisa_advisories",
+        "bleepingcomputer",
+        "the_record",
+        "securityweek",
+        "the_hacker_news",
+        "microsoft_security",
+        "google_security",
+    }.issubset(source_ids)
+
+    assert classify_cyberattack_incident(
+        {
+            "threat": "Hospital power grid hit by critical infrastructure cyberattack",
+            "sources": [{"source_id": "the_record", "url": "https://therecord.media/hospital"}],
+        }
+    )["attack_type"] == "critical_infrastructure"
+    assert classify_cyberattack_incident(
+        {
+            "threat": "State-sponsored APT espionage campaign targets government ministry",
+            "sources": [{"source_id": "bleepingcomputer", "url": "https://www.bleepingcomputer.com/apt"}],
+        }
+    )["attack_type"] == "government_cyberattack"
+
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Security</title>
+      <item>
+        <title>LockBit Ransomware Disrupts Major Regional Hospital Network</title>
+        <link>https://www.bleepingcomputer.com/news/security/lockbit-hospital/</link>
+        <description>Ransomware encrypted hospital systems and delayed patient care.</description>
+        <pubDate>Fri, 01 Jan 2027 10:00:00 +0000</pubDate>
+      </item>
+    </channel></rss>""".encode("utf-8")
+
+    class _FakeResp:
+        content = rss_xml
+
+        def raise_for_status(self):
+            return None
+
+    class _FakeSession:
+        def get(self, url, **_kwargs):
+            if "bleepingcomputer.com" in url:
+                return _FakeResp()
+            raise RuntimeError("offline")
+
+    class _FakeGemini:
+        def analyze_security_incident(self, **_kwargs):
+            return {
+                "what_happened": "LockBit ransomware encrypted clinical systems at a regional hospital network.",
+                "why_it_matters": "Healthcare operations and patient scheduling were disrupted.",
+                "sinhala_explanation": "LockBit ransomware ප්‍රහාරයකින් රෝහල් ජාලයක පද්ධති අක්‍රිය වී ඇත.",
+                "affected_systems": ["Regional Hospital Network"],
+                "protective_actions": ["Isolate affected hosts and verify offline backups."],
+            }
+
+    items = collect_cyberattack_news_feeds(
+        session=_FakeSession(),
+        max_age_hours=48,
+        gemini_service=_FakeGemini(),
+    )
+    assert len(items) == 1
+    item = items[0]
+    assert item["attack_type"] == "ransomware"
+    assert item["attack_type_label"] == "Ransomware Attack"
+    assert item["affected_systems"] == ["Regional Hospital Network"]
+    assert classify_security_event(item) == "ORANGE"
+    item["severity"] = "ORANGE"
+    rendered = "\n".join(format_security_alert(item))
+    assert "THREAT TYPE:" in rendered
+    assert "Ransomware Attack" in rendered
+    assert "Regional Hospital Network" in rendered
+    assert "LockBit ransomware" in rendered
